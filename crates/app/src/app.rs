@@ -75,7 +75,7 @@ const DONE_VERB: &str = "Downloaded";
 /// counts down, the one after starts the job, so the label has been
 /// presented when the page holds. It is presented twice when the arming
 /// comes before the status line draws, as a menu item's or a pick's
-/// does, and once when it comes after, as the empty window's button's
+/// does, and once when it comes after, as the start screen's button's
 /// does. Frames are counted by egui's frame number, since a frame can
 /// run the window several passes over, none of them presented.
 #[cfg(any(target_arch = "wasm32", test))]
@@ -234,7 +234,8 @@ pub struct AftermissionApp {
     only_in_b: Option<OnlyInB>,
     /// The one job running: an open or an export.
     job: Option<Job>,
-    /// Why the last open failed, until the next one starts.
+    /// Why the last open failed, until the next one starts or the log
+    /// on screen is closed.
     error: Option<String>,
     /// Until the next job starts.
     notice: Option<Notice>,
@@ -384,6 +385,26 @@ impl AftermissionApp {
         }
     }
 
+    /// Close the log, and B with it, as File > Close does: the window is
+    /// back at the start screen, and what the logs held in memory is
+    /// free, the samples on the plot included. The series stay picked
+    /// for the next log. Not while a job runs or a file is read: an
+    /// export reads the log, and a B on its way would land beside no A.
+    fn close(&mut self, ctx: &Context) {
+        if self.pair_busy().is_some() || self.log.take().is_none() {
+            return;
+        }
+        tracing::info!("log closed");
+        self.log_b = None;
+        self.only_in_b = None;
+        self.start_over();
+        self.plot.unload();
+        // an error beside a log was about its B, or about a log that did
+        // not open in its place; with the log closed it explains nothing
+        self.error = None;
+        self.retitle(ctx);
+    }
+
     /// What follows B's arrival or departure: each series takes B's side
     /// or loses it, the events list forgets its highlight, which would
     /// name another event of this B, the map's view takes in both tracks
@@ -469,12 +490,21 @@ impl AftermissionApp {
         }
     }
 
-    /// Name the window after the logs open.
-    fn retitle(&self, ctx: &Context) {
-        if let Some(log) = &self.log {
-            let b = self.log_b.as_ref().map(|b| b.log.name.as_str());
-            set_title(ctx, &window_title(&log.name, b));
+    /// The window's title: the logs open, or the app's name alone once
+    /// they are closed.
+    fn title(&self) -> String {
+        match &self.log {
+            Some(log) => {
+                let b = self.log_b.as_ref().map(|b| b.log.name.as_str());
+                window_title(&log.name, b)
+            }
+            None => APP_NAME.into(),
         }
+    }
+
+    /// Name the window after what is open.
+    fn retitle(&self, ctx: &Context) {
+        set_title(ctx, &self.title());
     }
 
     /// Arm a scan: the job starts two frames on, its label shown from
@@ -1043,11 +1073,15 @@ impl AftermissionApp {
                 self.status(ui);
             });
         });
-        if self.settings.side_panel {
+        // With no log the panel would be empty, and the start screen has
+        // the window to itself.
+        if self.settings.side_panel
+            && let Some(log) = self.log.clone()
+        {
             egui::Panel::left("side_panel")
                 .default_size(320.0)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui));
+                    egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui, &log));
                 });
         }
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1084,7 +1118,7 @@ impl AftermissionApp {
                     egui::Button::new("Compare with\u{2026}"),
                 )
                 .on_hover_text("Open a second log as B, beside this one")
-                .on_disabled_hover_text(pair_busy.unwrap_or("Open a log first"))
+                .on_disabled_hover_text(pair_busy.unwrap_or(NEED_LOG))
                 .clicked()
             {
                 ui.close();
@@ -1100,7 +1134,7 @@ impl AftermissionApp {
             }
             if ui
                 .add_enabled(idle, egui::Button::new("Open demo pair"))
-                .on_hover_text("The demo flight as A, and a second sortie as B to compare it with")
+                .on_hover_text(DEMO_PAIR_HINT)
                 .on_disabled_hover_text(WAIT_JOB)
                 .clicked()
             {
@@ -1134,6 +1168,15 @@ impl AftermissionApp {
             {
                 ui.close();
                 self.close_b(ui.ctx());
+            }
+            if ui
+                .add_enabled(has_log && pair_busy.is_none(), egui::Button::new("Close"))
+                .on_hover_text(CLOSE_HINT)
+                .on_disabled_hover_text(pair_busy.unwrap_or(NEED_LOG))
+                .clicked()
+            {
+                ui.close();
+                self.close(ui.ctx());
             }
             ui.separator();
             self.export_menu(ui, idle);
@@ -1223,20 +1266,36 @@ impl AftermissionApp {
                     }
                 }
             });
-            ui.menu_button("Time axis", |ui| {
-                ui.radio_value(&mut self.settings.time_axis, TimeAxis::Boot, "Since boot");
-                ui.radio_value(&mut self.settings.time_axis, TimeAxis::Utc, "UTC")
-                    .on_hover_text("Through the first GPS fix; since boot when the log has none");
-            });
-            ui.checkbox(&mut self.settings.show_modes, "Mode bands");
-            ui.checkbox(&mut self.settings.side_panel, "Side panel");
-            ui.checkbox(&mut self.settings.show_map, "Map");
-            ui.checkbox(&mut self.settings.show_bottom, "Events and parameters");
-            ui.checkbox(
-                &mut self.settings.online_tiles,
-                "Map tiles from OpenStreetMap",
-            )
-            .on_hover_text("Off, the track draws on a plain background and nothing is downloaded");
+            // What shows only beside a log waits for one: on the start
+            // screen a choice here would change nothing in sight. The
+            // theme shows there, and the map's tiles are to turn off
+            // before a log asks for any.
+            let has_log = self.log.is_some();
+            ui.add_enabled_ui(has_log, |ui| {
+                ui.menu_button("Time axis", |ui| {
+                    ui.radio_value(&mut self.settings.time_axis, TimeAxis::Boot, "Since boot");
+                    ui.radio_value(&mut self.settings.time_axis, TimeAxis::Utc, "UTC")
+                        .on_hover_text(
+                            "Through the first GPS fix; since boot when the log has none",
+                        );
+                })
+                .response
+            })
+            .inner
+            .on_disabled_hover_text(NEED_LOG);
+            for (shown, name) in [
+                (&mut self.settings.show_modes, "Mode bands"),
+                (&mut self.settings.side_panel, "Side panel"),
+                (&mut self.settings.show_map, "Map"),
+                (&mut self.settings.show_bottom, "Events and parameters"),
+            ] {
+                ui.add_enabled(has_log, egui::Checkbox::new(shown, name))
+                    .on_disabled_hover_text(NEED_LOG);
+            }
+            ui.checkbox(&mut self.settings.online_tiles, TILES_ITEM)
+                .on_hover_text(
+                    "Off, the track draws on a plain background and nothing is downloaded",
+                );
             ui.separator();
             if ui.button("Clear plot").clicked() {
                 ui.close();
@@ -1257,14 +1316,9 @@ impl AftermissionApp {
     /// A spinner while a job runs, and the notice: a refusal beside the
     /// spinner, or the last job's outcome.
     fn status(&self, ui: &mut egui::Ui) {
-        if let Some(label) = self.running() {
+        for label in self.work() {
             ui.spinner();
-            ui.label(format!("{label}\u{2026}"));
-        }
-        #[cfg(any(target_arch = "wasm32", test))]
-        if let Some((name, slot)) = self.picks.reading() {
-            ui.spinner();
-            ui.label(format!("Reading {name}{}\u{2026}", slot.suffix()));
+            ui.label(label);
         }
         if let Some(notice) = &self.notice {
             if notice.error {
@@ -1273,6 +1327,20 @@ impl AftermissionApp {
                 ui.label(&notice.text);
             }
         }
+    }
+
+    /// The work under way, as the status line and the start screen word
+    /// it: the job running or armed, and the file the browser reads.
+    fn work(&self) -> Vec<String> {
+        let mut work = Vec::new();
+        if let Some(label) = self.running() {
+            work.push(format!("{label}\u{2026}"));
+        }
+        #[cfg(any(target_arch = "wasm32", test))]
+        if let Some((name, slot)) = self.picks.reading() {
+            work.push(format!("Reading {name}{}\u{2026}", slot.suffix()));
+        }
+        work
     }
 
     /// Keep the list of what only B logs for the pair on screen: worked
@@ -1292,17 +1360,23 @@ impl AftermissionApp {
         }
     }
 
-    fn side_ui(&mut self, ui: &mut egui::Ui) {
+    /// Why the last open failed, in red: at the top of the side panel
+    /// beside a log, on the start screen without one. Whether there was
+    /// anything to say.
+    fn error_ui(&self, ui: &mut egui::Ui) -> bool {
+        let Some(error) = &self.error else {
+            return false;
+        };
+        ui.colored_label(ui.visuals().error_fg_color, error);
+        true
+    }
+
+    /// The side panel, for `log`, the A on screen.
+    fn side_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
         self.keep_only_in_b();
-        if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+        if self.error_ui(ui) {
             ui.separator();
         }
-        let Some(log) = &self.log else {
-            ui.label("No log open.");
-            ui.weak("File > Open\u{2026}, or drop a .bin file on the window.");
-            return;
-        };
         tree::summary(ui, log, &self.settings);
         ui.separator();
         ui.add(
@@ -1332,31 +1406,140 @@ impl AftermissionApp {
         }
     }
 
+    /// The start screen, in the middle of the window until a log opens:
+    /// what the app is, the ways to open a log, what to know before
+    /// opening one, the open under way and why the last one failed.
+    fn start_ui(&mut self, ui: &mut egui::Ui) {
+        let pane = ui.available_rect_before_wrap();
+        // The column's height is known only once it is laid out, so it is
+        // placed by the height it had on the frame before.
+        let height_id = ui.scope_id().with("start_height");
+        let last: Option<f32> = ui.data(|data| data.get_temp(height_id));
+        egui::ScrollArea::vertical()
+            .auto_shrink(false)
+            .show(ui, |ui| {
+                // A little above the middle, where a page's title sits.
+                let top = last.map_or(pane.height() / 5.0, |height| (pane.height() - height) * 0.4);
+                ui.add_space(top.max(START_MARGIN));
+                let inner = ui.max_rect();
+                let width = inner.width().min(START_WIDTH);
+                let column = egui::Rect::from_min_size(
+                    egui::pos2(inner.center().x - width / 2.0, ui.cursor().top()),
+                    egui::vec2(width, 0.0),
+                );
+                let builder = egui::UiBuilder::new()
+                    .max_rect(column)
+                    .layout(egui::Layout::top_down(egui::Align::Center));
+                let height = ui
+                    .scope_builder(builder, |ui| self.start_column(ui))
+                    .response
+                    .rect
+                    .height();
+                ui.add_space(START_MARGIN);
+                if last != Some(height) {
+                    ui.data_mut(|data| data.insert_temp(height_id, height));
+                    ui.ctx().request_repaint();
+                }
+            });
+    }
+
+    /// The start screen's column: the name, the buttons and the text.
+    fn start_column(&mut self, ui: &mut egui::Ui) {
+        // Nothing opens while a job runs, as in the File menu.
+        let idle = self.running().is_none();
+        ui.label(
+            egui::RichText::new(APP_NAME)
+                .size(START_TITLE_SIZE)
+                .strong(),
+        );
+        ui.label(TAGLINE);
+        ui.add_space(16.0);
+        // The side panel, which has the error beside a log, is away.
+        if self.error_ui(ui) {
+            ui.add_space(8.0);
+        }
+
+        // One main action, and the two demos side by side under it at
+        // the same width; in a window too narrow for that they stack.
+        let gap = ui.spacing().item_spacing.x;
+        let block = 2.0 * START_BUTTON_WIDTH + gap;
+        let available = ui.available_width();
+        let open_text = egui::RichText::new(OPEN_LABEL)
+            .heading()
+            .color(ui.visuals().strong_text_color());
+        let open = egui::Button::new(open_text)
+            .fill(ui.visuals().selection.bg_fill)
+            .min_size(egui::vec2(block.min(available), START_BUTTON_HEIGHT));
+        if ui
+            .add_enabled(idle, open)
+            .on_disabled_hover_text(WAIT_JOB)
+            .clicked()
+        {
+            self.open_dialog(ui.ctx());
+        }
+        for line in open_lines(Platform::HERE, &self.settings) {
+            ui.label(line);
+        }
+        ui.add_space(12.0);
+
+        let size = egui::vec2(
+            START_BUTTON_WIDTH.min(available),
+            ui.spacing().interact_size.y,
+        );
+        let (mut demo, mut pair) = (false, false);
+        let mut demos = |ui: &mut egui::Ui| {
+            demo = ui
+                .add_enabled(idle, egui::Button::new(DEMO_LABEL).min_size(size))
+                .on_hover_text(DEMO_HINT)
+                .on_disabled_hover_text(WAIT_JOB)
+                .clicked();
+            pair = ui
+                .add_enabled(idle, egui::Button::new(DEMO_PAIR_LABEL).min_size(size))
+                .on_hover_text(DEMO_PAIR_HINT)
+                .on_disabled_hover_text(WAIT_JOB)
+                .clicked();
+        };
+        if block <= available {
+            ui.horizontal(|ui| {
+                ui.add_space((available - block) / 2.0);
+                demos(ui);
+            });
+        } else {
+            demos(ui);
+        }
+        if demo {
+            self.open_demo(ui.ctx());
+        }
+        if pair {
+            self.open_demo_pair(ui.ctx());
+        }
+        // The open under way shows here too, where the eyes are: the
+        // status line is small and in a corner.
+        for label in self.work() {
+            ui.add_space(8.0);
+            ui.spinner();
+            ui.label(label);
+        }
+        ui.add_space(16.0);
+
+        // The key as this system names it.
+        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+        ui.label(drop_hint(
+            Platform::HERE,
+            &ui.ctx().format_shortcut(&shortcut),
+        ));
+        ui.add_space(4.0);
+        for line in START_LINES {
+            ui.label(*line);
+            ui.add_space(4.0);
+        }
+    }
+
     fn central_ui(&mut self, ui: &mut egui::Ui) {
         // a handle of its own, so the transport can play and seek while
         // the panels read the log
         let Some(log) = self.log.clone() else {
-            let idle = self.running().is_none();
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.3);
-                ui.heading("Open a log to review");
-                ui.label("Drop an ArduPilot .bin file here, press Ctrl+O, or try the demo.");
-                if ui
-                    .add_enabled(idle, egui::Button::new("Open\u{2026}"))
-                    .on_disabled_hover_text(WAIT_JOB)
-                    .clicked()
-                {
-                    self.open_dialog(ui.ctx());
-                }
-                if ui
-                    .add_enabled(idle, egui::Button::new("Demo"))
-                    .on_hover_text("An invented survey flight, generated here")
-                    .on_disabled_hover_text(WAIT_JOB)
-                    .clicked()
-                {
-                    self.open_demo(ui.ctx());
-                }
-            });
+            self.start_ui(ui);
             return;
         };
         let log = &log;
@@ -2086,6 +2269,108 @@ fn set_title(_ctx: &Context, title: &str) {
     }
 }
 
+/// What the start screen says under the name.
+const TAGLINE: &str =
+    "Post-mission review of ArduPilot logs: plots, the map, events and parameters.";
+/// The start screen's main button.
+const OPEN_LABEL: &str = "Open log\u{2026}";
+/// What the start screen's main button is for, said under it.
+const OPEN_FOR: &str = "For a dataflash .bin log from an ArduPilot flight controller.";
+/// Where the file goes, for the browser, where picking a file can look
+/// like sending it.
+const PRIVACY: &str = "Your log stays on this device. It is read in this browser tab and is not \
+                       uploaded.";
+/// What does leave the browser once a log is open, said with
+/// [`PRIVACY`] so that line does not promise more than it keeps: the
+/// tiles asked for show their server where the vehicle was. Not said
+/// once the tiles are off, when it would no longer be true.
+const TILES_NOTE: &str = "The map does ask OpenStreetMap for tiles of the area flown. View > Map \
+                          tiles from OpenStreetMap turns that off.";
+/// The View menu's item for the map's tiles, which [`TILES_NOTE`] names.
+const TILES_ITEM: &str = "Map tiles from OpenStreetMap";
+/// The start screen's button for the demo flight.
+const DEMO_LABEL: &str = "Try the demo";
+/// The hover text of [`DEMO_LABEL`].
+const DEMO_HINT: &str = "An invented survey flight, generated here";
+/// The start screen's button for the demo pair.
+const DEMO_PAIR_LABEL: &str = "Try a comparison";
+/// The hover text of what opens the demo pair: [`DEMO_PAIR_LABEL`] and
+/// File > Open demo pair.
+const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to compare it with";
+/// How a second log opens, which nothing on the start screen does.
+const COMPARE_HINT: &str = "To compare two flights, open one, then File > Compare with\u{2026}";
+/// What does not open, said where the open button is, for whoever has
+/// both kinds of log from a flight.
+const FORMATS_HINT: &str = "Telemetry logs (.tlog) are a different format and do not open here.";
+/// The start screen's text under [`drop_hint`], top to bottom.
+const START_LINES: &[&str] = &[COMPARE_HINT, FORMATS_HINT];
+/// The app's name, on the start screen and as the title of a window with
+/// no log.
+const APP_NAME: &str = "Aftermission";
+/// Why an item that works on a log is disabled without one.
+const NEED_LOG: &str = "Open a log first";
+/// The hover text of File > Close.
+const CLOSE_HINT: &str = "Close the log, and B with it, and go back to the start screen";
+/// The widest the start screen's column of text gets, in points: about
+/// 70 characters a line at the body size, past which a centered
+/// paragraph is hard to read.
+const START_WIDTH: f32 = 480.0;
+/// Width of each of the start screen's two demo buttons, in points. The
+/// main button spans both.
+const START_BUTTON_WIDTH: f32 = 150.0;
+/// Height of the start screen's main button, in points: twice a menu row,
+/// so that it is the first thing seen.
+const START_BUTTON_HEIGHT: f32 = 40.0;
+/// Size of the name on the start screen, in points: half as large again
+/// as a heading, so the screen reads as a title page.
+const START_TITLE_SIZE: f32 = 28.0;
+/// The least space kept above and below the start screen's column, in
+/// points.
+const START_MARGIN: f32 = 12.0;
+
+/// Where the app runs, for what the start screen says of each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Platform {
+    Desktop,
+    Browser,
+}
+
+impl Platform {
+    /// The one this build is for.
+    const HERE: Self = if cfg!(target_arch = "wasm32") {
+        Self::Browser
+    } else {
+        Self::Desktop
+    };
+}
+
+/// The lines under the start screen's main button. In the browser the
+/// privacy lines come next, in view when the file chooser opens: where
+/// the log goes, and what the map asks for while its tiles are on.
+fn open_lines(platform: Platform, settings: &Settings) -> Vec<&'static str> {
+    let mut lines = vec![OPEN_FOR];
+    if platform == Platform::Browser {
+        lines.push(PRIVACY);
+        if settings.online_tiles {
+            lines.push(TILES_NOTE);
+        }
+    }
+    lines
+}
+
+/// The line that opens the start screen's text, under its buttons, with
+/// the open dialog's key as `shortcut` names it. The browser opens only
+/// the first of two files dropped together.
+fn drop_hint(platform: Platform, shortcut: &str) -> String {
+    match platform {
+        Platform::Browser => format!("Or drop a log onto the page, or press {shortcut}."),
+        Platform::Desktop => format!(
+            "Or drop a log onto the window, or press {shortcut}. Two dropped together open side \
+             by side."
+        ),
+    }
+}
+
 /// What an item that waits for a job says while it waits.
 const WAIT_JOB: &str = "Wait for the running job";
 
@@ -2208,9 +2493,213 @@ mod tests {
     fn without_a_log_the_window_says_how_to_open_one() {
         let mut app = AftermissionApp::default();
         with_ui(&mut app, |harness| {
-            harness.get_by_label("Open a log to review");
-            harness.get_by_label("No log open.");
+            // with no side panel beside it, the screen is centered in
+            // the window
+            let title = harness.get_by_label(APP_NAME).rect();
+            let window = harness.ctx.content_rect();
+            assert!(
+                (title.center().x - window.center().x).abs() < 1.0,
+                "{title:?} in {window:?}"
+            );
+            harness.get_by_label(TAGLINE);
+            harness.get_by_label(OPEN_LABEL);
+            harness.get_by_label_contains("Or drop a log onto the window, or press ");
+            let lines = open_lines(Platform::Desktop, &Settings::default());
+            for line in lines.iter().chain(START_LINES) {
+                harness.get_by_label(line);
+            }
         });
+    }
+
+    #[test]
+    fn the_browser_is_told_where_the_log_goes_and_what_the_map_asks_for() {
+        let tiles_on = Settings::default();
+        assert!(tiles_on.online_tiles);
+        let tiles_off = Settings {
+            online_tiles: false,
+            ..Settings::default()
+        };
+        assert_eq!(
+            open_lines(Platform::Browser, &tiles_on),
+            [OPEN_FOR, PRIVACY, TILES_NOTE]
+        );
+        // with the tiles off the map asks for nothing, and nothing says it does
+        assert_eq!(
+            open_lines(Platform::Browser, &tiles_off),
+            [OPEN_FOR, PRIVACY]
+        );
+        for settings in [&tiles_on, &tiles_off] {
+            assert_eq!(open_lines(Platform::Desktop, settings), [OPEN_FOR]);
+        }
+        // the page opens one dropped file, the window two as a pair
+        assert_eq!(
+            drop_hint(Platform::Browser, "Ctrl+O"),
+            "Or drop a log onto the page, or press Ctrl+O."
+        );
+        assert_eq!(
+            drop_hint(Platform::Desktop, "Ctrl+O"),
+            "Or drop a log onto the window, or press Ctrl+O. Two dropped together open side by \
+             side."
+        );
+        assert!(
+            TILES_NOTE.contains(TILES_ITEM),
+            "the note names the menu's item"
+        );
+        // the item is there to untick before a log is open
+        let mut app = AftermissionApp::default();
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("View").click();
+            harness.run();
+            assert!(
+                !harness
+                    .get_by_label(TILES_ITEM)
+                    .accesskit_node()
+                    .is_disabled()
+            );
+        });
+    }
+
+    #[test]
+    fn what_the_view_menu_shows_beside_a_log_waits_for_one() {
+        let panels = [
+            "Time axis",
+            "Mode bands",
+            "Side panel",
+            "Map",
+            "Events and parameters",
+        ];
+        let enabled = |app: &mut AftermissionApp| -> Vec<bool> {
+            let mut enabled = Vec::new();
+            with_ui(app, |harness| {
+                harness.get_by_label("View").click();
+                harness.run();
+                enabled.extend(
+                    panels
+                        .iter()
+                        .map(|item| !harness.get_by_label(item).accesskit_node().is_disabled()),
+                );
+            });
+            enabled
+        };
+        assert_eq!(enabled(&mut AftermissionApp::default()), [false; 5]);
+        // each says why when hovered
+        for item in panels {
+            with_ui(&mut AftermissionApp::default(), |harness| {
+                harness.get_by_label("View").click();
+                harness.run();
+                harness.get_by_label(item).hover();
+                harness.run();
+                harness.get_by_label(NEED_LOG);
+            });
+        }
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(enabled(&mut opened(dir.path())), [true; 5]);
+    }
+
+    #[test]
+    fn the_start_screen_shows_the_open_under_way() {
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        let (release, held) = mpsc::channel::<()>();
+        app.job = Some(Job::run(
+            Kind::Open(Slot::A),
+            "held.bin".into(),
+            "Indexing held.bin".into(),
+            ctx.clone(),
+            move || {
+                let _ = held.recv();
+                Err("released".into())
+            },
+        ));
+        with_busy_ui(&mut app, |harness| {
+            // in the status line and on the start screen
+            let label = format!("Indexing held.bin{}", '\u{2026}');
+            assert_eq!(harness.query_all_by_label(&label).count(), 2);
+            for button in [OPEN_LABEL, DEMO_LABEL, DEMO_PAIR_LABEL] {
+                assert!(
+                    harness.get_by_label(button).accesskit_node().is_disabled(),
+                    "{button} waits"
+                );
+            }
+        });
+        release.send(()).unwrap();
+        wait(&mut app, &ctx);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label_contains("released");
+            assert!(
+                !harness
+                    .get_by_label(OPEN_LABEL)
+                    .accesskit_node()
+                    .is_disabled()
+            );
+        });
+    }
+
+    #[test]
+    fn the_start_screen_opens_the_demo_pair() {
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        with_ui(&mut app, |harness| {
+            harness.get_by_label(DEMO_PAIR_LABEL).click();
+            harness.run_ok();
+        });
+        wait(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(app.log().unwrap().name, "demo.bin");
+        assert_eq!(app.log_b().unwrap().name, "demo2.bin");
+    }
+
+    #[test]
+    fn closing_the_log_goes_back_to_the_start_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let ctx = Context::default();
+        let baseline = dir.path().join("baseline.bin");
+        std::fs::write(&baseline, crate::model::testlog::bytes()).unwrap();
+        compare(&mut app, &baseline);
+        app.toggle_series(crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        });
+        app.plot.seek(1.0);
+        app.error = Some("B: gone.bin: no such file".into());
+        assert_eq!(app.title(), "flight.bin vs baseline.bin - Aftermission");
+
+        // not while a job runs, which may be reading the log
+        let release = hold_job(&mut app, &ctx, dir.path().join("held.csv"));
+        app.close(&ctx);
+        assert!(app.log().is_some());
+        release.send(()).unwrap();
+        wait(&mut app, &ctx);
+
+        with_ui(&mut app, |harness| {
+            assert!(harness.query_by_label(OPEN_LABEL).is_none());
+            harness.get_by_label("File").click();
+            harness.run();
+            harness.get_by_label("Close").click();
+            harness.run();
+        });
+        assert!(app.log().is_none() && app.log_b().is_none());
+        assert_eq!(app.title(), "Aftermission", "the window names no log");
+        assert!(app.error.is_none(), "B's error went with the pair");
+        assert_eq!(app.plot.playhead(), None);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label(OPEN_LABEL);
+            harness.get_by_label("File").click();
+            harness.run();
+            assert!(
+                harness.get_by_label("Close").accesskit_node().is_disabled(),
+                "nothing is left to close"
+            );
+        });
+
+        // the series picked stay for the next log
+        reopen(&mut app, &dir.path().join("flight.bin"));
+        let picked: Vec<_> = app.plot.selected.iter().map(|s| s.title.clone()).collect();
+        assert_eq!(picked.len(), 1, "{picked:?}");
+        assert!(app.log_b().is_none());
     }
 
     #[test]
@@ -3305,13 +3794,12 @@ mod tests {
     }
 
     #[test]
-    fn the_demo_opens_from_the_menu_and_the_empty_window() {
+    fn the_demo_opens_from_the_menu_and_the_start_screen() {
         let ctx = Context::default();
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
         with_ui(&mut app, |harness| {
-            harness
-                .get_by_label("Drop an ArduPilot .bin file here, press Ctrl+O, or try the demo.");
+            harness.get_by_label(DEMO_LABEL);
             harness.get_by_label("File").click();
             harness.run();
             harness.get_by_label("Open demo log").click();
@@ -3333,11 +3821,11 @@ mod tests {
             harness.get_by_label_contains("Copter, ");
         });
 
-        // the button on the empty window opens it too
+        // the start screen's button opens it too
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
         with_ui(&mut app, |harness| {
-            harness.get_by_label("Demo").click();
+            harness.get_by_label(DEMO_LABEL).click();
             harness.run_ok();
         });
         wait(&mut app, &ctx);
@@ -3954,7 +4442,7 @@ mod tests {
         );
         app.close_b(&ctx);
         assert!(app.log_b().is_some());
-        // and the menu's items that open a log, or close B, wait with it
+        // and the menu's items that open a log, or close one, wait with it
         let items = [
             "Open\u{2026}",
             "Compare with\u{2026}",
@@ -3962,6 +4450,7 @@ mod tests {
             "Open demo pair",
             "Open recent",
             "Close B",
+            "Close",
         ];
         let enabled = |harness: &mut Harness<'_>| -> Vec<bool> {
             harness.get_by_label("File").click();
@@ -4406,7 +4895,9 @@ mod tests {
         })
         .unwrap();
         with_busy_ui(&mut app, |harness| {
-            harness.get_by_label("Reading flight.bin\u{2026}");
+            // in the status line and on the start screen
+            let label = "Reading flight.bin\u{2026}";
+            assert_eq!(harness.query_all_by_label(label).count(), 2);
         });
         let bytes = crate::model::testlog::bytes();
         tx.send(Picked::File {
@@ -4560,7 +5051,9 @@ mod tests {
         })
         .unwrap();
         with_busy_ui(&mut app, |harness| {
-            harness.get_by_label("Reading b.bin\u{2026}");
+            // in the status line and on the start screen
+            let label = "Reading b.bin\u{2026}";
+            assert_eq!(harness.query_all_by_label(label).count(), 2);
         });
         assert!(app.armed.is_none() && app.job.is_none() && app.log.is_none());
         tx.send(Picked::File {
@@ -4888,7 +5381,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_open_is_reported_in_the_side_panel() {
+    fn a_failed_open_is_reported_on_the_start_screen() {
         let mut app = AftermissionApp::default();
         let ctx = Context::default();
         app.open_path(Path::new("no-such-folder/none.bin"), &ctx);

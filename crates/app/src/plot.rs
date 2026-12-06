@@ -620,6 +620,24 @@ impl PlotPanel {
             s.a_key = Some(key);
             true
         });
+        self.forget_position();
+    }
+
+    /// The log is closed: B goes with it, and the playhead, the cursor
+    /// and the view forget it. The series stay picked, as they do from
+    /// one A to the next, but give up their samples, which are most of
+    /// what a plot holds in memory: the next log fills them again.
+    pub fn unload(&mut self) {
+        self.set_b(None);
+        for s in &mut self.selected {
+            s.replace_data(Series::default());
+        }
+        self.forget_position();
+    }
+
+    /// Forget where the log before was read and played: the next one
+    /// starts with no playhead and the whole of its data in view.
+    fn forget_position(&mut self) {
         self.readout.clear();
         self.playhead = None;
         self.cursor = None;
@@ -2155,6 +2173,38 @@ mod tests {
         assert!(!alone.two_sided);
         assert!((alone.to_left(7.0) - 7.0).abs() < 1e-12);
         assert_eq!(alone.right, (6.0, 8.0));
+    }
+
+    #[test]
+    fn a_closed_log_leaves_its_picks_without_their_samples() {
+        let log = LoadedLog::build(
+            dflog::Log::from_bytes(&crate::model::testlog::bytes()),
+            "test.bin".into(),
+        );
+        let mut plot = PlotPanel::default();
+        let roll = SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        };
+        plot.toggle(roll.clone(), &log);
+        plot.set_b(Some((b_log(), 0.0)));
+        plot.seek(1.0);
+        assert!(plot.selected[0].data_b.is_some());
+
+        plot.unload();
+        assert!(plot.is_selected(&roll), "the pick stays");
+        let kept = &plot.selected[0];
+        assert!(kept.data.xs.is_empty() && kept.data.ys.is_empty());
+        assert_eq!(kept.extent, None);
+        assert!(kept.data_b.is_none() && kept.thinned.is_none());
+        assert_eq!(plot.playhead(), None);
+        assert!(plot.readout.is_empty() && plot.resets_view());
+
+        // the next log fills the pick again
+        plot.reload(&log);
+        assert_eq!(plot.selected[0].data.ys.len(), 4);
+        assert_eq!(plot.selected[0].title, "ATT.Roll (deg)");
     }
 
     #[test]

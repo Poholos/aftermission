@@ -23,15 +23,15 @@ a quadcopter arms on a field in Iowa, climbs to 50 m, flies six survey
 legs of 400 m in a crosswind, has its speed raised from the ground
 station and its GPS fail for two seconds on the way, and returns to
 land, eight and a half minutes in all. Every value in it is invented,
-the date included. File > Open demo log opens it, as do the Demo button
-of the empty window and `?demo` on the web page's address: [the demo
-in the browser](https://aftermission.poholos.com/?demo). File > Open demo
-pair opens it beside a second sortie from the same field two hours later,
-flown on retuned gains in a stronger wind with PID logging on, which the
-first does not have, to try comparing two logs: [the pair in the
-browser](https://aftermission.poholos.com/?compare). Map
-tiles © [OpenStreetMap](https://www.openstreetmap.org/copyright)
-contributors.
+the date included. File > Open demo log opens it, as do the start
+screen's Try the demo button and `?demo` on the web page's address: [the
+demo in the browser](https://aftermission.poholos.com/?demo). File > Open
+demo pair, or the start screen's Try a comparison button, opens it
+beside a second sortie from the same field two hours later, flown on
+retuned gains in a stronger wind with PID logging on, which the first
+does not have, to try comparing two logs: [the pair in the
+browser](https://aftermission.poholos.com/?compare). Map tiles ©
+[OpenStreetMap](https://www.openstreetmap.org/copyright) contributors.
 
 | | |
 |---|---|
@@ -89,8 +89,10 @@ The tool is early. What works today:
   the command line. The file is mapped and indexed on a worker thread, so
   the window stays live; the last eight logs are kept under File > Open
   recent. File > Open demo log opens the demo flight above, to try the
-  tool without a log at hand. The items that open a log wait while
-  another is being indexed or an export written.
+  tool without a log at hand. File > Close closes the log, and a second
+  one open beside it, and goes back to the start screen; the series on
+  the plot stay picked for the next log. The items that open a log or
+  close one wait while another is being indexed or an export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,
@@ -221,7 +223,9 @@ page. What differs there:
   there is no second close to ask for. The Parquet export is desktop
   only: its dependency tree and its folder picker have no place in a page.
 - **Map tiles** come from OpenStreetMap through the browser, with the
-  browser's own cache and user agent.
+  browser's own cache and user agent. The log is not uploaded, but the
+  tiles asked for show their server the area flown; View > Map tiles
+  turns them off, before a log is open as well.
 - **Memory.** While a log is read, the browser holds it twice, once as
   the file it read and once in the app's memory, and the app's model on
   top; a wasm program's memory tops out at 4 GB. Logs of a few hundred
@@ -233,8 +237,8 @@ page. What differs there:
 - **`?webgl`** on the page's address makes the app draw through WebGL 2
   instead of WebGPU, for a browser whose WebGPU draws wrong.
 - **`?demo`** on the page's address opens the demo flight as the page
-  loads; File > Open demo log opens it later, and the empty page has a
-  Demo button.
+  loads; File > Open demo log opens it later, and the start screen has
+  a Try the demo button.
   The page holds for a moment while the flight is generated and indexed.
 - **`?compare`** opens the demo pair instead, the two flights side by
   side, and wins over `?demo`; File > Open demo pair opens it later. The
