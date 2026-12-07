@@ -198,14 +198,21 @@ impl EventsPanel {
                     let mut label = RichText::new(text).monospace();
                     let color = match (e.kind, row.slot) {
                         (EventKind::Error, Slot::A) => Some(error_color),
-                        (EventKind::Error, Slot::B) => Some(error_color.gamma_multiply(0.6)),
+                        (EventKind::Error, Slot::B) => {
+                            Some(error_color.gamma_multiply(B_ERROR_OPACITY))
+                        }
                         (_, Slot::B) => Some(weak_color),
                         (_, Slot::A) => None,
                     };
-                    if let Some(color) = color {
+                    // the current row keeps the highlight's own text color:
+                    // red or gray on its blue is hard to read
+                    let is_current = current == Some(index);
+                    if let Some(color) = color
+                        && !is_current
+                    {
                         label = label.color(color);
                     }
-                    let mut response = ui.selectable_label(current == Some(index), label);
+                    let mut response = ui.selectable_label(is_current, label);
                     if row.slot == Slot::B {
                         response = response
                             .on_hover_text(format!("B's {}", timefmt::stamp(time_base_b, e.time)));
@@ -316,6 +323,9 @@ fn kind_tag(kind: EventKind) -> &'static str {
     }
 }
 
+/// B's errors, weaker than A's and still readable.
+const B_ERROR_OPACITY: f32 = 0.8;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +333,35 @@ mod tests {
     use dflog::access::Value;
     use dflog::write::LogWriter;
     use egui_kittest::{Harness, kittest::Queryable as _};
+
+    #[test]
+    fn b_s_errors_are_weaker_than_a_s_and_readable() {
+        for visuals in crate::style::both_visuals() {
+            let (back, error) = (visuals.panel_fill, visuals.error_fg_color);
+            let drawn = back.blend(error.gamma_multiply(B_ERROR_OPACITY));
+            let ratio = crate::style::contrast(drawn, back);
+            assert!(ratio >= 4.5, "dark {}: {ratio}", visuals.dark_mode);
+            assert!(ratio < crate::style::contrast(error, back));
+        }
+    }
+
+    /// The list finds a row by its place times the height it gives each,
+    /// so text that needs more would put every row off.
+    #[test]
+    fn a_row_s_text_fits_its_height() {
+        let mut harness = Harness::new_ui(|ui| {
+            crate::style::apply(ui.ctx());
+            ui.set_style(ui.ctx().global_style());
+            for text in [
+                RichText::new("0:01.000  MSG").monospace(),
+                RichText::new("WP_SPD"),
+            ] {
+                let height = ui.selectable_label(false, text).rect.height();
+                assert!(height <= ui.spacing().interact_size.y, "{height}");
+            }
+        });
+        harness.run();
+    }
 
     /// A log with sixty numbered messages, one a second from 1 s.
     fn notes() -> LoadedLog {

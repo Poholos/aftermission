@@ -19,6 +19,7 @@ use crate::model::{
     LoadedLog, ModeChange, Series, SeriesKey, extent, key_in, nearest_index, nearest_within,
 };
 use crate::settings::Settings;
+use crate::style::line_color;
 use crate::timefmt;
 
 /// Which vertical axis a series reads against.
@@ -752,10 +753,11 @@ impl PlotPanel {
             return;
         }
         let b_open = self.b.is_some();
+        let dark = ui.visuals().dark_mode;
         let mut remove = None;
         ui.horizontal_wrapped(|ui| {
             for (index, s) in self.selected.iter_mut().enumerate() {
-                ui.colored_label(s.color, "\u{25A0}");
+                ui.colored_label(line_color(s.color, dark), "\u{25A0}");
                 // a series for B's side alone is marked as B's, weaker,
                 // so it does not read as one of A's
                 let name = if s.only_b() {
@@ -809,7 +811,10 @@ impl PlotPanel {
         self.sync_hidden(ui.ctx(), reset);
         self.fit_b_extents();
         let map = AxisMap::new(&self.selected);
-        let plot = new_plot(log, settings, map, height, playing, reset);
+        // the grid stays behind the lines: in the text's color, its
+        // default, it would stand out as much as they do
+        let plot = new_plot(log, settings, map, height, playing, reset)
+            .grid_color(ui.visuals().weak_text_color());
 
         let selected = &mut self.selected;
         let hidden = &self.hidden;
@@ -1053,7 +1058,7 @@ impl PlotPanel {
             ui.monospace(timefmt::stamp(log.wall_clock(settings.time_axis), cursor));
             let b_at = self.b.as_ref().map(|b| cursor - b.offset);
             for r in &self.readout {
-                ui.colored_label(r.color, "\u{25A0}");
+                ui.colored_label(line_color(r.color, ui.visuals().dark_mode), "\u{25A0}");
                 ui.label(readout_text(r, cursor, b_at));
             }
         });
@@ -1273,6 +1278,7 @@ impl Lines<'_> {
                 entry.as_ref().map_or(&[], |t| t.points.as_slice())
             }
         };
+        let color = line_color(s.color, plot_ui.ctx().global_style().visuals.dark_mode);
         if s.data_b.is_some() && self.b_offset.is_some() {
             let id = line_id_b(&s.key);
             plot_ui.line(
@@ -1280,7 +1286,7 @@ impl Lines<'_> {
                     format!("{} (B)", s.title),
                     PlotPoints::Borrowed(points(&s.thinned_b, id)),
                 )
-                .color(s.color.gamma_multiply(B_OPACITY))
+                .color(color.gamma_multiply(B_OPACITY))
                 .allow_band(false)
                 .id(line_source_b(&s.key)),
             );
@@ -1292,7 +1298,7 @@ impl Lines<'_> {
                     s.title.clone(),
                     PlotPoints::Borrowed(points(&s.thinned, id)),
                 )
-                .color(s.color)
+                .color(color)
                 .allow_band(false)
                 .id(line_source(&s.key)),
             );
@@ -1789,10 +1795,25 @@ fn nearest(series: &Series, x: f64) -> Option<(f64, f64)> {
     nearest_index(&series.xs, x).map(|i| (series.xs[i], series.ys[i]))
 }
 
-/// A hue per mode number, spread so neighboring numbers differ.
+/// A mode's band: a hue per mode number, spread so neighboring numbers
+/// differ.
 fn mode_color(number: u8) -> Color32 {
+    mode_shade(number, 0.9)
+}
+
+/// A mode's name and tick, in its band's hue: dark on the light theme,
+/// where the band's own color is too pale to read.
+fn mode_text_color(number: u8, dark_mode: bool) -> Color32 {
+    if dark_mode {
+        mode_color(number)
+    } else {
+        mode_shade(number, 0.16)
+    }
+}
+
+fn mode_shade(number: u8, value: f32) -> Color32 {
     let hue = (f32::from(number) * 0.618_034).fract();
-    egui::ecolor::Hsva::new(hue, 0.55, 0.9, 1.0).into()
+    egui::ecolor::Hsva::new(hue, 0.55, value, 1.0).into()
 }
 
 /// The mode bands that reach into `visible`: each mode from its change to
@@ -1931,7 +1952,8 @@ fn time_marks(
     playhead_stroke: Stroke,
 ) {
     if let Some(x) = cursor.filter(|&x| Some(x) != playhead) {
-        let stroke = Stroke::new(1.0, Color32::from_gray(160));
+        let dark = plot_ui.ctx().global_style().visuals.dark_mode;
+        let stroke = Stroke::new(1.0, line_color(Color32::from_gray(160), dark));
         plot_ui.add(TimeMark::new(x, stroke, false));
     }
     if let Some(x) = playhead {
@@ -2056,7 +2078,7 @@ fn mode_labels(
     let painter = ui.painter().with_clip_rect(lane);
     let font = egui::TextStyle::Small.resolve(ui.style());
     for (at, mode) in label_spots(log, offset, transform, strip) {
-        let color = mode_color(mode.number);
+        let color = mode_text_color(mode.number, ui.visuals().dark_mode);
         if ticks {
             let x = transform.position_from_point_x(mode.time + offset);
             painter.line_segment(
@@ -2173,6 +2195,23 @@ mod tests {
         assert!(!alone.two_sided);
         assert!((alone.to_left(7.0) - 7.0).abs() < 1e-12);
         assert_eq!(alone.right, (6.0, 8.0));
+    }
+
+    #[test]
+    fn lines_and_mode_names_show_on_both_themes() {
+        for visuals in crate::style::both_visuals() {
+            let dark = visuals.dark_mode;
+            for back in [visuals.panel_fill, visuals.extreme_bg_color] {
+                for color in PALETTE.into_iter().chain([Color32::from_gray(160)]) {
+                    let ratio = crate::style::contrast(line_color(color, dark), back);
+                    assert!(ratio >= 3.0, "dark {dark}: {color:?} on {back:?}, {ratio}");
+                }
+                for number in 0..=u8::MAX {
+                    let ratio = crate::style::contrast(mode_text_color(number, dark), back);
+                    assert!(ratio >= 4.5, "dark {dark}: mode {number}, {ratio}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -305,6 +305,7 @@ impl AftermissionApp {
         };
         // Our setting outranks the preference eframe restored with egui's memory.
         cc.egui_ctx.set_theme(app.settings.theme);
+        crate::style::apply(&cc.egui_ctx);
         app
     }
 
@@ -1052,6 +1053,12 @@ impl AftermissionApp {
         #[cfg(test)]
         let window_scope = ui.scope_id();
         let ctx = ui.ctx().clone();
+        // A context the app did not make, as a test's, gets the sizes and
+        // colors here, this frame included.
+        if !crate::style::is_applied(ui.style()) {
+            crate::style::apply(&ctx);
+            ui.set_style(ctx.global_style());
+        }
         self.poll(&ctx);
         #[cfg(any(target_arch = "wasm32", test))]
         self.tick_armed(&ctx);
@@ -1475,7 +1482,7 @@ impl AftermissionApp {
         );
         ui.label(TAGLINE);
         ui.add_space(16.0);
-        // The side panel, which has the error beside a log, is away.
+        // The line above the plot, which has the error beside a log, is away.
         if self.error_ui(ui) {
             ui.add_space(8.0);
         }
@@ -1644,10 +1651,17 @@ impl AftermissionApp {
     /// The transport: play and pause, a step back and one forward, the
     /// playhead's time since the log's first and the log's length, the
     /// time of day on the UTC axis, a slider to scrub, and the speed.
+    /// Where the slider would have no room among them, it goes under them.
     /// Disabled for a log without a timed record, and under an export's
     /// window.
     fn transport_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
         let range = log.time_range();
+        let clock = log.wall_clock(self.settings.time_axis);
+        // By the width alone, and not by what the row leaves: the time
+        // grows a digit as it passes ten minutes, and a slider that moved
+        // under a drag would lose it.
+        let needs = TRANSPORT_WIDTH + if clock.is_some() { CLOCK_WIDTH } else { 0.0 };
+        let slider_below = ui.available_width() < needs;
         ui.add_enabled_ui(range.is_some() && !self.exporting(), |ui| {
             ui.horizontal(|ui| {
                 let (icon, tip) = if self.playback.is_playing() {
@@ -1688,7 +1702,7 @@ impl AftermissionApp {
                     timefmt::boot_time(at - start, 0.1),
                     timefmt::boot_time(end - start, 0.1)
                 ));
-                if let Some(base) = log.wall_clock(self.settings.time_axis) {
+                if let Some(base) = clock {
                     ui.monospace(timefmt::utc_time(base.wall_clock_unix_ms(at * 1000.0), 1.0));
                 }
                 // Follow and the speed at the right end, and the slider
@@ -1708,27 +1722,38 @@ impl AftermissionApp {
                         })
                         .response
                         .on_hover_text("Speed ([ and ])");
-                    ui.spacing_mut().slider_width = ui.available_width();
-                    let mut time = at;
-                    let slider = ui.add(
-                        egui::Slider::new(&mut time, start..=end)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    )
-                    .on_hover_text("Seek through the log");
-                    // a drag pauses while it lasts; a click seeks
-                    if slider.drag_started() {
-                        self.playback.begin_scrub();
-                    }
-                    if slider.changed() {
-                        self.plot.seek(time);
-                    }
-                    if slider.drag_stopped() {
-                        self.playback.end_scrub();
+                    if !slider_below {
+                        self.seek_slider(ui, start..=end);
                     }
                 });
             });
+            if slider_below && let Some(range) = log.time_range() {
+                self.seek_slider(ui, range);
+            }
         });
+    }
+
+    /// The slider that seeks through `range`, as wide as there is room.
+    fn seek_slider(&mut self, ui: &mut egui::Ui, range: std::ops::RangeInclusive<f64>) {
+        ui.spacing_mut().slider_width = ui.available_width();
+        let mut time = self.plot.playhead().unwrap_or(*range.start());
+        let slider = ui
+            .add(
+                egui::Slider::new(&mut time, range)
+                    .show_value(false)
+                    .trailing_fill(true),
+            )
+            .on_hover_text("Seek through the log");
+        // a drag pauses while it lasts; a click seeks
+        if slider.drag_started() {
+            self.playback.begin_scrub();
+        }
+        if slider.changed() {
+            self.plot.seek(time);
+        }
+        if slider.drag_stopped() {
+            self.playback.end_scrub();
+        }
     }
 
     fn about_ui(&mut self, ctx: &Context) {
@@ -2289,6 +2314,12 @@ fn set_title(_ctx: &Context, title: &str) {
         document.set_title(title);
     }
 }
+
+/// The width the transport takes in one row, with about a hundred points
+/// of slider.
+const TRANSPORT_WIDTH: f32 = 520.0;
+/// What the time of day adds to it on the UTC axis.
+const CLOCK_WIDTH: f32 = 80.0;
 
 /// What the start screen says under the name.
 const TAGLINE: &str =
@@ -5426,6 +5457,30 @@ mod tests {
     }
 
     #[test]
+    fn the_slider_has_room_in_a_window_of_any_width() {
+        let ctx = Context::default();
+        for axis in [TimeAxis::Boot, TimeAxis::Utc] {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            app.settings.time_axis = axis;
+            app.open_demo(&ctx);
+            wait(&mut app, &ctx);
+            let mut harness = Harness::builder()
+                .build_ui_state(|ui, app: &mut AftermissionApp| app.show(ui), app);
+            for width in [800.0, 1000.0, 1100.0, 1200.0, 1280.0, 1440.0] {
+                window(&mut harness, width, 800.0);
+                let slider = harness.get_by_role(egui::accesskit::Role::Slider).rect();
+                assert!(slider.width() >= 80.0, "{axis:?} {width}: {slider:?}");
+                let follow = harness.get_by_label("Follow").rect();
+                assert!(
+                    slider.right() <= follow.left() || slider.top() >= follow.bottom(),
+                    "{axis:?} {width}: {slider:?} {follow:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_file_that_is_not_a_log_leaves_what_is_on_screen() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = Context::default();
@@ -5583,8 +5638,8 @@ mod tests {
         harness.state_mut().plot.clear();
         harness.get_by_label_contains("GPS (").click();
         harness.run();
-        harness.get_by_label("Spd (m/s)").click();
-        harness.run();
+        click_in_tree(&mut harness, "Spd (m/s)");
+        assert_eq!(harness.state().plot().showing().count(), 1);
         harness.state_mut().settings.side_panel = false;
         harness.run();
         harness.get_by_label("Parameters").click();
@@ -5606,12 +5661,10 @@ mod tests {
         harness.state_mut().settings.side_panel = true;
         harness.run();
         // GPS folds again and ATT unfolds
-        harness.get_by_label_contains("GPS (").click();
-        harness.get_by_label_contains("ATT (").click();
-        harness.run();
-        harness.get_by_label("Roll (deg)").click();
-        harness.get_by_label("DesRoll (deg)").click();
-        harness.run();
+        for label in ["GPS (", "ATT (", "Roll (deg)", "DesRoll (deg)"] {
+            click_in_tree(&mut harness, label);
+        }
+        assert_eq!(harness.state().plot().showing().count(), 2);
         let settings = &mut harness.state_mut().settings;
         settings.side_panel = false;
         settings.show_map = false;
@@ -5922,6 +5975,27 @@ mod tests {
             egui::pos2(rect.center().x, rect.min.y),
             egui::vec2(0.0, dy),
         );
+    }
+
+    /// Click the first row of the side panel's tree whose text starts with
+    /// `label`, scrolled into view first: a click on a row past the
+    /// window's edge would miss it.
+    fn click_in_tree(harness: &mut Harness<'_, AftermissionApp>, label: &str) {
+        for scroll in [true, false] {
+            let row = harness
+                .get_all(
+                    egui_kittest::kittest::By::new()
+                        .predicate(|node| node.label().is_some_and(|text| text.starts_with(label))),
+                )
+                .next()
+                .expect("a row with the label");
+            if scroll {
+                row.scroll_to_me();
+            } else {
+                row.click();
+            }
+            harness.run();
+        }
     }
 
     /// Drag the side panel's right edge by `dx` points, left when negative.
