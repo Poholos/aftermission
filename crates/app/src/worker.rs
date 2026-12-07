@@ -61,9 +61,20 @@ pub enum Kind {
     Export,
 }
 
+/// Whose log it is. A path does not tell: the demo has none, nor has a
+/// file the browser read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    /// One of the demo's flights.
+    Demo,
+    /// A log the person opened.
+    Person,
+}
+
 /// A log modeled, and the file it came from.
 #[derive(Debug)]
 pub struct Opened {
+    pub origin: Origin,
     /// None for a log with no path to open again: the bytes the browser
     /// read, or the demo.
     pub path: Option<PathBuf>,
@@ -78,6 +89,7 @@ pub enum Done {
     /// no path to open again. For a pair, opened in one job as A and B,
     /// `b` holds B's own outcome, so A opens while B fails.
     Opened {
+        origin: Origin,
         path: Option<PathBuf>,
         log: Box<LoadedLog>,
         b: Option<Result<Opened, String>>,
@@ -119,8 +131,13 @@ impl Job {
             std::fs::metadata(&path).ok().map(|m| m.len()),
         ) + slot.suffix();
         Self::run(Kind::Open(slot), path.clone(), label, ctx, move || {
-            let Opened { path, log } = open_file(path)?;
-            Ok(Done::Opened { path, log, b: None })
+            let Opened { origin, path, log } = open_file(path)?;
+            Ok(Done::Opened {
+                origin,
+                path,
+                log,
+                b: None,
+            })
         })
     }
 
@@ -138,9 +155,14 @@ impl Job {
             Slot::B.suffix()
         );
         Self::run(Kind::Open(Slot::A), a.clone(), label, ctx, move || {
-            let Opened { path, log } = open_file(a)?;
+            let Opened { origin, path, log } = open_file(a)?;
             let b = Some(open_file(b));
-            Ok(Done::Opened { path, log, b })
+            Ok(Done::Opened {
+                origin,
+                path,
+                log,
+                b,
+            })
         })
     }
 
@@ -159,6 +181,7 @@ impl Job {
             move || {
                 let log = model(Log::from_source(bytes.into()), name)?;
                 Ok(Done::Opened {
+                    origin: Origin::Person,
                     path: None,
                     log,
                     b: None,
@@ -178,8 +201,13 @@ impl Job {
             label,
             ctx,
             || {
-                let Opened { path, log } = demo_flight(Flight::A);
-                Ok(Done::Opened { path, log, b: None })
+                let Opened { origin, path, log } = demo_flight(Flight::A);
+                Ok(Done::Opened {
+                    origin,
+                    path,
+                    log,
+                    b: None,
+                })
             },
         )
     }
@@ -195,9 +223,14 @@ impl Job {
             label,
             ctx,
             || {
-                let Opened { path, log } = demo_flight(Flight::A);
+                let Opened { origin, path, log } = demo_flight(Flight::A);
                 let b = Some(Ok(demo_flight(Flight::B)));
-                Ok(Done::Opened { path, log, b })
+                Ok(Done::Opened {
+                    origin,
+                    path,
+                    log,
+                    b,
+                })
             },
         )
     }
@@ -250,6 +283,7 @@ fn open_file(path: PathBuf) -> Result<Opened, String> {
     let log = Log::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let log = model(log, file_name(&path))?;
     Ok(Opened {
+        origin: Origin::Person,
         path: Some(path),
         log,
     })
@@ -314,6 +348,7 @@ fn starts_as_tlog(data: &[u8]) -> bool {
 fn demo_flight(flight: Flight) -> Opened {
     let log = Log::from_source(demo::bytes(flight).into());
     Opened {
+        origin: Origin::Demo,
         path: None,
         log: Box::new(LoadedLog::build(log, flight.name().to_string())),
     }
@@ -399,6 +434,7 @@ mod tests {
         let kb = std::fs::metadata(&path).unwrap().len() as f64 / 1e6;
         assert_eq!(job.label, format!("Indexing flight.bin ({kb:.1} MB)"));
         let Done::Opened {
+            origin: Origin::Person,
             path: opened,
             log,
             b: None,
@@ -430,7 +466,13 @@ mod tests {
         assert_eq!(job.kind, Kind::Open(Slot::A));
         assert_eq!(job.label, "Generating the demo log");
         assert_eq!(job.path, PathBuf::from("demo.bin"));
-        let Done::Opened { path, log, b: None } = wait(&mut job).unwrap() else {
+        let Done::Opened {
+            origin: Origin::Demo,
+            path,
+            log,
+            b: None,
+        } = wait(&mut job).unwrap()
+        else {
             panic!("an open job opens one log");
         };
         assert_eq!(path, None);
@@ -444,6 +486,7 @@ mod tests {
         assert_eq!(job.kind, Kind::Open(Slot::A));
         assert_eq!(job.label, "Generating the demo pair");
         let Done::Opened {
+            origin: Origin::Demo,
             path: None,
             log,
             b: Some(Ok(b)),
@@ -474,6 +517,7 @@ mod tests {
             format!("Indexing flight.bin ({mb:.1} MB), then baseline.bin ({mb:.1} MB) as B")
         );
         let Done::Opened {
+            origin: Origin::Person,
             path,
             log,
             b: Some(Ok(opened)),

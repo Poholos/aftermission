@@ -25,12 +25,13 @@ station and its GPS fail for two seconds on the way, and returns to
 land, eight and a half minutes in all. Every value in it is invented,
 the date included. File > Open demo log opens it, as do the start
 screen's Try the demo button and `?demo` on the web page's address: [the
-demo in the browser](https://aftermission.poholos.com/?demo). File > Open
-demo pair, or the start screen's Try a comparison button, opens it
-beside a second sortie from the same field two hours later, flown on
-retuned gains in a stronger wind with PID logging on, which the first
-does not have, to try comparing two logs: [the pair in the
-browser](https://aftermission.poholos.com/?compare). Map tiles ©
+demo in the browser](https://aftermission.poholos.com/?demo). It opens
+with desired roll and roll plotted, unless the plot already has a series
+on it. File > Open demo pair, or the start screen's Try a comparison
+button, opens it beside a second sortie from the same field two hours
+later, flown on retuned gains in a stronger wind with PID logging on,
+which the first does not have, to try comparing two logs: [the pair in
+the browser](https://aftermission.poholos.com/?compare). Map tiles ©
 [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors.
 
 | | |
@@ -93,7 +94,8 @@ The tool is early. What works today:
   archive or a telemetry log. File > Open demo log opens the demo flight
   above, to try the tool without a log at hand. File > Close closes the
   log, and a second one open beside it, and goes back to the start
-  screen; the series on the plot stay picked for the next log. The items
+  screen; the series on the plot stay picked for the next log, except the
+  two the demo opens with, if you left them as they were. The items
   that open a log or close one wait while another is being indexed or an
   export written.
 - **The side panel** lists every message type in the log with its record

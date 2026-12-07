@@ -36,6 +36,8 @@ use std::f64::consts::TAU;
 use dflog::access::Value;
 use dflog::write::LogWriter;
 
+use crate::model::SeriesKey;
+
 /// What the opened log is called.
 pub const NAME: &str = "demo.bin";
 /// What the second sortie, flight B, is called: no slot's letter in it,
@@ -45,6 +47,17 @@ pub const NAME_SECOND: &str = "demo2.bin";
 pub const LABEL: &str = "Generating the demo log";
 /// What it says while the pair is.
 pub const PAIR_LABEL: &str = "Generating the demo pair";
+
+/// What the plot shows when the demo opens on an empty one: the roll the
+/// controller asked for against the roll flown. Both flights log them.
+#[must_use]
+pub fn default_picks() -> [SeriesKey; 2] {
+    ["DesRoll", "Roll"].map(|field| SeriesKey {
+        type_name: "ATT".into(),
+        field: field.into(),
+        instance: None,
+    })
+}
 
 /// Home: a field about 5 km south of Morrison in Grundy County, Iowa,
 /// clear of the airports, towers and wind farms on the sectional chart.
@@ -1752,7 +1765,7 @@ impl Noise {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{EventKind, LoadedLog, SeriesKey};
+    use crate::model::{EventKind, LoadedLog};
     use crate::modes::Vehicle;
     use dflog::Log;
 

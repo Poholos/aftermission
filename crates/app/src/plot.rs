@@ -263,11 +263,24 @@ struct PlotB {
     offset: f64,
 }
 
+/// Who picked the series on the plot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum PickedBy {
+    /// The person, who keeps them from one log to the next.
+    #[default]
+    Person,
+    /// The app, through [`PlotPanel::pick_default`], and the person has
+    /// changed nothing about them: they go with the log they were picked
+    /// for.
+    App,
+}
+
 /// The plot's state: what is drawn, where the playhead is and what the
 /// cursor is over.
 #[derive(Debug, Default)]
 pub struct PlotPanel {
     pub selected: Vec<Selected>,
+    picked_by: PickedBy,
     next_color: usize,
     /// The samples at the cursor, one per series. The pointer leaving
     /// the plot leaves values in it, so they stay readable and the row
@@ -371,6 +384,14 @@ impl PlotPanel {
         self.selected.iter().any(|s| s.a_key.as_ref() == Some(key))
     }
 
+    /// Whether a field of A's type `name` is on the plot, in any instance.
+    #[must_use]
+    pub fn has_type(&self, name: &str) -> bool {
+        self.selected
+            .iter()
+            .any(|s| s.a_key.as_ref().is_some_and(|key| key.type_name == name))
+    }
+
     /// Add A's field `key` to the plot, or take it off when it is on, by
     /// the rule [`Self::is_selected`] ticks it by. A series that cannot be
     /// extracted leaves its reason in `error`.
@@ -380,8 +401,7 @@ impl PlotPanel {
             .iter()
             .position(|s| s.a_key.as_ref() == Some(&key))
         {
-            self.selected.remove(index);
-            self.refresh_readout();
+            self.remove(index);
             return;
         }
         match log.series(&key) {
@@ -394,6 +414,7 @@ impl PlotPanel {
                 s.unit = unit;
                 s.extract_b(self.b.as_ref().map(|b| &*b.log));
                 self.selected.push(s);
+                self.picked_by = PickedBy::Person;
                 self.error = None;
                 self.refresh_readout();
             }
@@ -424,8 +445,7 @@ impl PlotPanel {
             .iter()
             .position(|s| s.only_b() && s.b_key.as_ref() == Some(&key))
         {
-            self.selected.remove(index);
-            self.refresh_readout();
+            self.remove(index);
             return;
         }
         let Some(b) = self.b.as_ref().map(|b| Arc::clone(&b.log)) else {
@@ -443,6 +463,7 @@ impl PlotPanel {
         }
         self.next_color += 1;
         self.selected.push(s);
+        self.picked_by = PickedBy::Person;
         self.error = None;
         self.refresh_readout();
     }
@@ -458,7 +479,32 @@ impl PlotPanel {
     pub fn remove(&mut self, index: usize) {
         if index < self.selected.len() {
             self.selected.remove(index);
+            self.picked_by = PickedBy::Person;
             self.refresh_readout();
+        }
+    }
+
+    /// Put A's fields `keys` on an empty plot, from the first color on; a
+    /// plot with a series on it stays as it is. They go with the log, by
+    /// [`Self::drop_default`], until the person adds a series, takes one
+    /// off, moves one to the other axis or swaps the logs: from then on
+    /// they are the person's own picks.
+    pub fn pick_default(&mut self, keys: impl IntoIterator<Item = SeriesKey>, log: &LoadedLog) {
+        if !self.selected.is_empty() {
+            return;
+        }
+        self.clear();
+        for key in keys {
+            self.toggle(key, log);
+        }
+        self.picked_by = PickedBy::App;
+    }
+
+    /// Take the series [`Self::pick_default`] picked off again, unless the
+    /// person has made them their own.
+    pub fn drop_default(&mut self) {
+        if self.picked_by == PickedBy::App {
+            self.clear();
         }
     }
 
@@ -503,8 +549,11 @@ impl PlotPanel {
     /// took. The lines hidden through the legend swap sides, and the
     /// playhead, the cursor and a zoomed view move by `offset` onto the
     /// new A's clock, where the same moment is, the playhead kept within
-    /// the new A's range, and a zoomed view then panned onto it.
+    /// the new A's range, and a zoomed view then panned onto it. Default
+    /// picks are the person's from here on: they have compared two logs on
+    /// them, and one of the two may be their own.
     pub fn swap(&mut self, a: &LoadedLog, b: Arc<LoadedLog>, offset: f64) {
+        self.picked_by = PickedBy::Person;
         for s in &mut self.selected {
             // A's side found as B's is, so the instance B drew a moment
             // ago for this series is A's now; the series keeps its key
@@ -553,6 +602,7 @@ impl PlotPanel {
     /// the events list has yet to follow still waits for it.
     pub fn clear(&mut self) {
         self.selected.clear();
+        self.picked_by = PickedBy::Person;
         self.next_color = 0;
         self.readout.clear();
         self.cursor = self.playhead;
@@ -627,8 +677,10 @@ impl PlotPanel {
     /// The log is closed: B goes with it, and the playhead, the cursor
     /// and the view forget it. The series stay picked, as they do from
     /// one A to the next, but give up their samples, which are most of
-    /// what a plot holds in memory: the next log fills them again.
+    /// what a plot holds in memory: the next log fills them again. Default
+    /// picks go with the log.
     pub fn unload(&mut self) {
+        self.drop_default();
         self.set_b(None);
         for s in &mut self.selected {
             s.replace_data(Series::default());
@@ -778,6 +830,7 @@ impl PlotPanel {
                     .clicked()
                 {
                     s.axis = s.axis.flipped();
+                    self.picked_by = PickedBy::Person;
                 }
                 if ui.small_button("\u{d7}").on_hover_text("Remove").clicked() {
                     remove = Some(index);

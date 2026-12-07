@@ -80,6 +80,10 @@ pub fn types(
         shown += 1;
         egui::CollapsingHeader::new(format!("{} ({})", t.name, t.count))
             .id_salt(("type", t.id))
+            // read the first time the type is ever listed, and the state
+            // kept from then on: the demo, which opens with a plot, shows
+            // the boxes ticked for it, and so where to pick more
+            .default_open(plot.has_type(&t.name))
             .open(open)
             .show(ui, |ui| {
                 if t.instances.is_empty() {

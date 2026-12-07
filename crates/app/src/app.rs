@@ -20,7 +20,6 @@ use egui::{Align2, Color32, Context};
 
 use crate::align::{self, Lineup};
 use crate::csv::{self, Column, Digits, Export};
-#[cfg(any(target_arch = "wasm32", test))]
 use crate::demo;
 use crate::events::EventsPanel;
 use crate::filter::Filter;
@@ -37,7 +36,7 @@ use crate::plot::PlotPanel;
 use crate::settings::{Align, BottomTab, Settings, TimeAxis};
 use crate::timefmt;
 use crate::tree;
-use crate::worker::{self, Done, Job, Kind, Opened, Slot};
+use crate::worker::{self, Done, Job, Kind, Opened, Origin, Slot};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -389,8 +388,9 @@ impl AftermissionApp {
     /// Close the log, and B with it, as File > Close does: the window is
     /// back at the start screen, and what the logs held in memory is
     /// free, the samples on the plot included. The series stay picked
-    /// for the next log. Not while a job runs or a file is read: an
-    /// export reads the log, and a B on its way would land beside no A.
+    /// for the next log, unless they are the demo's own. Not while a job
+    /// runs or a file is read: an export reads the log, and a B on its
+    /// way would land beside no A.
     fn close(&mut self, ctx: &Context) {
         if self.pair_busy().is_some() || self.log.take().is_none() {
             return;
@@ -714,11 +714,17 @@ impl AftermissionApp {
         // a refusal made while the job ran is over with it
         self.notice = None;
         match result {
-            Ok(Done::Opened { path, log, b }) => {
+            Ok(Done::Opened {
+                origin,
+                path,
+                log,
+                b,
+            }) => {
+                let opened = Opened { origin, path, log };
                 if kind == Kind::Open(Slot::B) {
-                    self.land_b(Opened { path, log });
+                    self.land_b(opened);
                 } else {
-                    self.land_a(path, log, b);
+                    self.land_a(opened, b);
                 }
                 self.retitle(ctx);
             }
@@ -752,16 +758,18 @@ impl AftermissionApp {
 
     /// A new A, opened: every panel starts over on it, and B closes, so
     /// the two on screen are a pair chosen together. For a pair, its B
-    /// lands beside it, or its error names B.
-    fn land_a(
-        &mut self,
-        path: Option<PathBuf>,
-        log: Box<LoadedLog>,
-        b: Option<Result<Opened, String>>,
-    ) {
+    /// lands beside it, or its error names B. The demo fills an empty plot
+    /// with its default picks, which the person's own log drops again.
+    fn land_a(&mut self, Opened { origin, path, log }: Opened, b: Option<Result<Opened, String>>) {
         tracing::info!(name = %log.name, records = log.records(), "log opened");
         self.start_over();
+        if origin == Origin::Person {
+            self.plot.drop_default();
+        }
         self.plot.reload(&log);
+        if origin == Origin::Demo {
+            self.plot.pick_default(demo::default_picks(), &log);
+        }
         self.log = Some(Arc::from(log));
         self.log_b = None;
         self.only_in_b = None;
@@ -801,7 +809,7 @@ impl AftermissionApp {
     /// the way the settings keep. Nothing else moves: the playhead, the
     /// view and the series stay as they were, and each series takes B's
     /// side.
-    fn land_b(&mut self, Opened { path, log }: Opened) {
+    fn land_b(&mut self, Opened { path, log, .. }: Opened) {
         let Some(a) = &self.log else {
             // nothing opens B without an A to compare it with
             tracing::warn!(name = %log.name, "a log B with no A; dropped");
@@ -3839,7 +3847,14 @@ mod tests {
                 "flight.bin".into(),
                 "Indexing flight.bin".into(),
                 ctx.clone(),
-                move || Ok(Done::Opened { path, log, b: None }),
+                move || {
+                    Ok(Done::Opened {
+                        origin: Origin::Person,
+                        path,
+                        log,
+                        b: None,
+                    })
+                },
             ));
             wait(&mut app, &ctx);
             assert_eq!(app.settings.recent, expected);
@@ -4445,6 +4460,7 @@ mod tests {
                 ctx.clone(),
                 move || {
                     Ok(Done::Opened {
+                        origin: Origin::Person,
                         path: Some("logs/a.bin".into()),
                         log,
                         b: Some(b),
@@ -4453,6 +4469,7 @@ mod tests {
             )
         };
         app.job = Some(pair(Ok(Opened {
+            origin: Origin::Person,
             path: Some("logs/b.bin".into()),
             log: model("b.bin"),
         })));
@@ -4796,6 +4813,9 @@ mod tests {
         // types, and a tick plots one from B
         let pidr = app.log_b().unwrap().type_named("PIDR").unwrap().count;
         with_ui(&mut app, |harness| {
+            // ATT folded, so the list's end is in the window to click
+            harness.get_by_label_contains("ATT (").click();
+            harness.run();
             harness.get_by_label("Only in B (4)").click();
             harness.run();
             harness.get_by_label(&format!("PIDR ({pidr})")).click();
@@ -4809,7 +4829,9 @@ mod tests {
             field: "Tar".into(),
             instance: None,
         }));
-        assert_eq!(app.plot().showing().count(), 0, "B's, no A series");
+        // beside the two the pair opened with, which are A's
+        assert_eq!(app.plot().selected.len(), 3);
+        assert_eq!(app.plot().showing().count(), 2, "B's pick is none of A's");
     }
 
     #[test]
@@ -4902,6 +4924,176 @@ mod tests {
         assert!(app.error.is_none(), "{:?}", app.error);
         assert_eq!(app.log().unwrap().name, demo::NAME);
         assert_eq!(app.log_b().unwrap().name, demo::NAME_SECOND);
+    }
+
+    /// What is on the plot, by key.
+    fn picked(app: &AftermissionApp) -> Vec<String> {
+        app.plot().selected.iter().map(|s| s.key.label()).collect()
+    }
+
+    /// Open the demo in `app` and wait until the job is done.
+    fn demo_opened(app: &mut AftermissionApp) {
+        let ctx = Context::default();
+        app.open_demo(&ctx);
+        wait(app, &ctx);
+        assert_eq!(app.log().unwrap().name, demo::NAME);
+    }
+
+    /// The app with the demo open and its default picks on the plot.
+    fn demo_app() -> AftermissionApp {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        demo_opened(&mut app);
+        assert_eq!(picked(&app), DEMO_PICKS);
+        app
+    }
+
+    const DEMO_PICKS: [&str; 2] = ["ATT.DesRoll", "ATT.Roll"];
+
+    fn att(field: &str) -> crate::model::SeriesKey {
+        crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: field.into(),
+            instance: None,
+        }
+    }
+
+    #[test]
+    fn the_demo_opens_with_roll_plotted_and_the_pair_with_both_flights() {
+        let ctx = Context::default();
+        let mut app = demo_app();
+        assert!(app.plot().selected.iter().all(|s| !s.data.ys.is_empty()));
+        with_ui(&mut app, |harness| {
+            assert!(harness.get_all_by_label("ATT.DesRoll (deg)").count() >= 1);
+            assert!(harness.get_all_by_label("ATT.Roll (deg)").count() >= 1);
+            // ATT alone starts unfolded: the two ticked, the rest to tick
+            harness.get_by_label("DesRoll (deg)");
+            assert!(harness.query_by_label("Spd (m/s)").is_none());
+            // and stays so with the last of them unticked
+            for field in ["DesRoll (deg)", "Roll (deg)"] {
+                harness.get_by_label(field).click();
+                harness.run();
+            }
+            harness.get_by_label("DesPitch (deg)");
+        });
+        assert!(picked(&app).is_empty());
+
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        app.open_demo_pair(&ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(picked(&app), DEMO_PICKS);
+        let both = |s: &crate::plot::Selected| {
+            !s.data.ys.is_empty() && s.data_b.as_ref().is_some_and(|b| !b.ys.is_empty())
+        };
+        assert!(app.plot().selected.iter().all(both));
+    }
+
+    #[test]
+    fn the_demo_adds_nothing_to_a_plot_with_a_pick_and_fills_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        assert!(picked(&app).is_empty(), "a file gets no default");
+        app.toggle_series(att("Pitch"));
+        demo_opened(&mut app);
+        assert_eq!(picked(&app), ["ATT.Pitch"]);
+
+        // emptied by hand, the plot gets the default from the next demo,
+        // in the colors it always has
+        let colors = |app: &AftermissionApp| -> Vec<Color32> {
+            app.plot().selected.iter().map(|s| s.color).collect()
+        };
+        let mut app = demo_app();
+        let first = colors(&app);
+        app.toggle_series(att("Roll"));
+        app.toggle_series(att("DesRoll"));
+        assert!(picked(&app).is_empty());
+        demo_opened(&mut app);
+        assert_eq!(picked(&app), DEMO_PICKS);
+        assert_eq!(colors(&app), first);
+    }
+
+    #[test]
+    fn the_demos_picks_go_with_it_when_a_log_lands_or_it_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let flight = dir.path().join("flight.bin");
+        std::fs::write(&flight, crate::model::testlog::bytes()).unwrap();
+        let first = demo_app().plot().selected[0].color;
+
+        let by_file: fn(&mut AftermissionApp, &Path) = reopen;
+        let by_bytes = |app: &mut AftermissionApp, _: &Path| {
+            let ctx = Context::default();
+            app.job = Some(Job::open_bytes(
+                "flight.bin".into(),
+                crate::model::testlog::bytes(),
+                Slot::A,
+                ctx.clone(),
+            ));
+            wait(app, &ctx);
+        };
+        let by_close = |app: &mut AftermissionApp, path: &Path| {
+            app.close(&Context::default());
+            assert!(app.log().is_none());
+            reopen(app, path);
+        };
+        for leave in [by_file, by_bytes, by_close] {
+            // a second opening of the demo leaves them the demo's
+            let mut app = demo_app();
+            demo_opened(&mut app);
+            leave(&mut app, &flight);
+            assert_eq!(app.log().unwrap().name, "flight.bin");
+            assert!(picked(&app).is_empty(), "{:?}", picked(&app));
+            // the person's first pick takes the first color
+            app.toggle_series(att("Pitch"));
+            assert_eq!(app.plot().selected[0].color, first);
+
+            // a pick added or one taken off makes them the person's; the
+            // file logs no desired roll
+            let mut app = demo_app();
+            app.toggle_series(att("Pitch"));
+            leave(&mut app, &flight);
+            assert_eq!(picked(&app), ["ATT.Roll", "ATT.Pitch"]);
+            let mut app = demo_app();
+            app.toggle_series(att("DesRoll"));
+            leave(&mut app, &flight);
+            assert_eq!(picked(&app), ["ATT.Roll"]);
+
+            // so does a move to the other axis
+            let mut app = demo_app();
+            with_ui(&mut app, |harness| {
+                harness.get_all_by_label("L").nth(1).unwrap().click();
+                harness.run();
+            });
+            leave(&mut app, &flight);
+            assert_eq!(picked(&app), ["ATT.Roll"]);
+        }
+
+        // closed and opened again, the demo has them back
+        let mut app = demo_app();
+        app.close(&ctx);
+        assert!(picked(&app).is_empty());
+        demo_opened(&mut app);
+        assert_eq!(picked(&app), DEMO_PICKS);
+    }
+
+    #[test]
+    fn a_swap_makes_the_demos_picks_the_persons() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let own = dir.path().join("own.bin");
+        std::fs::write(&own, crate::model::testlog::b_extra_bytes()).unwrap();
+        let mut app = demo_app();
+        compare(&mut app, &own);
+        assert_eq!(picked(&app), DEMO_PICKS);
+        app.apply(PairAction::Swap, &ctx);
+        assert_eq!(app.log().unwrap().name, "own.bin");
+        assert_eq!(picked(&app), DEMO_PICKS);
+        app.close_b(&ctx);
+        assert!(app.log_b().is_none());
+        assert_eq!(picked(&app), DEMO_PICKS);
+        reopen(&mut app, &own);
+        assert_eq!(picked(&app), DEMO_PICKS);
     }
 
     /// Run one frame of the app on `ctx`, as the browser would between
@@ -5586,6 +5778,8 @@ mod tests {
         app.settings.time_axis = TimeAxis::Utc;
         app.open_demo(&ctx);
         wait(&mut app, &ctx);
+        // the shots pick their own series
+        app.plot.clear();
         let fault = event_time(&app, "GPS: unhealthy");
         let speed_change = event_time(&app, "WP_SPD 8 -> 10");
         let turn = event_time(&app, "Mission: 4 WP");
@@ -5701,6 +5895,8 @@ mod tests {
         settings.bottom_tab = BottomTab::Parameters;
         app.open_demo_pair(&ctx);
         wait(&mut app, &ctx);
+        // the shot picks its own series
+        app.plot.clear();
         let pitch = SeriesKey {
             type_name: "ATT".into(),
             field: "Pitch".into(),
@@ -5907,8 +6103,9 @@ mod tests {
         w.into_bytes()
     }
 
-    /// Put the ten series `keys` name on the plot.
+    /// Put the ten series `keys` name on the plot, and no others.
     fn ten_series(app: &mut AftermissionApp, keys: &[(&str, &str, Option<i64>)]) {
+        app.plot.clear();
         for (type_name, field, instance) in keys {
             app.toggle_series(crate::model::SeriesKey {
                 type_name: (*type_name).into(),
