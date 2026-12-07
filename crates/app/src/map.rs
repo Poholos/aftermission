@@ -264,7 +264,7 @@ impl MapPanel {
             });
             return None;
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if !track.is_empty() {
                 ui.weak(format!(
                     "Track from {} ({} points)",

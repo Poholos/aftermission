@@ -369,7 +369,7 @@ impl ParamsPanel {
     ) -> Option<f64> {
         let before = self.narrowing();
         let (mut rows, counts) = self.rows(log, b);
-        ui.horizontal(|ui| {
+        crate::app::toolbar(ui, |ui| {
             if has_defaults(log, b) {
                 ui.toggle_value(&mut self.off_default, "Not default");
             }

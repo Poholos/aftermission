@@ -70,6 +70,10 @@ struct Row<'a> {
     event: &'a Event,
 }
 
+/// The least width of a list whose rows give the date on the UTC axis: in
+/// less it would leave no room for the message.
+const DATED_WIDTH: f32 = 400.0;
+
 impl EventsPanel {
     /// A new log is on: nothing of the last one is highlighted.
     pub fn reload(&mut self) {
@@ -113,7 +117,9 @@ impl EventsPanel {
     ) -> Option<(Slot, f64)> {
         // the panel's whole room: nothing is laid out in it yet
         self.note_hand_scroll(ui, ui.max_rect());
-        ui.horizontal(|ui| {
+        // before the toolbar, whose one row can reach past the panel
+        let width = ui.available_width();
+        crate::app::toolbar(ui, |ui| {
             for (kind, shown) in KINDS.iter().zip(&mut self.shown) {
                 ui.toggle_value(shown, kind_name(*kind));
             }
@@ -164,8 +170,6 @@ impl EventsPanel {
         let scroll_to = (room && (reached || followed)).then(|| current.unwrap_or(0));
         let time_base = log.wall_clock(settings.time_axis);
         let time_base_b = b.and_then(|(b, _)| b.wall_clock(settings.time_axis));
-        let error_color = ui.visuals().error_fg_color;
-        let weak_color = ui.visuals().weak_text_color();
 
         let mut seek = None;
         let row_height = ui.spacing().interact_size.y;
@@ -175,6 +179,10 @@ impl EventsPanel {
             .auto_shrink(false)
             .min_scrolled_height(0.0)
             .show_rows(ui, row_height, rows.len(), |ui, range| {
+                // every row is one line high, which a message wrapped in a
+                // narrow panel would not be
+                ui.set_max_width(width);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                 if let Some(index) = scroll_to {
                     // the row's place in the list, whether or not it is
                     // among the rows drawn: the scroll area lays the drawn
@@ -189,21 +197,14 @@ impl EventsPanel {
                     let row = rows[index];
                     let e = row.event;
                     let whose = row.slot.prefix();
-                    let text = format!(
-                        "{}  {:<4} {whose}{}",
-                        timefmt::stamp(time_base, row.time),
-                        kind_tag(e.kind),
-                        e.text
-                    );
-                    let mut label = RichText::new(text).monospace();
-                    let color = match (e.kind, row.slot) {
-                        (EventKind::Error, Slot::A) => Some(error_color),
-                        (EventKind::Error, Slot::B) => {
-                            Some(error_color.gamma_multiply(B_ERROR_OPACITY))
-                        }
-                        (_, Slot::B) => Some(weak_color),
-                        (_, Slot::A) => None,
+                    let time = if width < DATED_WIDTH {
+                        timefmt::clock(time_base, row.time, 0.001)
+                    } else {
+                        timefmt::stamp(time_base, row.time)
                     };
+                    let text = format!("{time}  {:<4} {whose}{}", kind_tag(e.kind), e.text);
+                    let mut label = RichText::new(text).monospace();
+                    let color = row_color(e.kind, row.slot, ui.visuals());
                     // the current row keeps the highlight's own text color:
                     // red or gray on its blue is hard to read
                     let is_current = current == Some(index);
@@ -213,6 +214,14 @@ impl EventsPanel {
                         label = label.color(color);
                     }
                     let mut response = ui.selectable_label(is_current, label);
+                    // a message cut off shows whole on hover, and on a
+                    // long press on a touch screen
+                    if response
+                        .intrinsic_size()
+                        .is_some_and(|whole| whole.x > response.rect.width() + 0.5)
+                    {
+                        response = response.on_hover_text(e.text.as_str());
+                    }
                     if row.slot == Slot::B {
                         response = response
                             .on_hover_text(format!("B's {}", timefmt::stamp(time_base_b, e.time)));
@@ -309,6 +318,18 @@ fn kind_name(kind: EventKind) -> &'static str {
         EventKind::Event => "Vehicle events",
         EventKind::Mode => "Modes",
         EventKind::Param => "Parameter changes",
+    }
+}
+
+/// The text color of a row that is not the current one: errors red, B's
+/// rows lighter, and the default for the rest.
+fn row_color(kind: EventKind, slot: Slot, visuals: &egui::Visuals) -> Option<egui::Color32> {
+    let error = visuals.error_fg_color;
+    match (kind, slot) {
+        (EventKind::Error, Slot::A) => Some(error),
+        (EventKind::Error, Slot::B) => Some(error.gamma_multiply(B_ERROR_OPACITY)),
+        (_, Slot::B) => Some(visuals.weak_text_color()),
+        (_, Slot::A) => None,
     }
 }
 

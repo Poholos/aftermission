@@ -220,9 +220,60 @@ struct ParquetDialog {
     split: bool,
 }
 
+/// A panel beside the plot that a narrow window has no room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    /// The side panel, where fields are picked.
+    Side,
+    Map,
+}
+
+/// What the window has room for, by its width alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// Whatever the settings show.
+    All,
+    /// The plot and one pane beside it.
+    Two,
+    /// The plot or one pane, as on a phone.
+    One,
+}
+
+impl Room {
+    /// On the desktop a window is sized by the person, and so are its
+    /// panels, so a narrow one keeps them all, down to a width where the
+    /// side panel would leave no plot. Only a zoomed window gets there.
+    fn of(platform: Platform, width: f32) -> Self {
+        if one_pane(width) {
+            Self::One
+        } else if platform == Platform::Browser && width < SIDE_WIDTH + PLOT_WIDTH + MAP_WIDTH {
+            Self::Two
+        } else {
+            Self::All
+        }
+    }
+}
+
+/// The pane beside the plot in [`Room::Two`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Beside {
+    /// The first the settings show, the side panel before the map, since
+    /// without it nothing can be picked to plot.
+    #[default]
+    FromSettings,
+    /// What the person asked for this session, or neither.
+    Asked(Option<Pane>),
+}
+
 #[derive(Debug, Default)]
 pub struct AftermissionApp {
     settings: Settings,
+    /// The pane a window with room for two shows.
+    beside: Beside,
+    /// The pane that has the window in [`Room::One`]; the plot has it when
+    /// none does. Apart from `beside`, so that a phone turned upright
+    /// shows the plot and not the pane that was beside it.
+    alone: Option<Pane>,
     /// A, the log under review. Shared with an export job that reads the
     /// whole log on a worker.
     log: Option<Arc<LoadedLog>>,
@@ -1071,8 +1122,66 @@ impl AftermissionApp {
         crate::picks::pick_file(pick, &tx, ctx);
     }
 
+    /// Whether `pane` shows, where there is `room`.
+    fn pane_shown(&self, pane: Pane, room: Room) -> bool {
+        let settings = &self.settings;
+        match room {
+            Room::All => match pane {
+                Pane::Side => settings.side_panel,
+                Pane::Map => settings.show_map,
+            },
+            Room::Two => match self.beside {
+                Beside::Asked(asked) => asked == Some(pane),
+                Beside::FromSettings => match pane {
+                    Pane::Side => settings.side_panel,
+                    Pane::Map => settings.show_map && !settings.side_panel,
+                },
+            },
+            Room::One => self.alone == Some(pane),
+        }
+    }
+
+    /// Show `pane` or put it away, as the person asks. With room for all,
+    /// that is a choice to save. With less, the panes take turns, and
+    /// which one shows is a way around the window: the settings keep what
+    /// the person chose for a wide one.
+    fn set_pane(&mut self, pane: Pane, shown: bool, room: Room) {
+        let asked = shown.then_some(pane);
+        match room {
+            Room::All => match pane {
+                Pane::Side => self.settings.side_panel = shown,
+                Pane::Map => self.settings.show_map = shown,
+            },
+            Room::Two => self.beside = Beside::Asked(asked),
+            Room::One => self.alone = asked,
+        }
+    }
+
+    /// In a window too narrow for every panel, a button for each beside
+    /// the menus, in sight where the View menu's items are not.
+    fn pane_buttons(&mut self, ui: &mut egui::Ui, room: Room) {
+        for (pane, name, hint) in [
+            (Pane::Side, FIELDS_LABEL, "Show or hide the side panel"),
+            (Pane::Map, "Map", "Show or hide the map"),
+        ] {
+            let shown = self.pane_shown(pane, room);
+            if ui
+                .selectable_label(shown, name)
+                .on_hover_text(hint)
+                .clicked()
+            {
+                self.set_pane(pane, !shown, room);
+            }
+        }
+    }
+
     /// The whole window.
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.show_on(Platform::HERE, ui);
+    }
+
+    /// The whole window, with the panes it has room for on `platform`.
+    fn show_on(&mut self, platform: Platform, ui: &mut egui::Ui) {
         #[cfg(test)]
         let window_scope = ui.scope_id();
         let ctx = ui.ctx().clone();
@@ -1093,25 +1202,43 @@ impl AftermissionApp {
         self.handle_drop(&ctx);
         self.shortcuts(&ctx);
         self.advance_playback(&ctx);
+        let room = Room::of(platform, ctx.content_rect().width());
 
         egui::Panel::top("menu_bar").show(ui, |ui| {
+            let buttons = self.log.is_some() && room != Room::All;
+            // the buttons leave a phone's menu row no room for the status
+            let status_below = buttons && room == Room::One;
             egui::MenuBar::new().ui(ui, |ui| {
                 self.file_menu(ui);
-                self.view_menu(ui);
+                self.view_menu(ui, room);
                 self.help_menu(ui);
                 ui.separator();
-                self.status(ui);
+                if buttons {
+                    self.pane_buttons(ui, room);
+                }
+                if !status_below {
+                    self.status(ui);
+                }
             });
+            if status_below && (self.notice.is_some() || !self.work().is_empty()) {
+                ui.horizontal_wrapped(|ui| self.status(ui));
+            }
         });
         // With no log the panel would be empty, and the start screen has
         // the window to itself.
-        if self.settings.side_panel
-            && let Some(log) = self.log.clone()
+        let side = self
+            .log
+            .clone()
+            .filter(|_| self.pane_shown(Pane::Side, room));
+        let side_alone = side.clone().filter(|_| room == Room::One);
+        if let Some(log) = &side
+            && side_alone.is_none()
         {
-            egui::Panel::left("side_panel")
-                .default_size(320.0)
+            egui::Panel::left(pane_id(room, "side_panel", "side_panel_narrow"))
+                .default_size(SIDE_WIDTH)
+                .max_size(pane_limit(room, ui.available_width()))
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui, &log));
+                    egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui, log));
                 });
         }
         // Above the plot and not in the side panel, which may be hidden or
@@ -1123,7 +1250,14 @@ impl AftermissionApp {
         egui::CentralPanel::default().show(ui, |ui| {
             #[cfg(test)]
             let _ = self.scopes.replace((window_scope, ui.scope_id()));
-            self.central_ui(ui);
+            if let Some(log) = &side_alone {
+                self.plot.out_of_sight();
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| self.side_ui(ui, log));
+            } else {
+                self.central_ui(ui, room);
+            }
         });
         self.about_ui(&ctx);
         self.csv_dialog_ui(&ctx);
@@ -1293,7 +1427,7 @@ impl AftermissionApp {
         });
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui) {
+    fn view_menu(&mut self, ui: &mut egui::Ui, room: Room) {
         ui.menu_button("View", |ui| {
             ui.menu_button("Theme", |ui| {
                 use egui::ThemePreference;
@@ -1327,15 +1461,19 @@ impl AftermissionApp {
             })
             .inner
             .on_disabled_hover_text(NEED_LOG);
-            for (shown, name) in [
-                (&mut self.settings.show_modes, "Mode bands"),
-                (&mut self.settings.side_panel, "Side panel"),
-                (&mut self.settings.show_map, "Map"),
-                (&mut self.settings.show_bottom, "Events and parameters"),
-            ] {
+            let item = |ui: &mut egui::Ui, shown: &mut bool, name: &str| {
                 ui.add_enabled(has_log, egui::Checkbox::new(shown, name))
-                    .on_disabled_hover_text(NEED_LOG);
+                    .on_disabled_hover_text(NEED_LOG)
+                    .changed()
+            };
+            item(ui, &mut self.settings.show_modes, "Mode bands");
+            for (pane, name) in [(Pane::Side, "Side panel"), (Pane::Map, "Map")] {
+                let mut shown = self.pane_shown(pane, room);
+                if item(ui, &mut shown, name) {
+                    self.set_pane(pane, shown, room);
+                }
             }
+            item(ui, &mut self.settings.show_bottom, "Events and parameters");
             ui.checkbox(&mut self.settings.online_tiles, TILES_ITEM)
                 .on_hover_text(
                     "Off, the track draws on a plain background and nothing is downloaded",
@@ -1435,6 +1573,13 @@ impl AftermissionApp {
 
     /// The side panel, for `log`, the A on screen.
     fn side_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
+        // one scope wherever the panel is drawn, so that what is unfolded
+        // stays so as the window is resized
+        let scope = egui::UiBuilder::new().scope_id(egui::Id::unique("side_ui"));
+        ui.scope_builder(scope, |ui| self.fields_ui(ui, log));
+    }
+
+    fn fields_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
         self.keep_only_in_b();
         tree::summary(ui, log, &self.settings);
         ui.separator();
@@ -1593,7 +1738,25 @@ impl AftermissionApp {
         }
     }
 
-    fn central_ui(&mut self, ui: &mut egui::Ui) {
+    /// The map, for `log` and B moved onto its clock.
+    fn map_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog, b: Option<(&LoadedLog, f64)>) {
+        let follow = &mut self.settings.follow_map;
+        if let Some((slot, time)) = self.map.show(
+            ui,
+            log,
+            b,
+            self.plot.cursor,
+            self.settings.time_axis,
+            self.settings.online_tiles,
+            follow,
+        ) {
+            self.seek_to(slot, time);
+        }
+    }
+
+    /// The start screen, or the plot, the map and the events of the log,
+    /// with the panes there is `room` for.
+    fn central_ui(&mut self, ui: &mut egui::Ui, room: Room) {
         // a handle of its own, so the transport can play and seek while
         // the panels read the log
         let Some(log) = self.log.clone() else {
@@ -1610,21 +1773,20 @@ impl AftermissionApp {
         let playing = self.playback.is_playing();
         // The map to the right and the events or parameters below share
         // the width and height with the plot, which takes what is left;
-        // the transport sits between the plot and the events.
-        if self.settings.show_map {
-            egui::Panel::right("map_panel")
-                .default_size(420.0)
-                .show(ui, |ui| {
-                    let cursor = self.plot.cursor;
-                    let online = self.settings.online_tiles;
-                    let follow = &mut self.settings.follow_map;
-                    if let Some((slot, time)) = self
-                        .map
-                        .show(ui, log, b_moved, cursor, axis, online, follow)
-                    {
-                        self.seek_to(slot, time);
-                    }
-                });
+        // the transport sits between the plot and the events. With no
+        // room for both, the map takes the plot's place.
+        let map = self.pane_shown(Pane::Map, room);
+        let map_alone = map && room == Room::One;
+        if map && !map_alone {
+            egui::Panel::right(pane_id(room, "map_panel", "map_panel_narrow"))
+                .default_size(MAP_WIDTH)
+                .max_size(pane_limit(room, ui.available_width()))
+                .show(ui, |ui| self.map_ui(ui, log, b_moved));
+            // A toolbar or a time too long for the column widens its panel,
+            // whose edge, to see and to drag, would reach over the map.
+            let mut clip = ui.clip_rect();
+            clip.max.x = clip.max.x.min(ui.available_rect_before_wrap().right());
+            ui.set_clip_rect(clip);
         }
         if self.settings.show_bottom {
             egui::Panel::bottom("bottom_panel")
@@ -1668,11 +1830,19 @@ impl AftermissionApp {
         egui::Panel::bottom("transport")
             .resizable(false)
             .show(ui, |ui| self.transport_ui(ui, log));
+        if map_alone {
+            // without the pair's row: the plot takes in one swap a frame
+            // it is drawn in
+            self.plot.out_of_sight();
+            self.map_ui(ui, log, b_moved);
+            return;
+        }
         let action = self
             .log_b
             .as_ref()
             .and_then(|b| pair_row(ui, log, b, pair_busy, axis));
-        self.plot.show(ui, log, &self.settings, playing);
+        let hint = pick_hint(self.pane_shown(Pane::Side, room), room);
+        self.plot.show(ui, log, &self.settings, playing, hint);
         if let Some(action) = action {
             self.apply(action, ui.ctx());
         }
@@ -1681,7 +1851,8 @@ impl AftermissionApp {
     /// The transport: play and pause, a step back and one forward, the
     /// playhead's time since the log's first and the log's length, the
     /// time of day on the UTC axis, a slider to scrub, and the speed.
-    /// Where the slider would have no room among them, it goes under them.
+    /// Where the slider would have no room among them, it goes under them,
+    /// with the speed and Follow.
     /// Disabled for a log without a timed record, and under an export's
     /// window.
     fn transport_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
@@ -1691,7 +1862,8 @@ impl AftermissionApp {
         // grows a digit as it passes ten minutes, and a slider that moved
         // under a drag would lose it.
         let needs = TRANSPORT_WIDTH + if clock.is_some() { CLOCK_WIDTH } else { 0.0 };
-        let slider_below = ui.available_width() < needs;
+        let width = ui.available_width();
+        let slider_below = width < needs;
         ui.add_enabled_ui(range.is_some() && !self.exporting(), |ui| {
             ui.horizontal(|ui| {
                 let (icon, tip) = if self.playback.is_playing() {
@@ -1735,36 +1907,46 @@ impl AftermissionApp {
                 if let Some(base) = clock {
                     ui.monospace(timefmt::utc_time(base.wall_clock_unix_ms(at * 1000.0), 1.0));
                 }
-                // Follow and the speed at the right end, and the slider
-                // across the rest
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.settings.follow_map, "Follow")
-                        .on_hover_text(
-                            "Keep the vehicle in view on the map; moving the map by hand turns it off",
-                        );
-                    egui::ComboBox::from_id_salt("playback_speed")
-                        .width(60.0)
-                        .selected_text(self.settings.speed.label())
-                        .show_ui(ui, |ui| {
-                            for speed in Speed::all() {
-                                ui.selectable_value(&mut self.settings.speed, speed, speed.label());
-                            }
-                        })
-                        .response
-                        .on_hover_text("Speed ([ and ])");
-                    if !slider_below {
-                        self.seek_slider(ui, start..=end);
-                    }
-                });
+                if !slider_below {
+                    self.seek_row(ui, start..=end);
+                }
             });
             if slider_below && let Some(range) = log.time_range() {
-                self.seek_slider(ui, range);
+                ui.horizontal(|ui| {
+                    // A time too long for the row above widens what is
+                    // available, and would push Follow out of sight. A
+                    // sliver of a transport keeps a slider all the same.
+                    ui.set_max_width(width.max(SEEK_ROW_WIDTH));
+                    self.seek_row(ui, range);
+                });
             }
         });
     }
 
+    /// Follow and the speed at the right end of a row, and the slider
+    /// across the rest.
+    fn seek_row(&mut self, ui: &mut egui::Ui, range: RangeInclusive<f64>) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.checkbox(&mut self.settings.follow_map, "Follow")
+                .on_hover_text(
+                    "Keep the vehicle in view on the map; moving the map by hand turns it off",
+                );
+            egui::ComboBox::from_id_salt("playback_speed")
+                .width(60.0)
+                .selected_text(self.settings.speed.label())
+                .show_ui(ui, |ui| {
+                    for speed in Speed::all() {
+                        ui.selectable_value(&mut self.settings.speed, speed, speed.label());
+                    }
+                })
+                .response
+                .on_hover_text("Speed ([ and ])");
+            self.seek_slider(ui, range);
+        });
+    }
+
     /// The slider that seeks through `range`, as wide as there is room.
-    fn seek_slider(&mut self, ui: &mut egui::Ui, range: std::ops::RangeInclusive<f64>) {
+    fn seek_slider(&mut self, ui: &mut egui::Ui, range: RangeInclusive<f64>) {
         ui.spacing_mut().slider_width = ui.available_width();
         let mut time = self.plot.playhead().unwrap_or(*range.start());
         let slider = ui
@@ -2345,10 +2527,68 @@ fn set_title(_ctx: &Context, title: &str) {
     }
 }
 
+/// The side panel's width, until it is dragged.
+const SIDE_WIDTH: f32 = 320.0;
+/// The map's width, until it is dragged.
+const MAP_WIDTH: f32 = 420.0;
+/// The least width a plot is of use in.
+const PLOT_WIDTH: f32 = 240.0;
+/// The button that shows the side panel in a narrow window.
+const FIELDS_LABEL: &str = "Fields";
+
+/// Whether a window `width` points wide has room for only one of the side
+/// panel, the plot and the map, as a phone's has.
+fn one_pane(width: f32) -> bool {
+    width < SIDE_WIDTH + PLOT_WIDTH
+}
+
+/// The widest a pane may be where it and the plot share `width` points:
+/// where the panes take turns, one leaves the plot its least width, also
+/// when it was dragged wider in a wider window.
+fn pane_limit(room: Room, width: f32) -> f32 {
+    match room {
+        Room::Two => width - PLOT_WIDTH,
+        Room::All | Room::One => f32::INFINITY,
+    }
+}
+
+/// The id a pane's width is kept under: where the panes take turns it has
+/// one of its own, so that the limit there does not narrow the pane in a
+/// wide window.
+fn pane_id(room: Room, wide: &'static str, narrow: &'static str) -> &'static str {
+    if room == Room::Two { narrow } else { wide }
+}
+
+/// The toggles and the filter above the events or the parameters. In one
+/// row, whose end a narrow panel cuts off, since more rows would take the
+/// list's height; but where one pane has the window, no panel can be made
+/// wider to reach that end, and the row wraps.
+pub(crate) fn toolbar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    if one_pane(ui.ctx().content_rect().width()) {
+        ui.horizontal_wrapped(add);
+    } else {
+        ui.horizontal(add);
+    }
+}
+
+/// Where to pick a field, for an empty plot.
+fn pick_hint(side_shown: bool, room: Room) -> &'static str {
+    if side_shown {
+        "Pick fields in the panel on the left to plot them."
+    } else if room != Room::All {
+        "Press Fields above to pick what to plot."
+    } else {
+        "Turn on View > Side panel to pick fields to plot."
+    }
+}
+
 /// The width the transport takes in one row, with about a hundred points
 /// of slider.
 const TRANSPORT_WIDTH: f32 = 520.0;
-/// What the time of day adds to it on the UTC axis.
+/// The least width of the row that holds the slider, the speed and Follow
+/// when the transport takes two: 80 points of slider.
+const SEEK_ROW_WIDTH: f32 = 216.0;
+/// What the time of day adds to [`TRANSPORT_WIDTH`] on the UTC axis.
 const CLOCK_WIDTH: f32 = 80.0;
 
 /// What the start screen says under the name.
@@ -5801,6 +6041,279 @@ mod tests {
                     "{axis:?} {width}: {slider:?} {follow:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_room_goes_by_the_width_and_the_platform() {
+        for (width, browser, desktop) in [
+            (375.0, Room::One, Room::One),
+            (559.0, Room::One, Room::One),
+            (560.0, Room::Two, Room::All),
+            (979.0, Room::Two, Room::All),
+            (980.0, Room::All, Room::All),
+        ] {
+            assert_eq!(Room::of(Platform::Browser, width), browser, "{width}");
+            assert_eq!(Room::of(Platform::Desktop, width), desktop, "{width}");
+        }
+    }
+
+    #[test]
+    fn with_room_for_two_the_settings_pick_the_first_pane() {
+        let mut app = AftermissionApp::default();
+        for (side, map, shown) in [
+            (true, true, (true, false)),
+            (false, true, (false, true)),
+            (false, false, (false, false)),
+        ] {
+            app.settings.side_panel = side;
+            app.settings.show_map = map;
+            let shows = |pane| app.pane_shown(pane, Room::Two);
+            assert_eq!((shows(Pane::Side), shows(Pane::Map)), shown);
+        }
+    }
+
+    /// The app as a browser shows it.
+    fn in_browser<'a>(app: AftermissionApp) -> Harness<'a, AftermissionApp> {
+        Harness::builder().build_ui_state(
+            |ui, app: &mut AftermissionApp| app.show_on(Platform::Browser, ui),
+            app,
+        )
+    }
+
+    fn press(harness: &mut Harness<'_, AftermissionApp>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.run();
+    }
+
+    /// Whether the fields, the map and the plot show. What is asserted on
+    /// the way: no button is past the window's edge.
+    fn panes(harness: &Harness<'_, AftermissionApp>) -> (bool, bool, bool) {
+        let has = |label: &str| harness.query_all_by_label_contains(label).count() > 0;
+        for label in [FIELDS_LABEL, "Map", "Follow", "Fit"] {
+            for node in harness.query_all_by_label(label) {
+                let rect = node.rect();
+                assert!(harness.ctx.content_rect().contains_rect(rect), "{label}");
+            }
+        }
+        (has("ATT ("), has("Track from"), has("to plot"))
+    }
+
+    #[test]
+    fn a_phone_shows_one_pane_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        app.settings.time_axis = TimeAxis::Utc;
+        // a map the person keeps off is shown for a look, and stays off
+        app.settings.show_map = false;
+        let mut harness = in_browser(app);
+        window(&mut harness, 375.0, 700.0);
+        assert_eq!(panes(&harness), (false, false, true));
+        // the last of the toolbar's kinds is on screen too
+        let kind = harness.get_by_label("Parameter changes").rect();
+        assert!(harness.ctx.content_rect().contains_rect(kind));
+        for (label, shown) in [
+            (FIELDS_LABEL, (true, false, false)),
+            ("Map", (false, true, false)),
+            (FIELDS_LABEL, (true, false, false)),
+            (FIELDS_LABEL, (false, false, true)),
+        ] {
+            press(&mut harness, label);
+            assert_eq!(panes(&harness), shown);
+        }
+        let settings = &harness.state().settings;
+        assert!(settings.side_panel && !settings.show_map);
+    }
+
+    #[test]
+    fn a_long_press_shows_the_whole_of_an_event_cut_off_on_a_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(opened(dir.path()));
+        window(&mut harness, 375.0, 700.0);
+        let text = harness.state().log().unwrap().events[0].text.clone();
+        let row = harness.get_by_label_contains(&text).rect();
+        assert!(harness.query_by_label(&text).is_none(), "the row has more");
+        let line = harness.ctx.global_style().spacing.interact_size.y;
+        assert!(row.height() < 1.5 * line, "one line, not wrapped: {row:?}");
+        let touch = |phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase,
+            pos: row.center(),
+            force: None,
+        };
+        harness.event(touch(egui::TouchPhase::Start));
+        harness.drag_at(row.center());
+        harness.run_steps(8);
+        assert!(harness.query_by_label(&text).is_some());
+        // lifted past the time a click may take, the finger seeks nowhere
+        harness.event(touch(egui::TouchPhase::End));
+        harness.drop_at(row.center());
+        harness.run();
+        assert!(harness.state().plot.playhead().is_none(), "no seek");
+    }
+
+    #[test]
+    fn the_panes_follow_the_window_as_it_is_resized() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(opened(dir.path()));
+        // a phone on its side, turned upright: the plot, not the fields
+        window(&mut harness, 812.0, 700.0);
+        assert_eq!(panes(&harness), (true, false, true));
+        window(&mut harness, 375.0, 700.0);
+        assert_eq!(panes(&harness), (false, false, true));
+        // widened, the window shows what the settings say, with no buttons
+        press(&mut harness, "Map");
+        window(&mut harness, 1280.0, 700.0);
+        assert_eq!(panes(&harness), (true, true, true));
+        assert!(harness.query_by_label(FIELDS_LABEL).is_none());
+    }
+
+    #[test]
+    fn a_pane_beside_the_plot_leaves_it_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        app.settings.time_axis = TimeAxis::Utc;
+        let mut harness = in_browser(app);
+        // the map drawn at its own width first, wider than it may be at 560
+        for width in [900.0, 560.0] {
+            window(&mut harness, width, 700.0);
+            if !panes(&harness).1 {
+                press(&mut harness, "Map");
+            }
+            assert_eq!(panes(&harness), (false, true, true));
+            let window = harness.ctx.content_rect();
+            let map = harness.get_by_label_contains("Track from").rect();
+            assert!(map.left() - window.left() >= PLOT_WIDTH, "{map:?}");
+            let follow = harness.get_by_label("Follow").rect();
+            assert!(follow.right() < map.left(), "{follow:?}");
+        }
+        press(&mut harness, "Map");
+        assert_eq!(panes(&harness), (false, false, true));
+        let settings = &harness.state().settings;
+        assert!(settings.side_panel && settings.show_map);
+    }
+
+    #[test]
+    fn the_panels_under_the_plot_end_at_the_map() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(opened(dir.path()));
+        window(&mut harness, 700.0, 700.0);
+        press(&mut harness, "Map");
+        let map = harness.get_by_label_contains("Track from").rect();
+        let mut lines = 0;
+        for clipped in &harness.output().shapes {
+            // the lines across the plot's column, under the menu's
+            if let egui::Shape::LineSegment {
+                points: [from, to], ..
+            } = &clipped.shape
+                && (from.y - to.y).abs() < 0.1
+                && from.y > map.bottom()
+                && from.x < PLOT_WIDTH / 2.0
+                && to.x > PLOT_WIDTH
+            {
+                lines += 1;
+                let end = to.x.min(clipped.clip_rect.right());
+                assert!(end <= map.left(), "{from:?} to {end}");
+            }
+        }
+        assert!(lines >= 2, "the transport's and the events' edges");
+        // and neither edge is there to drag on the map
+        harness.ctx.viewport(|v| {
+            for (_, widgets) in v.prev_pass.widgets.layers() {
+                for w in widgets
+                    .iter()
+                    .filter(|w| w.sense.senses_drag() && w.rect.left() < PLOT_WIDTH)
+                {
+                    assert!(w.interact_rect.right() <= map.left(), "{w:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn a_narrow_window_leaves_a_wide_one_its_panels() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(opened(dir.path()));
+        let layout = |harness: &Harness<'_, AftermissionApp>| {
+            let rect = |label| harness.get_by_label_contains(label).rect();
+            (rect("Track from").left(), rect("IMU (").top())
+        };
+        window(&mut harness, 1280.0, 700.0);
+        harness.get_by_label_contains("ERR (").click();
+        harness.run();
+        let wide = layout(&harness);
+        window(&mut harness, 560.0, 700.0);
+        press(&mut harness, "Map");
+        press(&mut harness, FIELDS_LABEL);
+        let unfolded = harness.get_by_label_contains("IMU (").rect().top();
+        harness.get_by_label_contains("ERR (").click();
+        harness.run();
+        let folded = harness.get_by_label_contains("IMU (").rect().top();
+        assert!(folded < unfolded, "ERR came unfolded");
+        harness.get_by_label_contains("ERR (").click();
+        harness.run();
+        window(&mut harness, 1280.0, 700.0);
+        assert_eq!(layout(&harness), wide);
+    }
+
+    #[test]
+    fn a_plot_back_from_the_map_shows_where_playback_got_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(opened(dir.path()));
+        window(&mut harness, 375.0, 700.0);
+        let key = crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        };
+        harness.state_mut().toggle_series(key);
+        harness.run();
+        let range = harness.state().log().unwrap().time_range().unwrap();
+        let (start, end) = (*range.start(), *range.end());
+        let tenth = (end - start) / 10.0;
+        PlotPanel::zoom_to(&harness.ctx, start..=start + tenth);
+        harness.run();
+        let view = |harness: &Harness<'_, AftermissionApp>| {
+            harness.state().plot.zoomed_range(&harness.ctx).unwrap()
+        };
+        // a look at the map leaves the view alone
+        harness.state_mut().plot.play_to(end - tenth);
+        harness.run();
+        press(&mut harness, "Map");
+        press(&mut harness, "Map");
+        assert!(view(&harness).contains(&start));
+        // played on behind the map and paused in the same frame, the view
+        // goes where the playhead got to
+        press(&mut harness, "Map");
+        harness.state_mut().plot.play_to(end);
+        harness.run();
+        press(&mut harness, "Map");
+        assert!(view(&harness).contains(&end));
+    }
+
+    #[test]
+    fn the_status_shows_beside_the_buttons_or_under_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(opened(dir.path()));
+        for (width, below) in [(375.0, true), (700.0, false), (1280.0, false)] {
+            harness.state_mut().notice = None;
+            window(&mut harness, width, 700.0);
+            // the first line under the menu, beside the plot
+            let top = |harness: &Harness<'_, AftermissionApp>| {
+                (!below).then(|| harness.get_by_label("flight.bin").rect())
+            };
+            let before = top(&harness);
+            harness.state_mut().notice = Some(Notice {
+                text: "Still busy".into(),
+                error: false,
+            });
+            harness.run();
+            let menu = harness.get_by_label("File").rect();
+            let notice = harness.get_by_label("Still busy").rect();
+            assert!(harness.ctx.content_rect().contains_rect(notice));
+            assert_eq!(notice.top() >= menu.bottom(), below, "{width}");
+            assert_eq!(top(&harness), before, "nothing moved at {width}");
         }
     }
 

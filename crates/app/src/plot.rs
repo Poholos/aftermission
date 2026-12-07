@@ -308,6 +308,9 @@ pub struct PlotPanel {
     /// playhead that left the view from a view moved off it; None while
     /// paused.
     last_played: Option<f64>,
+    /// The playhead as the plot last drew it, to tell whether it moved
+    /// while the plot was out of sight.
+    drawn_playhead: Option<f64>,
     /// Why the last series could not be added.
     pub error: Option<String>,
     /// Show the whole of the data on the next frame: set when the log
@@ -597,6 +600,15 @@ impl PlotPanel {
         self.refresh_readout();
     }
 
+    /// For a frame that does not draw the plot, which pages its view as it
+    /// plays: a playhead that has moved since is brought into view when
+    /// the plot is back. One that has not leaves the view alone.
+    pub fn out_of_sight(&mut self) {
+        if self.playhead != self.drawn_playhead {
+            self.pending_seek = self.playhead;
+        }
+    }
+
     /// Take every series off; the next one picked takes the first color
     /// again. The playhead stays, the cursor goes back to it, and a seek
     /// the events list has yet to follow still waits for it.
@@ -782,8 +794,15 @@ impl PlotPanel {
     /// lines, and the plot the rest. While `playing`, the pointer leaves
     /// the cursor alone and a zoomed view pages to keep the playhead on
     /// screen.
-    pub fn show(&mut self, ui: &mut egui::Ui, log: &LoadedLog, settings: &Settings, playing: bool) {
-        self.series_bar(ui);
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        log: &LoadedLog,
+        settings: &Settings,
+        playing: bool,
+        empty_hint: &str,
+    ) {
+        self.series_bar(ui, empty_hint);
         egui::Panel::bottom("plot_readout")
             .resizable(false)
             .show_separator_line(false)
@@ -798,10 +817,11 @@ impl PlotPanel {
     /// One chip per series: its color, name, axis and a way off the plot.
     /// While B is open, a chip whose field B lacks says so on hover, one
     /// whose B side is another instance names it, and one whose unit B
-    /// gives otherwise says so.
-    fn series_bar(&mut self, ui: &mut egui::Ui) {
+    /// gives otherwise says so. With no series, `empty_hint`, which says
+    /// where to pick one.
+    fn series_bar(&mut self, ui: &mut egui::Ui, empty_hint: &str) {
         if self.selected.is_empty() {
-            ui.weak("Pick fields in the panel on the left to plot them.");
+            ui.weak(empty_hint);
             return;
         }
         let b_open = self.b.is_some();
@@ -970,6 +990,7 @@ impl PlotPanel {
             self.refresh_readout();
         }
         self.last_played = self.playhead.filter(|_| playing);
+        self.drawn_playhead = self.playhead;
     }
 
     /// The line on the other side of the one `id` names: B's line of the
@@ -2557,7 +2578,7 @@ mod tests {
             .with_step_dt(0.05)
             .build_ui_state(
                 |ui, (plot, playing): &mut (PlotPanel, bool)| {
-                    plot.show(ui, log, settings, *playing);
+                    plot.show(ui, log, settings, *playing, "");
                 },
                 (plot, false),
             );
@@ -2857,7 +2878,7 @@ mod tests {
         let mut plot = PlotPanel::default();
         plot.toggle(roll.clone(), &log);
         let mut harness = egui_kittest::Harness::new_ui_state(
-            |ui, plot: &mut PlotPanel| plot.show(ui, &log, &settings, false),
+            |ui, plot: &mut PlotPanel| plot.show(ui, &log, &settings, false, ""),
             plot,
         );
         harness.run();

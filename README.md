@@ -215,6 +215,9 @@ built from the latest `main`; its [demo
 flight](https://aftermission.poholos.com/?demo) opens with the
 page. What differs there:
 
+- **In a narrow window** the side panel and the map take turns beside the
+  plot, and on a phone each takes the plot's place. Fields and Map beside
+  the menus switch between them.
 - **The log stays in the browser.** A file chosen through File > Open, or
   dropped on the page, is read into memory and indexed there; nothing is
   uploaded anywhere. The page holds while a log is indexed, longer for a
