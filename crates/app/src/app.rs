@@ -890,6 +890,9 @@ impl AftermissionApp {
         if self.open_key(ctx) {
             self.open_dialog(ctx);
         }
+        if self.close_key(Platform::HERE, ctx) {
+            self.close(ctx);
+        }
         self.transport_keys(ctx);
     }
 
@@ -898,8 +901,20 @@ impl AftermissionApp {
     /// and a choice refused after its dialog is lost. The key is taken
     /// either way.
     fn open_key(&self, ctx: &Context) -> bool {
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
-            && self.running().is_none()
+        ctx.input_mut(|i| i.consume_shortcut(&OPEN_SHORTCUT)) && self.running().is_none()
+    }
+
+    /// Whether Ctrl+W asks to close the log, which [`Self::close`] may
+    /// still refuse. Not in a text field, where the key deletes a word,
+    /// nor under an export's window or About, which the key would seem to
+    /// be for. In the browser it closes the tab, so there it is not the
+    /// app's.
+    fn close_key(&self, platform: Platform, ctx: &Context) -> bool {
+        platform == Platform::Desktop
+            && !self.exporting()
+            && !self.about_open
+            && !ctx.text_edit_focused()
+            && ctx.input_mut(|i| i.consume_shortcut(&CLOSE_SHORTCUT))
     }
 
     /// Space plays and pauses, Left and Right step a second back and
@@ -1126,7 +1141,11 @@ impl AftermissionApp {
         let has_log = self.log.is_some();
         ui.menu_button("File", |ui| {
             if ui
-                .add_enabled(idle, egui::Button::new("Open\u{2026}"))
+                .add_enabled(
+                    idle,
+                    egui::Button::new("Open\u{2026}")
+                        .shortcut_text(ui.ctx().format_shortcut(&OPEN_SHORTCUT)),
+                )
                 .on_disabled_hover_text(WAIT_JOB)
                 .clicked()
             {
@@ -1190,8 +1209,12 @@ impl AftermissionApp {
                 ui.close();
                 self.close_b(ui.ctx());
             }
+            let mut close = egui::Button::new("Close");
+            if Platform::HERE == Platform::Desktop {
+                close = close.shortcut_text(ui.ctx().format_shortcut(&CLOSE_SHORTCUT));
+            }
             if ui
-                .add_enabled(has_log && pair_busy.is_none(), egui::Button::new("Close"))
+                .add_enabled(has_log && pair_busy.is_none(), close)
                 .on_hover_text(CLOSE_HINT)
                 .on_disabled_hover_text(pair_busy.unwrap_or(NEED_LOG))
                 .clicked()
@@ -1559,10 +1582,9 @@ impl AftermissionApp {
         ui.add_space(16.0);
 
         // The key as this system names it.
-        let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
         ui.label(drop_hint(
             Platform::HERE,
-            &ui.ctx().format_shortcut(&shortcut),
+            &ui.ctx().format_shortcut(&OPEN_SHORTCUT),
         ));
         ui.add_space(4.0);
         for line in START_LINES {
@@ -2369,6 +2391,12 @@ const START_LINES: &[&str] = &[COMPARE_HINT, FORMATS_HINT];
 const APP_NAME: &str = "Aftermission";
 /// Why an item that works on a log is disabled without one.
 const NEED_LOG: &str = "Open a log first";
+/// File > Open's key: Ctrl+O, or Cmd+O on a Mac.
+const OPEN_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::O);
+/// File > Close's key on the desktop: Ctrl+W, or Cmd+W on a Mac.
+const CLOSE_SHORTCUT: egui::KeyboardShortcut =
+    egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
 /// The hover text of File > Close.
 const CLOSE_HINT: &str = "Close the log, and B with it, and go back to the start screen";
 /// The widest the start screen's column of text gets, in points: about
@@ -2388,7 +2416,8 @@ const START_TITLE_SIZE: f32 = 28.0;
 /// points.
 const START_MARGIN: f32 = 12.0;
 
-/// Where the app runs, for what the start screen says of each.
+/// Where the app runs, for what the start screen says of each and the
+/// keys it takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Platform {
     Desktop,
@@ -2738,7 +2767,7 @@ mod tests {
             assert!(harness.query_by_label(OPEN_LABEL).is_none());
             harness.get_by_label("File").click();
             harness.run();
-            harness.get_by_label("Close").click();
+            harness.get_by_label(&close_item()).click();
             harness.run();
         });
         assert!(app.log().is_none() && app.log_b().is_none());
@@ -2750,7 +2779,10 @@ mod tests {
             harness.get_by_label("File").click();
             harness.run();
             assert!(
-                harness.get_by_label("Close").accesskit_node().is_disabled(),
+                harness
+                    .get_by_label(&close_item())
+                    .accesskit_node()
+                    .is_disabled(),
                 "nothing is left to close"
             );
         });
@@ -4514,14 +4546,19 @@ mod tests {
         app.close_b(&ctx);
         assert!(app.log_b().is_some());
         // and the menu's items that open a log, or close one, wait with it
+        let close = close_item();
+        let open = format!(
+            "Open\u{2026} {}",
+            Context::default().format_shortcut(&OPEN_SHORTCUT)
+        );
         let items = [
-            "Open\u{2026}",
+            open.as_str(),
             "Compare with\u{2026}",
             "Open demo log",
             "Open demo pair",
             "Open recent",
             "Close B",
-            "Close",
+            close.as_str(),
         ];
         let enabled = |harness: &mut Harness<'_>| -> Vec<bool> {
             harness.get_by_label("File").click();
@@ -4644,6 +4681,101 @@ mod tests {
         release.send(()).unwrap();
         wait(&mut app, &ctx);
         assert!(pressed(&mut app), "once it is done");
+    }
+
+    /// File > Close as the menu names it, its key included.
+    fn close_item() -> String {
+        format!(
+            "Close {}",
+            Context::default().format_shortcut(&CLOSE_SHORTCUT)
+        )
+    }
+
+    /// Ctrl+W as egui reports it on Windows and Linux, where Ctrl is the
+    /// command key too.
+    const CTRL_W: egui::Modifiers = egui::Modifiers::CTRL.plus(egui::Modifiers::COMMAND);
+
+    #[test]
+    fn ctrl_w_closes_the_log_unless_a_job_runs_or_a_window_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let ctx = Context::default();
+        let press = |app: &mut AftermissionApp| {
+            let mut harness = harness(app);
+            harness.run_ok();
+            harness.key_press_modifiers(CTRL_W, egui::Key::W);
+            harness.run_ok();
+        };
+        let release = hold_job(&mut app, &ctx, dir.path().join("held.csv"));
+        press(&mut app);
+        assert!(app.log().is_some(), "not while a job runs");
+        release.send(()).unwrap();
+        wait(&mut app, &ctx);
+
+        // an export's window or About is in front: the log under it
+        // stays, and so does the window
+        app.param_dialog = Some(ParamDialog::default());
+        press(&mut app);
+        assert!(app.log().is_some() && app.exporting());
+        app.param_dialog = None;
+        app.about_open = true;
+        press(&mut app);
+        assert!(app.log().is_some() && app.about_open);
+        app.about_open = false;
+
+        press(&mut app);
+        assert!(app.log().is_none());
+        // with none open, nothing happens
+        press(&mut app);
+        assert!(app.log().is_none() && app.error.is_none());
+    }
+
+    #[test]
+    fn ctrl_w_is_the_browsers_own_key_on_a_page() {
+        let app = AftermissionApp::default();
+        for (platform, asks) in [(Platform::Desktop, true), (Platform::Browser, false)] {
+            let ctx = Context::default();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::W,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: CTRL_W,
+                }],
+                ..egui::RawInput::default()
+            };
+            let mut asked = None;
+            let mut output = ctx.run_ui(input, |ui| {
+                asked = asked.or(Some(app.close_key(platform, ui.ctx())));
+            });
+            output.textures_delta.clear();
+            assert_eq!(asked, Some(asks), "{platform:?}");
+        }
+    }
+
+    /// The side panel's filter, the first text field in the window.
+    fn filter_field<'h>(harness: &'h Harness<'_>) -> egui_kittest::Node<'h> {
+        harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .next()
+            .unwrap()
+    }
+
+    #[test]
+    fn ctrl_w_in_the_filter_deletes_a_word_and_the_log_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        with_ui(&mut app, |harness| {
+            filter_field(harness).click();
+            harness.run();
+            filter_field(harness).type_text("att roll");
+            harness.run();
+            harness.key_press_modifiers(CTRL_W, egui::Key::W);
+            harness.run();
+        });
+        assert_eq!(app.filter, "att ");
+        assert!(app.log().is_some());
     }
 
     #[test]

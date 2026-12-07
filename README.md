@@ -94,10 +94,11 @@ The tool is early. What works today:
   archive or a telemetry log. File > Open demo log opens the demo flight
   above, to try the tool without a log at hand. File > Close closes the
   log, and a second one open beside it, and goes back to the start
-  screen; the series on the plot stay picked for the next log, except the
-  two the demo opens with, if you left them as they were. The items
-  that open a log or close one wait while another is being indexed or an
-  export written.
+  screen, as Ctrl+W does in the desktop app while no text field has the
+  keyboard and neither an export window nor About is open; the series on
+  the plot stay picked for the next log, except the two the demo opens
+  with, if you left them as they were. The items that open a log or close
+  one wait while another is being indexed or an export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,
