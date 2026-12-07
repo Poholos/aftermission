@@ -297,12 +297,18 @@ fn open_file(path: PathBuf) -> Result<Opened, String> {
 /// `FMT` from the start and counts each run of its three header bytes,
 /// which a large archive holds by chance.
 ///
-/// A zip archive is turned away whatever the scan found: one that stores
-/// its files uncompressed shows the scan their formats, and two logs in
-/// it would open as one.
+/// A zip archive and a telemetry log are turned away whatever the scan
+/// found. A zip that stores its files uncompressed shows the scan their
+/// formats, and two logs in it would open as one. A telemetry log recorded
+/// while a log was downloaded or streamed over the link holds that log in
+/// pieces, and would open garbled.
 fn model(log: Log, name: String) -> Result<Box<LoadedLog>, String> {
-    if log.data().starts_with(ZIP_START) || log.fmts.keys().all(|&id| id == FMT_TYPE) {
-        return Err(not_a_log(&name, log.data()));
+    let data = log.data();
+    if data.starts_with(ZIP_START)
+        || starts_as_tlog(data)
+        || log.fmts.keys().all(|&id| id == FMT_TYPE)
+    {
+        return Err(not_a_log(&name, data));
     }
     Ok(Box::new(LoadedLog::build(log, name)))
 }
@@ -339,7 +345,8 @@ fn not_a_log(name: &str, data: &[u8]) -> String {
 
 /// Whether `data` starts as a telemetry log does: the time as eight bytes,
 /// microseconds since 1970 with the high byte first, which is zero for any
-/// date that can be meant, then a `MAVLink` 1 or 2 frame.
+/// date that can be meant, then a `MAVLink` 1 or 2 frame. A dataflash log
+/// starts with a record, whose first byte is not zero.
 fn starts_as_tlog(data: &[u8]) -> bool {
     data.first() == Some(&0) && matches!(data.get(8), Some(0xfe | 0xfd))
 }
@@ -627,6 +634,52 @@ mod tests {
         );
         let err = open_bytes("flights.zip", &bytes).unwrap_err();
         assert!(err.starts_with("flights.zip is a zip archive"), "{err}");
+    }
+
+    /// A telemetry log of `log` sent over `MAVLink` 2 as message `id`,
+    /// `size` bytes a frame after `head` bytes that say which they are.
+    fn telemetry_of(log: &[u8], id: u8, head: usize, size: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for chunk in log.chunks(size) {
+            bytes.extend(1_780_000_000_000_000_u64.to_be_bytes());
+            let length = u8::try_from(head + chunk.len()).unwrap();
+            bytes.extend([0xfd, length, 0, 0, 0, 1, 1, id, 0, 0]);
+            bytes.extend(vec![1; head]);
+            bytes.extend(chunk);
+            // the checksum
+            bytes.extend([0x12, 0x34]);
+        }
+        bytes
+    }
+
+    #[test]
+    fn a_telemetry_log_that_carries_a_log_does_not_open_as_one() {
+        // as many formats as a real log has, about: a download's frames
+        // cut the first two dozen in two
+        let mut w = dflog::write::LogWriter::new();
+        for id in 1..=120 {
+            w.define(id, &format!("T{id}"), "Qf", &["TimeUS", "Value"])
+                .unwrap();
+        }
+        let log = w.into_bytes();
+        for (what, bytes) in [
+            ("downloaded, LOG_DATA", telemetry_of(&log, 120, 7, 90)),
+            (
+                "streamed, REMOTE_LOG_DATA_BLOCK",
+                telemetry_of(&log, 184, 6, 200),
+            ),
+        ] {
+            assert!(
+                Log::from_bytes(&bytes).fmts.len() > 1,
+                "{what}: the scan reads its formats"
+            );
+            // whatever the file is called
+            for name in ["flight.tlog", "flight.bin"] {
+                let err = open_bytes(name, &bytes).unwrap_err();
+                let says = format!("{name} is a telemetry log.");
+                assert!(err.starts_with(&says), "{what}: {err}");
+            }
+        }
     }
 
     #[test]
