@@ -88,11 +88,14 @@ The tool is early. What works today:
 - **Opening a log** by drag and drop, the file dialog (Ctrl+O) or a path on
   the command line. The file is mapped and indexed on a worker thread, so
   the window stays live; the last eight logs are kept under File > Open
-  recent. File > Open demo log opens the demo flight above, to try the
-  tool without a log at hand. File > Close closes the log, and a second
-  one open beside it, and goes back to the start screen; the series on
-  the plot stay picked for the next log. The items that open a log or
-  close one wait while another is being indexed or an export written.
+  recent. A file that is not a dataflash log does not open: the log on
+  screen stays, and the error says what the file is, such as a zip
+  archive or a telemetry log. File > Open demo log opens the demo flight
+  above, to try the tool without a log at hand. File > Close closes the
+  log, and a second one open beside it, and goes back to the start
+  screen; the series on the plot stay picked for the next log. The items
+  that open a log or close one wait while another is being indexed or an
+  export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,

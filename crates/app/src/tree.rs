@@ -32,12 +32,6 @@ pub fn summary(ui: &mut egui::Ui, log: &LoadedLog, settings: &Settings) {
             ui.weak("UTC is chosen but cannot be shown for this log.");
         }
     }
-    if log.records() == 0 {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            "No records found: is this a dataflash log?",
-        );
-    }
     for note in notes(log) {
         ui.colored_label(ui.visuals().warn_fg_color, note);
     }

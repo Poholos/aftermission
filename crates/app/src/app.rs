@@ -234,8 +234,8 @@ pub struct AftermissionApp {
     only_in_b: Option<OnlyInB>,
     /// The one job running: an open or an export.
     job: Option<Job>,
-    /// Why the last open failed, until the next one starts or the log
-    /// on screen is closed.
+    /// Why the last open failed, until the next one starts, the log on
+    /// screen is closed or the line above the plot is dismissed.
     error: Option<String>,
     /// Until the next job starts.
     notice: Option<Notice>,
@@ -1084,6 +1084,12 @@ impl AftermissionApp {
                     egui::ScrollArea::vertical().show(ui, |ui| self.side_ui(ui, &log));
                 });
         }
+        // Above the plot and not in the side panel, which may be hidden or
+        // scrolled: the log on screen stays, so with the line out of sight
+        // a file that did not open would seem to have done nothing.
+        if self.log.is_some() && self.error.is_some() {
+            egui::Panel::top("open_error").show(ui, |ui| self.error_line(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             #[cfg(test)]
             let _ = self.scopes.replace((window_scope, ui.scope_id()));
@@ -1360,9 +1366,8 @@ impl AftermissionApp {
         }
     }
 
-    /// Why the last open failed, in red: at the top of the side panel
-    /// beside a log, on the start screen without one. Whether there was
-    /// anything to say.
+    /// Why the last open failed, in red, on the start screen. Whether
+    /// there was anything to say.
     fn error_ui(&self, ui: &mut egui::Ui) -> bool {
         let Some(error) = &self.error else {
             return false;
@@ -1371,12 +1376,28 @@ impl AftermissionApp {
         true
     }
 
+    /// Why the last open failed, in red, above the plot of the log that
+    /// stayed, with a button that dismisses it.
+    fn error_line(&mut self, ui: &mut egui::Ui) {
+        let Some(error) = &self.error else {
+            return;
+        };
+        let text = egui::RichText::new(error).color(ui.visuals().error_fg_color);
+        let dismissed = ui
+            .horizontal_top(|ui| {
+                let button = ui.small_button("\u{d7}").on_hover_text("Dismiss");
+                ui.add(egui::Label::new(text).wrap());
+                button.clicked()
+            })
+            .inner;
+        if dismissed {
+            self.error = None;
+        }
+    }
+
     /// The side panel, for `log`, the A on screen.
     fn side_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
         self.keep_only_in_b();
-        if self.error_ui(ui) {
-            ui.separator();
-        }
         tree::summary(ui, log, &self.settings);
         ui.separator();
         ui.add(
@@ -3424,14 +3445,16 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
 
-        // no log, or one without records: nothing to export
+        // no log, as after a file that is not one: nothing to export
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
         assert!(menu_item_disabled(&mut app));
         let path = dir.path().join("empty.bin");
         std::fs::write(&path, b"not a log").unwrap();
-        reopen(&mut app, &path);
-        assert_eq!(app.log().unwrap().records(), 0);
+        let ctx = Context::default();
+        app.open_path(&path, &ctx);
+        wait(&mut app, &ctx);
+        assert!(app.log().is_none() && app.error.is_some());
         assert!(menu_item_disabled(&mut app));
 
         // a log whose one type has no instances: the split changes nothing
@@ -5400,6 +5423,95 @@ mod tests {
         with_ui(&mut app, |harness| {
             harness.get_by_label(error.as_str());
         });
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_log_leaves_what_is_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let [flight, baseline, wrong] =
+            ["flight.bin", "baseline.bin", "notes.txt"].map(|name| dir.path().join(name));
+        std::fs::write(&baseline, crate::model::testlog::bytes()).unwrap();
+        std::fs::write(&wrong, b"not a log").unwrap();
+        let says = "notes.txt holds no dataflash records. Aftermission opens ArduPilot \
+                    dataflash logs (.bin).";
+        let b_says = format!("B: {says}");
+
+        // with nothing open, the start screen says so
+        let mut app = AftermissionApp::default();
+        app.open_path(&wrong, &ctx);
+        wait(&mut app, &ctx);
+        assert!(app.log().is_none() && app.settings.recent.is_empty());
+        with_ui(&mut app, |harness| {
+            harness.get_by_label(says);
+            harness.get_by_label(TAGLINE);
+        });
+
+        let mut app = opened(dir.path());
+        compare(&mut app, &baseline);
+        let roll = crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        };
+        app.toggle_series(roll.clone());
+        app.plot.seek(1.0);
+        let recent = app.settings.recent.clone();
+        let unchanged = |app: &AftermissionApp| {
+            assert_eq!(app.log().unwrap().name, "flight.bin");
+            assert_eq!(app.log_b().unwrap().name, "baseline.bin");
+            assert!(app.plot().is_selected(&roll));
+            assert_eq!(app.plot().playhead(), Some(1.0));
+            assert_eq!(app.settings.recent, recent);
+        };
+        // as A, as the A of a pair, whose good B stays closed too, and as B
+        app.open_path(&wrong, &ctx);
+        wait(&mut app, &ctx);
+        unchanged(&app);
+        assert_eq!(app.error.as_deref(), Some(says));
+        app.open_pair(&wrong, &flight, &ctx);
+        wait(&mut app, &ctx);
+        unchanged(&app);
+        assert_eq!(app.error.as_deref(), Some(says));
+        compare(&mut app, &wrong);
+        unchanged(&app);
+        assert_eq!(app.error.as_deref(), Some(b_says.as_str()));
+
+        // said once, right of the side panel or with that hidden, so a
+        // scrolled panel does not take it out of sight; a long line wraps
+        let long = format!("{b_says} ").repeat(6);
+        for (side_panel, error) in [(true, &b_says), (false, &b_says), (true, &long)] {
+            app.settings.side_panel = side_panel;
+            app.error = Some(error.clone());
+            with_ui(&mut app, |harness| {
+                let line = harness.get_by_label(error.as_str()).rect();
+                assert!(harness.ctx.content_rect().contains_rect(line), "{line:?}");
+                if side_panel {
+                    let list = harness.get_by_label_contains("ATT (").rect();
+                    assert!(line.left() > list.right(), "{line:?} {list:?}");
+                }
+            });
+        }
+        // the button before it dismisses it and leaves the logs
+        with_ui(&mut app, |harness| {
+            let line = harness.get_by_label(long.as_str()).rect();
+            let button = harness
+                .get_all_by_label("\u{d7}")
+                .find(|button| button.rect().y_range().intersects(line.y_range()))
+                .expect("a button on the line");
+            button.click();
+            harness.run();
+            assert!(harness.query_by_label(long.as_str()).is_none());
+        });
+        assert!(app.error.is_none());
+        unchanged(&app);
+
+        // as the B of a pair: A opens alone
+        app.open_pair(&flight, &wrong, &ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(app.log().unwrap().name, "flight.bin");
+        assert!(app.log_b().is_none());
+        assert_eq!(app.error.as_deref(), Some(b_says.as_str()));
     }
 
     /// The README's pictures, rendered from the demo log by the real UI.

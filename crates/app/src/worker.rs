@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use dflog::Log;
+use dflog::{FMT_TYPE, Log};
 
 use crate::demo::{self, Flight};
 use crate::model::LoadedLog;
@@ -157,7 +157,7 @@ impl Job {
             label,
             ctx,
             move || {
-                let log = Box::new(LoadedLog::build(Log::from_source(bytes.into()), name));
+                let log = model(Log::from_source(bytes.into()), name)?;
                 Ok(Done::Opened {
                     path: None,
                     log,
@@ -243,15 +243,71 @@ impl Job {
     }
 }
 
-/// Open and model the log at `path`; an error names the path.
+/// Open and model the log at `path`; an error names the path, or the
+/// file alone when it is not a log.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_file(path: PathBuf) -> Result<Opened, String> {
     let log = Log::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let log = Box::new(LoadedLog::build(log, file_name(&path)));
+    let log = model(log, file_name(&path))?;
     Ok(Opened {
         path: Some(path),
         log,
     })
+}
+
+/// Model a log read from a file called `name`, unless the file is not a
+/// log, which the error says.
+///
+/// A log defines its own message formats, and a file that defines none is
+/// something else. The count of records does not tell: the scan knows
+/// `FMT` from the start and counts each run of its three header bytes,
+/// which a large archive holds by chance.
+///
+/// A zip archive is turned away whatever the scan found: one that stores
+/// its files uncompressed shows the scan their formats, and two logs in
+/// it would open as one.
+fn model(log: Log, name: String) -> Result<Box<LoadedLog>, String> {
+    if log.data().starts_with(ZIP_START) || log.fmts.keys().all(|&id| id == FMT_TYPE) {
+        return Err(not_a_log(&name, log.data()));
+    }
+    Ok(Box::new(LoadedLog::build(log, name)))
+}
+
+/// How a zip archive starts; a log starts with a record.
+const ZIP_START: &[u8] = b"PK\x03\x04";
+
+/// What the file called `name` is, when it is not a log, and what to open
+/// instead. A guess from the name and the first bytes, for the wording
+/// alone: [`model`] has already turned the file away.
+fn not_a_log(name: &str, data: &[u8]) -> String {
+    let named_tlog = Path::new(name)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("tlog"));
+    if data.is_empty() {
+        format!("{name} is empty.")
+    } else if data.starts_with(ZIP_START) {
+        format!("{name} is a zip archive. Unpack it and open the .bin inside.")
+    } else if data.starts_with(b"\x1f\x8b") {
+        format!("{name} is a gzip archive. Unpack it and open the .bin inside.")
+    } else if named_tlog || starts_as_tlog(data) {
+        format!(
+            "{name} is a telemetry log. Aftermission opens dataflash logs: the .bin from the \
+             autopilot's SD card."
+        )
+    } else if data.starts_with(b"FMT,") {
+        format!("{name} is a text log. Open the .bin it was converted from.")
+    } else {
+        format!(
+            "{name} holds no dataflash records. Aftermission opens ArduPilot dataflash logs (.bin)."
+        )
+    }
+}
+
+/// Whether `data` starts as a telemetry log does: the time as eight bytes,
+/// microseconds since 1970 with the high byte first, which is zero for any
+/// date that can be meant, then a `MAVLink` 1 or 2 frame.
+fn starts_as_tlog(data: &[u8]) -> bool {
+    data.first() == Some(&0) && matches!(data.get(8), Some(0xfe | 0xfd))
 }
 
 /// Generate one of the demo's flights and model it.
@@ -451,6 +507,93 @@ mod tests {
         assert_eq!(job.label, "Indexing no-such-log.bin", "no size to show");
         let err = wait(&mut job).unwrap_err();
         assert!(err.starts_with(&path.display().to_string()), "{err}");
+    }
+
+    /// Open `bytes` as the file `name`, as the browser does.
+    fn open_bytes(name: &str, bytes: &[u8]) -> Result<Done, String> {
+        wait(&mut Job::open_bytes(
+            name.into(),
+            bytes.to_vec(),
+            Slot::A,
+            egui::Context::default(),
+        ))
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_log_is_told_what_it_is() {
+        let zip = "is a zip archive. Unpack it and open the .bin inside.";
+        let gzip = "is a gzip archive. Unpack it and open the .bin inside.";
+        let telemetry = "is a telemetry log. Aftermission opens dataflash logs: the .bin from \
+                         the autopilot's SD card.";
+        let text = "is a text log. Open the .bin it was converted from.";
+        let other = "holds no dataflash records. Aftermission opens ArduPilot dataflash logs \
+                     (.bin).";
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, says) in [
+            ("flight.zip", &b"PK\x03\x04\x14\0"[..], zip),
+            // the bytes go before the name
+            ("flight.tlog", b"PK\x03\x04\x14\0", zip),
+            ("flight.bin.gz", b"\x1f\x8b\x08\0", gzip),
+            ("flight.tlog", b"short", telemetry),
+            ("FLIGHT.TLOG", b"short", telemetry),
+            // a telemetry log by its bytes alone, MAVLink 1 and 2
+            ("flight.bin", b"\0\x05\xd0\0\0\0\0\0\xfe\x09", telemetry),
+            ("flight.bin", b"\0\x05\xd0\0\0\0\0\0\xfd\x09", telemetry),
+            // a frame's first byte in the ninth place, with no time before it
+            ("flight.bin", b"\x7f\x05\xd0\0\0\0\0\0\xfe\x09", other),
+            ("flight.log", b"FMT, 128, 89, FMT, BBnNZ", text),
+            ("flight.bin", b"", "is empty."),
+            ("flight.tlog", b"", "is empty."),
+            ("notes.txt", b"not a log", other),
+        ] {
+            let says = format!("{name} {says}");
+            assert_eq!(open_bytes(name, bytes).unwrap_err(), says);
+            // a file on disk, the same, with no folder in the way
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let mut job = Job::open(path, Slot::A, egui::Context::default());
+            assert_eq!(wait(&mut job).unwrap_err(), says);
+        }
+    }
+
+    #[test]
+    fn a_format_header_met_by_chance_does_not_make_a_log() {
+        let mut bytes = b"\x1f\x8b\x08\0".to_vec();
+        bytes.extend([0xa3, 0x95, FMT_TYPE]);
+        bytes.extend([0x5a; 200]);
+        let log = Log::from_bytes(&bytes);
+        assert_eq!(log.index.len(), 1, "the scan counts the header as a record");
+        let err = open_bytes("flight.gz", &bytes).unwrap_err();
+        assert!(err.starts_with("flight.gz is a gzip archive"), "{err}");
+    }
+
+    #[test]
+    fn a_zip_with_its_logs_uncompressed_does_not_open_as_one() {
+        let mut bytes = Vec::new();
+        for log in [
+            crate::model::testlog::bytes(),
+            crate::model::testlog::b_bytes(),
+        ] {
+            bytes.extend(ZIP_START);
+            bytes.extend(log);
+        }
+        assert!(
+            Log::from_bytes(&bytes).fmts.len() > 1,
+            "the scan reads them"
+        );
+        let err = open_bytes("flights.zip", &bytes).unwrap_err();
+        assert!(err.starts_with("flights.zip is a zip archive"), "{err}");
+    }
+
+    #[test]
+    fn a_log_cut_off_after_its_formats_still_opens() {
+        let mut w = dflog::write::LogWriter::new();
+        w.define(1, "BAT", "Qf", &["TimeUS", "Volt"]).unwrap();
+        let Done::Opened { log, .. } = open_bytes("cut.bin", &w.into_bytes()).unwrap() else {
+            panic!("an open job opens one log");
+        };
+        assert_eq!(log.name, "cut.bin");
+        assert!(log.type_named("BAT").is_none(), "no record of it");
     }
 
     #[test]
