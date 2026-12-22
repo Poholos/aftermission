@@ -568,7 +568,7 @@ fn table(ui: &mut egui::Ui, rows: &[Row<'_>], clocks: Clocks) -> (Option<f64>, O
                         });
                     }
                     row.col(|ui| {
-                        ui.monospace(pair.default().map(value_text).unwrap_or_default());
+                        ui.monospace(pair.default().map_or_default(value_text));
                     });
                     row.col(|ui| {
                         let text = changes_text(&pair);

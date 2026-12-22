@@ -1,11 +1,15 @@
 //! Work off the UI thread, so the window keeps painting: opening a log,
-//! which maps, scans and models the file, and writing an export. One job
+//! which reads, scans and models the file, and writing an export. One job
 //! runs at a time. The browser has no thread to give, so there a job
 //! runs to its end inside `run` and its result waits at the first poll.
 //!
 //! A log opens as A, the log under review, or as B, the one compared
 //! with it; a pair opens both in one job.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -280,13 +284,29 @@ impl Job {
 /// file alone when it is not a log.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_file(path: PathBuf) -> Result<Opened, String> {
-    let log = Log::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let log = model(log, file_name(&path))?;
+    let failed = |e: io::Error| format!("{}: {e}", path.display());
+    let name = file_name(&path);
+    let file = File::open(&path).map_err(failed)?;
+    if let Some(err) = refusal(&name, file).map_err(failed)? {
+        return Err(err);
+    }
+    let log = Log::open(&path).map_err(failed)?;
+    let log = model(log, name)?;
     Ok(Opened {
         origin: Origin::Person,
         path: Some(path),
         log,
     })
+}
+
+/// Why the file called `name` is turned away by its first bytes alone,
+/// None when they do not tell. Asked before the file is read into memory,
+/// which a large archive could fill.
+#[cfg(not(target_arch = "wasm32"))]
+fn refusal(name: &str, file: impl Read) -> io::Result<Option<String>> {
+    let mut start = Vec::new();
+    file.take(START_LEN).read_to_end(&mut start)?;
+    Ok(starts_as_another(&start).then(|| not_a_log(name, &start)))
 }
 
 /// Model a log read from a file called `name`, unless the file is not a
@@ -297,28 +317,38 @@ fn open_file(path: PathBuf) -> Result<Opened, String> {
 /// `FMT` from the start and counts each run of its three header bytes,
 /// which a large archive holds by chance.
 ///
-/// A zip archive and a telemetry log are turned away whatever the scan
+/// An archive and a telemetry log are turned away whatever the scan
 /// found. A zip that stores its files uncompressed shows the scan their
 /// formats, and two logs in it would open as one. A telemetry log recorded
 /// while a log was downloaded or streamed over the link holds that log in
 /// pieces, and would open garbled.
 fn model(log: Log, name: String) -> Result<Box<LoadedLog>, String> {
     let data = log.data();
-    if data.starts_with(ZIP_START)
-        || starts_as_tlog(data)
-        || log.fmts.keys().all(|&id| id == FMT_TYPE)
-    {
+    if starts_as_another(data) || log.fmts.keys().all(|&id| id == FMT_TYPE) {
         return Err(not_a_log(&name, data));
     }
     Ok(Box::new(LoadedLog::build(log, name)))
 }
 
+/// Whether `data` starts as a zip or gzip archive or a telemetry log does.
+fn starts_as_another(data: &[u8]) -> bool {
+    data.starts_with(ZIP_START) || data.starts_with(GZIP_START) || starts_as_tlog(data)
+}
+
+/// The bytes [`starts_as_another`] looks at.
+#[cfg(not(target_arch = "wasm32"))]
+const START_LEN: u64 = 9;
+
 /// How a zip archive starts; a log starts with a record.
 const ZIP_START: &[u8] = b"PK\x03\x04";
 
+/// How a gzip archive starts.
+const GZIP_START: &[u8] = b"\x1f\x8b";
+
 /// What the file called `name` is, when it is not a log, and what to open
 /// instead. A guess from the name and the first bytes, for the wording
-/// alone: [`model`] has already turned the file away.
+/// alone: the caller has already turned the file away. `data` may be no
+/// more than the file's first `START_LEN` bytes.
 fn not_a_log(name: &str, data: &[u8]) -> String {
     let named_tlog = Path::new(name)
         .extension()
@@ -327,7 +357,7 @@ fn not_a_log(name: &str, data: &[u8]) -> String {
         format!("{name} is empty.")
     } else if data.starts_with(ZIP_START) {
         format!("{name} is a zip archive. Unpack it and open the .bin inside.")
-    } else if data.starts_with(b"\x1f\x8b") {
+    } else if data.starts_with(GZIP_START) {
         format!("{name} is a gzip archive. Unpack it and open the .bin inside.")
     } else if named_tlog || starts_as_tlog(data) {
         format!(
@@ -370,9 +400,7 @@ pub fn indexing_label(name: &str, bytes: Option<u64>) -> String {
 
 /// A file's name with its size when it is known: `flight.bin (12.3 MB)`.
 fn sized(name: &str, bytes: Option<u64>) -> String {
-    let size = bytes
-        .map(|len| format!(" ({:.1} MB)", len as f64 / 1e6))
-        .unwrap_or_default();
+    let size = bytes.map_or_default(|len| format!(" ({:.1} MB)", len as f64 / 1e6));
     format!("{name}{size}")
 }
 
@@ -607,15 +635,44 @@ mod tests {
         }
     }
 
+    /// A reader for the rest of a file that must not be read.
+    struct Unread;
+
+    impl Read for Unread {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read past the start"))
+        }
+    }
+
+    #[test]
+    fn a_file_known_by_its_start_is_turned_away_unread() {
+        for (start, says) in [
+            (&b"PK\x03\x04\x14\0\0\0\x08"[..], "f is a zip archive."),
+            (b"\x1f\x8b\x08\0\0\0\0\0\0", "f is a gzip archive."),
+            (b"\0\x05\xd0\0\0\0\0\0\xfe", "f is a telemetry log."),
+        ] {
+            let err = refusal("f", start.chain(Unread)).unwrap().unwrap();
+            assert!(err.starts_with(says), "{err}");
+        }
+        // a log, or a file too short to tell, goes on to be read
+        let log = crate::model::testlog::bytes();
+        assert_eq!(refusal("f", log.as_slice()).unwrap(), None);
+        assert_eq!(refusal("f", b"".as_slice()).unwrap(), None);
+    }
+
     #[test]
     fn a_format_header_met_by_chance_does_not_make_a_log() {
-        let mut bytes = b"\x1f\x8b\x08\0".to_vec();
+        // a start that says nothing, so the scan's find decides
+        let mut bytes = b"7z\xbc\xaf".to_vec();
         bytes.extend([0xa3, 0x95, FMT_TYPE]);
         bytes.extend([0x5a; 200]);
         let log = Log::from_bytes(&bytes);
         assert_eq!(log.index.len(), 1, "the scan counts the header as a record");
-        let err = open_bytes("flight.gz", &bytes).unwrap_err();
-        assert!(err.starts_with("flight.gz is a gzip archive"), "{err}");
+        let err = open_bytes("flight.7z", &bytes).unwrap_err();
+        assert!(
+            err.starts_with("flight.7z holds no dataflash records"),
+            "{err}"
+        );
     }
 
     #[test]

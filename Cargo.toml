@@ -5,16 +5,16 @@ members = ["crates/app"]
 [workspace.package]
 version = "0.3.7"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 authors = ["Ivan Petrouchtchak"]
 license = "AGPL-3.0-only"
 repository = "https://github.com/Poholos/aftermission"
 publish = false
 
 [workspace.dependencies]
-# The memory map (`mmap`) is turned on per target in the app: native only,
-# since the browser hands a log over as bytes.
-dflog = { version = "0.2.0", default-features = false }
+# Without its `mmap` feature: opening a map is `unsafe`, since another
+# program that cuts the file short can end this one.
+dflog = "0.3.1"
 
 eframe = { version = "0.38", features = ["persistence"] }
 # The emoji fonts egui bundled by default before 0.37: the transport's
@@ -27,10 +27,10 @@ egui_kittest = "0.38"
 rfd = "0.18"
 walkers = "0.68"
 
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 ron = "0.12.3"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 tempfile = "3.27.0"
 
 # The icon: `image` paints it in `examples/icon.rs`, `winresource` embeds
@@ -123,6 +123,10 @@ literal_string_with_formatting_args = "allow"
 cast_possible_truncation = "allow"
 cast_precision_loss = "allow"
 cast_sign_loss = "allow"
+
+# Asks for `assert_eq!(x, [] as [T; 0])` over `assert!(x.is_empty())`,
+# which reads worse and names a type for nothing.
+assert_is_empty = "allow"
 
 # Fires on transitive duplicates we cannot fix (the egui/wgpu stack pulls
 # several); deny.toml reports these instead.

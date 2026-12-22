@@ -4,6 +4,7 @@ description = "Aftermission, a post-mission review tool for ArduPilot dataflash 
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
@@ -23,10 +24,9 @@ serde.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# The file dialogs, the memory map, and the export's temporary file have
-# no browser counterpart; the web build reads and writes through the page.
+# The file dialogs and the export's temporary file have no browser
+# counterpart; the web build reads and writes through the page.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-dflog = { workspace = true, features = ["mmap"] }
 rfd.workspace = true
 tempfile.workspace = true
 

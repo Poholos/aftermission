@@ -87,11 +87,11 @@ own way:
 The tool is early. What works today:
 
 - **Opening a log** by drag and drop, the file dialog (Ctrl+O) or a path on
-  the command line. The file is mapped and indexed on a worker thread, so
-  the window stays live; the last eight logs are kept under File > Open
-  recent. A file that is not a dataflash log does not open: the log on
-  screen stays, and the error says what the file is, such as a zip
-  archive or a telemetry log. File > Open demo log opens the demo flight
+  the command line. The file is read into memory and indexed on a worker
+  thread, so the window stays live; the last eight logs are kept under
+  File > Open recent. A file that is not a dataflash log does not open:
+  the log on screen stays, and the error says what the file is, such as a
+  zip archive or a telemetry log. File > Open demo log opens the demo flight
   above, to try the tool without a log at hand. File > Close closes the
   log, and a second one open beside it, and goes back to the start
   screen, as Ctrl+W does in the desktop app while no text field has the
@@ -240,9 +240,9 @@ page. What differs there:
   top; a wasm program's memory tops out at 4 GB. Logs of a few hundred
   megabytes are the practical ceiling in a page, for all the logs open
   together: two while comparing, and three while one of them is being
-  replaced. The desktop app maps the file instead of reading it and
-  builds the same model, so it is bounded by the machine's memory rather
-  than by wasm's 4 GB.
+  replaced. The desktop app holds each open log once, with the same
+  model on top, so it is bounded by the machine's memory rather than by
+  wasm's 4 GB.
 - **`?webgl`** on the page's address makes the app draw through WebGL 2
   instead of WebGPU, for a browser whose WebGPU draws wrong.
 - **`?demo`** on the page's address opens the demo flight as the page
