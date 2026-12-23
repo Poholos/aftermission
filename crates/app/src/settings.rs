@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use egui::ThemePreference;
 use serde::{Deserialize, Serialize};
 
+use crate::align::Align;
 use crate::playback::Speed;
 
 /// Recent paths kept in the File menu.
@@ -22,44 +23,6 @@ pub enum TimeAxis {
     Boot,
     /// UTC through the first GPS fix; boot time when the log has none.
     Utc,
-}
-
-/// How the logs beside A line up with it on the time axis: the ways worked
-/// out from the logs. An offset set by hand lasts only while its log is
-/// open, and is not one of them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum Align {
-    /// Each log's arming at the same moment.
-    #[default]
-    Arming,
-    /// Each log's earliest time at the same moment.
-    Start,
-    /// The same moment on the wall clock, through the logs' GPS time.
-    Utc,
-}
-
-impl Align {
-    pub const ALL: [Align; 3] = [Align::Arming, Align::Start, Align::Utc];
-
-    /// What the alignment's box says.
-    #[must_use]
-    pub fn label(self) -> &'static str {
-        match self {
-            Align::Arming => "At arming",
-            Align::Start => "At the start",
-            Align::Utc => "By UTC",
-        }
-    }
-
-    /// The same within a line: `by UTC, +12.0 s`.
-    #[must_use]
-    pub fn phrase(self) -> &'static str {
-        match self {
-            Align::Arming => "at arming",
-            Align::Start => "at the start",
-            Align::Utc => "by UTC",
-        }
-    }
 }
 
 /// What the bottom panel lists.
@@ -98,7 +61,11 @@ pub struct Settings {
     pub speed: Speed,
     /// The map keeps the vehicle in view, until moved by hand.
     pub follow_map: bool,
-    /// How every log beside the first lines up with it.
+    /// How every log beside the first lines up with it. Builds before
+    /// there was an automatic way saved `align`, chosen or not, so a choice
+    /// there cannot be told from the default of the time: it is not read,
+    /// and everyone starts on the default of now.
+    #[serde(rename = "alignment")]
     pub align: Align,
     /// Most recent first.
     pub recent: Vec<PathBuf>,
@@ -180,13 +147,18 @@ mod tests {
         assert_eq!(partial.bottom_tab, BottomTab::Events);
         assert_eq!(partial.speed, Speed::default());
         assert!(partial.follow_map);
-        assert_eq!(partial.align, Align::Arming);
+        assert_eq!(partial.align, Align::Automatic);
         assert!(partial.recent.is_empty());
         assert_eq!(partial.export_dir, None);
 
         // the bottom panel's toggle keeps its saved value under its old name
         let renamed: Settings = ron::from_str("(show_events: false)").unwrap();
         assert!(!renamed.show_bottom);
+
+        // the alignment under its old name was saved without being chosen
+        let older: Settings = ron::from_str("(align: Utc, show_map: false)").unwrap();
+        assert_eq!(older.align, Align::Automatic);
+        assert!(!older.show_map, "the rest is read");
 
         // a speed past the last one on offer reads as the fastest
         let edited: Settings = ron::from_str("(speed: 99)").unwrap();

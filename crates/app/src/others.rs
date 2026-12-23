@@ -5,10 +5,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::align::{self, Lineup};
+use crate::align::{self, Align, Lineup};
 use crate::letter::Letter;
 use crate::model::LoadedLog;
-use crate::settings::Align;
 
 /// The most logs open at once, A included, which the letters A to L name.
 pub const MAX_LOGS: usize = 12;

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, Context};
 
-use crate::align;
+use crate::align::{self, Align, Way};
 use crate::csv::{self, Column, Digits, Export};
 use crate::demo;
 use crate::events::EventsPanel;
@@ -34,7 +34,7 @@ use crate::parquetdir;
 use crate::picks::{Outcome, Picks};
 use crate::playback::{self, Playback, Speed, Step};
 use crate::plot::{PlotB, PlotPanel};
-use crate::settings::{Align, BottomTab, Settings, TimeAxis};
+use crate::settings::{BottomTab, Settings, TimeAxis};
 use crate::timefmt;
 use crate::tree;
 use crate::worker::{self, Done, Job, Kind, Opened, Origin};
@@ -2604,9 +2604,9 @@ impl OpenLogs<'_> {
             .selected_text(shown)
             .show_ui(ui, |ui| {
                 for align in Align::ALL {
-                    // the one asked for, which a log may have had to do
-                    // without: the text beside the box says so. With this
-                    // log set by hand, it still holds for the others.
+                    // the one asked for, not the way it came to, which the
+                    // closed box says. With this log set by hand, it still
+                    // holds for the others.
                     let current = self.align == align && (several || !by_hand);
                     if ui.selectable_label(current, align.label()).clicked() {
                         action = Some(PairAction::Align(align));
@@ -2614,7 +2614,7 @@ impl OpenLogs<'_> {
                 }
             })
             .response
-            .on_hover_text(who);
+            .on_hover_text(format!("{who}\n{AUTOMATIC_HINT}"));
         let mut offset = b.offset();
         if ui
             .add(
@@ -2761,7 +2761,7 @@ fn placed(other: &Other) -> String {
     let how = match other.by_hand {
         Some(_) => "by hand",
         // By UTC puts no two times together, and needs none
-        None if other.lineup.at.is_none() && other.lineup.took != Align::Utc => {
+        None if other.lineup.at.is_none() && other.lineup.took != Way::Utc => {
             return "nothing to line up".to_string();
         }
         None => other.lineup.took.phrase(),
@@ -2925,6 +2925,9 @@ const DEMO_PAIR_LABEL: &str = "Try a comparison";
 /// The hover text of what opens the demo pair: [`DEMO_PAIR_LABEL`] and
 /// File > Open demo pair.
 const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to compare it with";
+/// What Automatic does, in the hover text of the alignment's box: on the
+/// choice itself it would cover the one under it.
+const AUTOMATIC_HINT: &str = "Automatic: by UTC a log that shares time with A, at arming any other";
 /// How a second log opens, which nothing on the start screen does.
 const COMPARE_HINT: &str = "To compare two flights, open one, then File > Compare with\u{2026}";
 /// What does not open, said where the open button is, for whoever has
@@ -4644,10 +4647,12 @@ mod tests {
         compare(&mut app, &b_path);
         let offset = |app: &AftermissionApp| app.others.compared().unwrap().offset();
 
-        // at arming, the default: A armed at 2.03 s, and B, with no
-        // arming, lines up at its start, 10 s, which the row names
+        // at arming, as the two share no GPS time: A armed at 2.03 s, and
+        // B, with no arming, lines up at its start, 10 s, which the row
+        // names
+        assert_eq!(app.settings.align, Align::Automatic);
         let lineup = &app.others.compared().unwrap().lineup;
-        assert_eq!(lineup.took, Align::Arming);
+        assert_eq!(lineup.took, Way::Arming);
         assert!((offset(&app) + 7.97).abs() < 1e-9, "{}", offset(&app));
         with_ui(&mut app, |harness| {
             align_box(harness, "At arming");
@@ -4703,7 +4708,7 @@ mod tests {
         app.apply(PairAction::Align(Align::Utc), &ctx);
         assert_eq!(app.settings.align, Align::Utc);
         let lineup = &app.others.compared().unwrap().lineup;
-        assert_eq!(lineup.took, Align::Arming);
+        assert_eq!(lineup.took, Way::Arming);
         assert_eq!(
             lineup.note.map(|note| note.text(Letter::B)).as_deref(),
             Some(
@@ -4771,7 +4776,7 @@ mod tests {
         app.apply(PairAction::ByHand(-3.0), &ctx);
         wait(&mut app, &ctx);
         let b = app.others.compared().unwrap();
-        assert_eq!((b.lineup.took, b.by_hand), (Align::Start, None));
+        assert_eq!((b.lineup.took, b.by_hand), (Way::Start, None));
         app.close_compared(&ctx);
         assert_eq!(app.others.compared().unwrap().by_hand, Some(-3.0));
         app.apply(PairAction::Align(Align::Arming), &ctx);
@@ -5072,7 +5077,7 @@ mod tests {
         app.pick(0, &ctx);
         app.apply(PairAction::ByHand(6.0), &ctx);
         // set by hand, B still shows the choice that holds for the others
-        assert_eq!(marked(&mut app), ["At arming"]);
+        assert_eq!(marked(&mut app), ["Automatic"]);
         app.apply(PairAction::Align(Align::Start), &ctx);
         let offsets: Vec<f64> = app.others.iter().map(Other::offset).collect();
         assert!(app.others.iter().all(|other| other.by_hand.is_none()));
@@ -5094,6 +5099,81 @@ mod tests {
         app.close_compared(&ctx);
         app.apply(PairAction::ByHand(6.0), &ctx);
         assert!(marked(&mut app).is_empty());
+    }
+
+    #[test]
+    fn logs_that_share_time_with_a_line_up_by_utc_and_the_rest_at_arming() {
+        use crate::model::testlog;
+
+        // vehicles of one mission: each armed 40 s after its log starts,
+        // and booted so long after A
+        let dir = tempfile::tempdir().unwrap();
+        let vehicle = |name: &str, later: Option<u64>| -> PathBuf {
+            let times: Vec<f64> = (0..50).map(|i| 10.0 + 10.0 * f64::from(i)).collect();
+            let fix = later.map(|later| (60.0, 400_000_000 + 1000 * later));
+            let path = dir.path().join(name);
+            std::fs::write(&path, testlog::timed_bytes(&times, Some(50.0), fix)).unwrap();
+            path
+        };
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        reopen(&mut app, &vehicle("a.bin", Some(0)));
+        app.toggle_series(crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        });
+        // B took off beside A; C and D an hour on, together; E has no fix
+        for (name, later) in [
+            ("b.bin", Some(12)),
+            ("c.bin", Some(3600)),
+            ("d.bin", Some(3630)),
+            ("e.bin", None),
+        ] {
+            compare(&mut app, &vehicle(name, later));
+        }
+        let ways = |app: &AftermissionApp| -> Vec<String> {
+            assert!(app.others.iter().all(|other| other.lineup.note.is_none()));
+            app.others.iter().map(placed).collect()
+        };
+        let at_arming = "at arming, +0.0 s";
+        assert_eq!(
+            ways(&app),
+            ["by UTC, +12.0 s", at_arming, at_arming, at_arming]
+        );
+        // each has a line to compare within A's time
+        app.plot.seek(300.0);
+        for place in 0..4 {
+            app.pick(place, &Context::default());
+            assert!(app.plot().readout[0].b.is_some(), "{place}");
+        }
+
+        // the box says how the log compared went, and marks what was asked
+        app.pick(0, &Context::default());
+        with_ui(&mut app, |harness| {
+            align_box(harness, "By UTC").hover();
+            harness.run();
+            // the box goes by its hover text too, so the text itself is asked
+            let hint =
+                format!("How the logs beside A line up with it on the time axis\n{AUTOMATIC_HINT}");
+            harness.get_by_role_and_label(egui::accesskit::Role::Label, &hint);
+            align_box(harness, "By UTC").click();
+            harness.run();
+            let choice = harness.get_by_label("Automatic");
+            assert_eq!(
+                choice.accesskit_node().toggled(),
+                Some(egui::accesskit::Toggled::True)
+            );
+        });
+
+        // with C as A, D goes by UTC, and B and the old A at arming
+        app.pick(1, &Context::default());
+        app.apply(PairAction::Swap, &Context::default());
+        assert_eq!(places(&app), ["b.bin", "[a.bin]", "d.bin", "e.bin"]);
+        assert_eq!(
+            ways(&app),
+            [at_arming, at_arming, "by UTC, +30.0 s", at_arming]
+        );
     }
 
     /// The choices marked in the alignment box, opened while the log

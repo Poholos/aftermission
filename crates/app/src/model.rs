@@ -1074,6 +1074,44 @@ pub(crate) mod testlog {
         w.into_bytes()
     }
 
+    /// A log of `ATT` records at `times`, seconds, with an `EV` Armed at
+    /// `armed` when given, and a GPS fix, which gives it a time base, at
+    /// `fix` when given: `(seconds, milliseconds into the GPS week)`.
+    pub fn timed_bytes(times: &[f64], armed: Option<f64>, fix: Option<(f64, u64)>) -> Vec<u8> {
+        let us = |seconds: f64| Value::U64((seconds * 1e6).round() as u64);
+        let mut w = LogWriter::new();
+        w.define(1, "ATT", "Qf", &["TimeUS", "Roll"]).unwrap();
+        w.define(2, "EV", "QB", &["TimeUS", "Id"]).unwrap();
+        w.define(
+            3,
+            "GPS",
+            "QBIHLL",
+            &["TimeUS", "Status", "GMS", "GWk", "Lat", "Lng"],
+        )
+        .unwrap();
+        for &t in times {
+            w.record("ATT", &[us(t), Value::F64(0.0)]).unwrap();
+        }
+        if let Some(t) = armed {
+            w.record("EV", &[us(t), Value::U64(10)]).unwrap();
+        }
+        if let Some((t, ms)) = fix {
+            w.record(
+                "GPS",
+                &[
+                    us(t),
+                    Value::U64(3),
+                    Value::U64(ms),
+                    Value::U64(2418),
+                    Value::F64(42.3),
+                    Value::F64(-92.7),
+                ],
+            )
+            .unwrap();
+        }
+        w.into_bytes()
+    }
+
     /// A log of a vehicle that says its ID in the parameter `name`: `ATT`
     /// with a roll at 1 s and 2 s, and the parameter at boot.
     pub fn vehicle_bytes(name: &str, id: f64) -> Vec<u8> {

@@ -5,18 +5,89 @@
 
 use std::ops::RangeInclusive;
 
+use serde::{Deserialize, Serialize};
+
 use crate::letter::Letter;
 use crate::model::LoadedLog;
-use crate::settings::Align;
+
+/// The least time, in seconds, two logs share on the wall clock for it to
+/// line them up by itself. One vehicle's logs can follow each other
+/// without a gap, and the GPS time in each is off by a fraction of a
+/// second, so such a pair may seem to share a moment.
+const LEAST_SHARED: f64 = 1.0;
+
+/// How the logs beside A are asked to line up with it on the time axis:
+/// the ways worked out from the logs. The way one did is its [`Way`]. An
+/// offset set by hand lasts only while its log is open, and is not one of
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Align {
+    /// By UTC a log that shares time with A, and at arming any other.
+    #[default]
+    Automatic,
+    /// Each log's arming at the same moment.
+    Arming,
+    /// Each log's earliest time at the same moment.
+    Start,
+    /// The same moment on the wall clock, through the logs' GPS time.
+    Utc,
+}
+
+impl Align {
+    pub const ALL: [Align; 4] = [Align::Automatic, Align::Arming, Align::Start, Align::Utc];
+
+    /// What the alignment's box lists it as.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Align::Automatic => "Automatic",
+            Align::Arming => Way::Arming.label(),
+            Align::Start => Way::Start.label(),
+            Align::Utc => Way::Utc.label(),
+        }
+    }
+}
+
+/// The way a log lined up with A, whatever was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// Each log's arming at the same moment.
+    Arming,
+    /// Each log's earliest time at the same moment.
+    Start,
+    /// The same moment on the wall clock, through the logs' GPS time.
+    Utc,
+}
+
+impl Way {
+    /// What the alignment's box says.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Way::Arming => "At arming",
+            Way::Start => "At the start",
+            Way::Utc => "By UTC",
+        }
+    }
+
+    /// The same within a line: `by UTC, +12.0 s`.
+    #[must_use]
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Way::Arming => "at arming",
+            Way::Start => "at the start",
+            Way::Utc => "by UTC",
+        }
+    }
+}
 
 /// How a log lines up with A.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lineup {
     /// Seconds added to its times to put them on A's clock.
     pub offset: f64,
-    /// The alignment that took effect: the one chosen, or the one it fell
-    /// back to.
-    pub took: Align,
+    /// The way that took effect: the one chosen, or the one it came to.
+    pub took: Way,
     /// The two times put together, each on its own log's clock, A's then
     /// the other's: the armings or the starts, or what stood in for them.
     /// None by UTC, and with nothing to line up.
@@ -101,22 +172,24 @@ impl Note {
     }
 }
 
-/// How `b` lines up with `a` under `align`. At arming, a log with no
-/// arming lines up at its start, and the note names it; by UTC, a pair
-/// without a GPS time in both falls back to at arming, and the note says
-/// why. A log with no timed record lines up at no offset.
+/// How `b` lines up with `a` under `align`. By itself, a log that shares
+/// time with `a` lines up by UTC, and any other at arming: at its true
+/// time it would lie outside `a`, with nothing to compare. At arming, a log
+/// with no arming lines up at its start, and the note names it; by UTC, a
+/// pair without a GPS time in both falls back to at arming, and the note
+/// says why. A log with no timed record lines up at no offset.
 #[must_use]
 pub fn line_up(a: &LoadedLog, b: &LoadedLog, align: Align) -> Lineup {
     let start = |log: &LoadedLog| log.time_range().map(|range| *range.start());
     match align {
+        // what stands in for a GPS time was not asked for, so there is no
+        // note on the lack of one
+        Align::Automatic => utc_offset(a, b)
+            .filter(|&offset| shared(a, b, offset) > LEAST_SHARED)
+            .map_or_else(|| line_up(a, b, Align::Arming), by_utc),
         Align::Utc => {
-            if let (Some(boot_a), Some(boot_b)) = (a.boot_unix_ms(), b.boot_unix_ms()) {
-                return Lineup {
-                    offset: (boot_b - boot_a) as f64 / 1000.0,
-                    took: Align::Utc,
-                    at: None,
-                    note: None,
-                };
+            if let Some(offset) = utc_offset(a, b) {
+                return by_utc(offset);
             }
             let mut lineup = line_up(a, b, Align::Arming);
             // lined up at nothing, the lineup says so by itself
@@ -135,23 +208,23 @@ pub fn line_up(a: &LoadedLog, b: &LoadedLog, align: Align) -> Lineup {
             let (Some(at_a), Some(at_b)) =
                 (a.armed.or_else(|| start(a)), b.armed.or_else(|| start(b)))
             else {
-                return untimed(a, b, Align::Arming);
+                return untimed(a, b, Way::Arming);
             };
             let note = Lacking::of(a.armed.is_none(), b.armed.is_none()).map(Note::Arming);
             Lineup {
                 offset: at_a - at_b,
-                took: Align::Arming,
+                took: Way::Arming,
                 at: Some((at_a, at_b)),
                 note,
             }
         }
         Align::Start => {
             let (Some(at_a), Some(at_b)) = (start(a), start(b)) else {
-                return untimed(a, b, Align::Start);
+                return untimed(a, b, Way::Start);
             };
             Lineup {
                 offset: at_a - at_b,
-                took: Align::Start,
+                took: Way::Start,
                 at: Some((at_a, at_b)),
                 note: None,
             }
@@ -159,9 +232,34 @@ pub fn line_up(a: &LoadedLog, b: &LoadedLog, align: Align) -> Lineup {
     }
 }
 
+/// The offset that puts the wall clocks of the two together; None without
+/// a GPS time in both.
+fn utc_offset(a: &LoadedLog, b: &LoadedLog) -> Option<f64> {
+    Some((b.boot_unix_ms()? - a.boot_unix_ms()?) as f64 / 1000.0)
+}
+
+/// The lineup by UTC, at `offset`.
+fn by_utc(offset: f64) -> Lineup {
+    Lineup {
+        offset,
+        took: Way::Utc,
+        at: None,
+        note: None,
+    }
+}
+
+/// The seconds `a` and `b` share, `b` moved onto A's clock by `offset`:
+/// below zero when they lie apart, and zero when a log has no timed record.
+fn shared(a: &LoadedLog, b: &LoadedLog, offset: f64) -> f64 {
+    let (Some(a), Some(b)) = (a.time_range(), b.time_range()) else {
+        return 0.0;
+    };
+    a.end().min(b.end() + offset) - a.start().max(b.start() + offset)
+}
+
 /// No offset, for a pair one of whose logs has no timed record to line
 /// up by.
-fn untimed(a: &LoadedLog, b: &LoadedLog, took: Align) -> Lineup {
+fn untimed(a: &LoadedLog, b: &LoadedLog, took: Way) -> Lineup {
     let lacking = Lacking::of(a.time_range().is_none(), b.time_range().is_none());
     Lineup {
         offset: 0.0,
@@ -208,47 +306,14 @@ fn span(seconds: f64) -> String {
 mod tests {
     use super::*;
     use dflog::Log;
-    use dflog::access::Value;
-    use dflog::write::LogWriter;
 
     use crate::demo::{self, Flight};
+    use crate::model::testlog;
 
-    /// A log of `ATT` records at `times`, seconds, with an `EV` Armed at
-    /// `armed` when given, and a GPS fix, which gives it a time base, at
-    /// `fix` when given: `(seconds, milliseconds into the GPS week)`.
+    /// The log of [`testlog::timed_bytes`].
     fn log(times: &[f64], armed: Option<f64>, fix: Option<(f64, u64)>) -> LoadedLog {
-        let us = |seconds: f64| Value::U64((seconds * 1e6).round() as u64);
-        let mut w = LogWriter::new();
-        w.define(1, "ATT", "Qf", &["TimeUS", "Roll"]).unwrap();
-        w.define(2, "EV", "QB", &["TimeUS", "Id"]).unwrap();
-        w.define(
-            3,
-            "GPS",
-            "QBIHLL",
-            &["TimeUS", "Status", "GMS", "GWk", "Lat", "Lng"],
-        )
-        .unwrap();
-        for &t in times {
-            w.record("ATT", &[us(t), Value::F64(0.0)]).unwrap();
-        }
-        if let Some(t) = armed {
-            w.record("EV", &[us(t), Value::U64(10)]).unwrap();
-        }
-        if let Some((t, ms)) = fix {
-            w.record(
-                "GPS",
-                &[
-                    us(t),
-                    Value::U64(3),
-                    Value::U64(ms),
-                    Value::U64(2418),
-                    Value::F64(42.3),
-                    Value::F64(-92.7),
-                ],
-            )
-            .unwrap();
-        }
-        LoadedLog::build(Log::from_bytes(&w.into_bytes()), "t.bin".into())
+        let bytes = testlog::timed_bytes(times, armed, fix);
+        LoadedLog::build(Log::from_bytes(&bytes), "t.bin".into())
     }
 
     #[test]
@@ -262,7 +327,7 @@ mod tests {
             at_arming,
             Lineup {
                 offset: 12.0,
-                took: Align::Arming,
+                took: Way::Arming,
                 at: Some((45.0, 33.0)),
                 note: None,
             }
@@ -271,8 +336,58 @@ mod tests {
         assert_eq!(at_start.at, Some((10.0, 5.0)));
         assert!((at_start.offset - 5.0).abs() < 1e-9);
         let by_utc = line_up(&a, &b, Align::Utc);
-        assert_eq!((by_utc.offset, by_utc.took), (3600.0, Align::Utc));
+        assert_eq!((by_utc.offset, by_utc.took), (3600.0, Way::Utc));
         assert_eq!(by_utc.note, None);
+    }
+
+    #[test]
+    fn by_itself_a_log_that_shares_time_lines_up_by_utc_and_any_other_at_arming() {
+        // A of 10..500, armed at 45 s, its fix a minute after boot
+        let fix = 400_000_000;
+        let a = log(&[10.0, 500.0], Some(45.0), Some((60.0, fix)));
+        // 5..520 armed at 33 s, booted `later` seconds after A
+        let after = |later: f64| {
+            let ms = fix.strict_add_signed((later * 1000.0) as i64);
+            log(&[5.0, 520.0], Some(33.0), Some((60.0, ms)))
+        };
+        let auto = |a: &LoadedLog, b: &LoadedLog| {
+            let lineup = line_up(a, b, Align::Automatic);
+            assert_eq!(lineup.note, None);
+            (lineup.took, lineup.offset)
+        };
+        assert_eq!(auto(&a, &after(100.0)), (Way::Utc, 100.0));
+        assert_eq!(auto(&a, &after(-100.0)), (Way::Utc, -100.0));
+        // B starts two seconds before A ends, then half a second before,
+        // which GPS time cannot tell from not at all, then after it
+        assert_eq!(auto(&a, &after(493.0)), (Way::Utc, 493.0));
+        assert_eq!(auto(&a, &after(494.5)), (Way::Arming, 12.0));
+        assert_eq!(auto(&a, &after(600.0)), (Way::Arming, 12.0));
+        // and the same where B ends about when A starts
+        assert_eq!(auto(&a, &after(-508.0)), (Way::Utc, -508.0));
+        assert_eq!(auto(&a, &after(-509.5)), (Way::Arming, 12.0));
+        assert_eq!(auto(&a, &after(-3600.0)), (Way::Arming, 12.0));
+
+        // two that share time with each other and not with A go at arming
+        // each, and by UTC once one of them is A
+        let (c, d) = (after(3600.0), after(3660.0));
+        assert_eq!(auto(&a, &c), (Way::Arming, 12.0));
+        assert_eq!(auto(&a, &d), (Way::Arming, 12.0));
+        assert_eq!(auto(&c, &d), (Way::Utc, 60.0));
+
+        // without a GPS time in either: arming, with nothing said of it
+        let no_fix = log(&[5.0, 520.0], Some(33.0), None);
+        assert_eq!(auto(&a, &no_fix), (Way::Arming, 12.0));
+        assert_eq!(auto(&no_fix, &a), (Way::Arming, -12.0));
+        // and arming's own ways to do without
+        let unarmed = log(&[5.0, 520.0], None, None);
+        let lineup = line_up(&a, &unarmed, Align::Automatic);
+        assert_eq!((lineup.took, lineup.at), (Way::Arming, Some((45.0, 5.0))));
+        assert_eq!(
+            said(&lineup).as_deref(),
+            Some("No arming in B; its start stands in")
+        );
+        let untimed = log(&[], None, None);
+        assert_eq!(line_up(&a, &untimed, Align::Automatic).at, None);
     }
 
     /// What the row says of a lineup of B.
@@ -314,13 +429,13 @@ mod tests {
         );
         // no GPS time in B: at arming instead, and why
         let lineup = line_up(&armed, &unarmed, Align::Utc);
-        assert_eq!((lineup.offset, lineup.took), (40.0, Align::Arming));
+        assert_eq!((lineup.offset, lineup.took), (40.0, Way::Arming));
         assert_eq!(
             said(&lineup).as_deref(),
             Some("No GPS time in B; lined up at arming. No arming in B; its start stands in")
         );
         let lineup = line_up(&armed, &armed, Align::Utc);
-        assert_eq!((lineup.offset, lineup.took), (0.0, Align::Utc));
+        assert_eq!((lineup.offset, lineup.took), (0.0, Way::Utc));
 
         // a log with no timed record lines up at nothing
         let untimed = log(&[], None, None);
@@ -336,7 +451,7 @@ mod tests {
         );
         // by UTC, the same, with no claim of a lineup at arming before it
         let lineup = line_up(&armed, &untimed, Align::Utc);
-        assert_eq!((lineup.took, lineup.at), (Align::Arming, None));
+        assert_eq!((lineup.took, lineup.at), (Way::Arming, None));
         assert_eq!(
             said(&lineup).as_deref(),
             Some("No timed record in B; nothing to line up")
@@ -367,6 +482,8 @@ mod tests {
         // at arming, the two flights line up 12 s apart
         let lineup = line_up(&a, &b, Align::Arming);
         assert!((lineup.offset - 12.0).abs() < 1e-9, "{}", lineup.offset);
+        // and so by itself, as they share no time
+        assert_eq!(line_up(&a, &b, Align::Automatic), lineup);
         // by UTC, B booted two hours after A and flies after it ends
         let lineup = line_up(&a, &b, Align::Utc);
         assert!((lineup.offset - 7200.0).abs() < 1e-9, "{}", lineup.offset);

@@ -150,17 +150,19 @@ The tool is early. What works today:
   beside the one under review, A, named in a row above the plot with a
   button that closes it and one that swaps the two; two files dropped
   on the window together open as A and B (desktop). Every series on the
-  plot draws B's samples too, in its color but lighter, lined up with
-  A's at arming, at the start, by UTC, or by an offset set by hand, and
-  the readout gives B's value and the difference from A's.
+  plot draws B's samples too, in its color but lighter, and the readout
+  gives B's value and the difference from A's. Automatic, the default,
+  lines two logs that share time up by UTC, through their GPS time, and
+  any others at arming; or choose at arming, at the start, by UTC, or an
+  offset set by hand.
 - **More than two logs**: each further Compare with… adds one, C, D and
   so on, up to 12 logs with A. One at a time is compared with A: the name
   in the row above the plot becomes a menu of the logs open, with each
   one's vehicle ID and how it lines up, and a click compares another. The
-  alignment chosen is for all of them, an offset set by hand for its log
-  alone. Make A reviews the compared log in A's place. Opening another
-  log as A closes the others, so the logs open are always chosen
-  together.
+  alignment chosen is for all of them, each against A, and an offset set
+  by hand for its log alone. Make A reviews the compared log in A's
+  place. Opening another log as A closes the others, so the logs open are
+  always chosen together.
 - **The compared log in the other panels**, called B here; the app uses
   its own letter, such as Only in C while C is compared. The parameter
   table shows B's values beside A's, and Differences narrows it to the
