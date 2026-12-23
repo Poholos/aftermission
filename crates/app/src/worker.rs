@@ -4,7 +4,7 @@
 //! runs to its end inside `run` and its result waits at the first poll.
 //!
 //! A log opens as A, the log under review, or beside it, under the next
-//! letter; a pair opens A and B in one job.
+//! letter; logs opened together open in one job, one after another.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
@@ -18,11 +18,13 @@ use dflog::{FMT_TYPE, Log};
 use crate::demo::{self, Flight};
 use crate::letter::{Letter, Slot};
 use crate::model::LoadedLog;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::others;
 
 /// What a job is doing, for where its outcome goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Opening a log into the slot, or a pair from A.
+    /// Opening a log into the slot, or several from it on.
     Open(Slot),
     Export,
 }
@@ -48,18 +50,80 @@ pub struct Opened {
     pub log: Box<LoadedLog>,
 }
 
+/// What came of the files opened together, or of one.
+#[derive(Debug, Default)]
+pub struct OpenedSet {
+    /// The logs that opened, in order: the first takes the job's slot, and
+    /// the rest go beside A.
+    pub logs: Vec<Opened>,
+    /// The files that did not open, in order.
+    pub failed: Vec<NotOpened>,
+    /// The files not read, since as many logs opened as may be open.
+    pub unread: usize,
+}
+
+/// A file that did not open.
+#[derive(Debug)]
+pub struct NotOpened {
+    /// Its name, with as much of its folder as tells it from the others
+    /// opened with it.
+    pub name: String,
+    /// The reason, which names the file too.
+    pub why: String,
+}
+
+impl From<Opened> for OpenedSet {
+    fn from(log: Opened) -> Self {
+        Self {
+            logs: vec![log],
+            ..Self::default()
+        }
+    }
+}
+
+impl OpenedSet {
+    /// What did not open, None when every file read did: `4 of 5 opened.
+    /// Not opened: notes.zip is a zip archive. ...`. Every file is named,
+    /// and the first few say why.
+    #[must_use]
+    pub fn trouble(&self) -> Option<String> {
+        if self.failed.is_empty() {
+            return None;
+        }
+        let (opened, read) = (self.logs.len(), self.logs.len() + self.failed.len());
+        let mut text = if opened == 0 {
+            format!("None of {read} opened.")
+        } else {
+            format!("{opened} of {read} opened. Not opened:")
+        };
+        let (explained, rest) = self.failed.split_at(self.failed.len().min(MOST_REASONS));
+        for NotOpened { why, .. } in explained {
+            text += " ";
+            text += why;
+            // the system's reasons end without one
+            if !why.ends_with('.') {
+                text.push('.');
+            }
+        }
+        if !rest.is_empty() {
+            let names: Vec<&str> = rest.iter().map(|file| file.name.as_str()).collect();
+            text += " Also not opened: ";
+            text += &names.join(", ");
+            text.push('.');
+        }
+        Some(text)
+    }
+}
+
+/// The most files whose reasons an error gives, a line each, about. The
+/// files past them are named alone.
+const MOST_REASONS: usize = 5;
+
 /// What a finished job hands back.
 #[derive(Debug)]
 pub enum Done {
-    /// A log modeled for the job's slot: the file at `path`, or one with
-    /// no path to open again. For a pair, opened in one job as A and B,
-    /// `b` holds B's own outcome, so A opens while B fails.
-    Opened {
-        origin: Origin,
-        path: Option<PathBuf>,
-        log: Box<LoadedLog>,
-        b: Option<Result<Opened, String>>,
-    },
+    /// The logs modeled, for the job's slot on.
+    Opened(OpenedSet),
     /// A file written at `path`, or in the browser downloaded under that
     /// name; `summary` is what the status line says.
     Exported { path: PathBuf, summary: String },
@@ -68,11 +132,12 @@ pub enum Done {
 /// Work running on a worker thread.
 pub struct Job {
     pub kind: Kind,
-    /// The file the job reads or writes, which names it in an error.
-    pub path: PathBuf,
+    /// What an error calls the job when its worker dies: the file it reads
+    /// or writes, or `a.bin and 11 more`, any of which may be at fault.
+    pub subject: String,
     /// What the status line says while it runs: `Indexing flight.bin
-    /// (12.3 MB)`, `Indexing baseline.bin (8.1 MB) as B`, `Writing
-    /// flight.csv`.
+    /// (12.3 MB)`, `Indexing baseline.bin (8.1 MB) as B`, `Indexing 5 logs
+    /// (412.3 MB)`, `Writing flight.csv`.
     pub label: String,
     rx: Receiver<Result<Done, String>>,
 }
@@ -81,7 +146,7 @@ impl std::fmt::Debug for Job {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Job")
             .field("kind", &self.kind)
-            .field("path", &self.path)
+            .field("subject", &self.subject)
             .field("label", &self.label)
             .finish_non_exhaustive()
     }
@@ -97,39 +162,58 @@ impl Job {
             std::fs::metadata(&path).ok().map(|m| m.len()),
         ) + &letter.suffix();
         let kind = Kind::Open(letter.slot());
-        Self::run(kind, path.clone(), label, ctx, move || {
-            let Opened { origin, path, log } = open_file(path)?;
-            Ok(Done::Opened {
-                origin,
-                path,
-                log,
-                b: None,
-            })
+        let subject = path.display().to_string();
+        Self::run(kind, subject, label, ctx, move || {
+            let called = file_name(&path);
+            Ok(Done::Opened(open_file(path, &called)?.into()))
         })
     }
 
-    /// Open and model the logs at `a` and `b` in the background, as A and
-    /// B, in one job: A's failure fails the job, and B's rides beside A,
-    /// so A opens while B fails.
+    /// Open and model the logs at `paths` in the background, one after
+    /// another, the first for `slot` and the rest beside A. A file that
+    /// does not open is left out, wherever it stands, so the first that
+    /// opens takes the slot. Files are read until `room` logs are open.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
-    pub fn open_pair(a: PathBuf, b: PathBuf, ctx: egui::Context) -> Self {
-        let size = |path: &Path| std::fs::metadata(path).ok().map(|m| m.len());
-        let label = format!(
-            "Indexing {}, then {}{}",
-            sized(&file_name(&a), size(&a)),
-            sized(&file_name(&b), size(&b)),
-            Letter::B.suffix()
-        );
-        Self::run(Kind::Open(Slot::A), a.clone(), label, ctx, move || {
-            let Opened { origin, path, log } = open_file(a)?;
-            let b = Some(open_file(b));
-            Ok(Done::Opened {
-                origin,
-                path,
-                log,
-                b,
-            })
+    pub fn open_set(paths: Vec<PathBuf>, slot: Slot, room: usize, ctx: egui::Context) -> Self {
+        // the label counts what there is room for, all that opens when
+        // every file is a log; the size is known when each one's is
+        let count = paths.len().min(room);
+        let bytes = paths[..count]
+            .iter()
+            .map(|path| std::fs::metadata(path).ok().map(|m| m.len()))
+            .sum();
+        let beside = match slot {
+            Slot::A => "",
+            Slot::Other => " beside A",
+        };
+        let logs = if count == 1 { "log" } else { "logs" };
+        let label = indexing_label(&format!("{count} {logs}"), bytes) + beside;
+        let subject = match paths.as_slice() {
+            [] => String::new(),
+            [only] => only.display().to_string(),
+            [first, more @ ..] => format!("{} and {} more", first.display(), more.len()),
+        };
+        Self::run(Kind::Open(slot), subject, label, ctx, move || {
+            let mut set = OpenedSet::default();
+            let names: Vec<String> = paths.iter().map(|path| file_name(path)).collect();
+            let files: Vec<(&str, Option<&Path>)> = names
+                .iter()
+                .zip(&paths)
+                .map(|(name, path)| (name.as_str(), Some(path.as_path())))
+                .collect();
+            let called = others::names(&files);
+            for (path, name) in paths.into_iter().zip(called) {
+                if set.logs.len() >= room {
+                    set.unread += 1;
+                    continue;
+                }
+                match open_file(path, &name) {
+                    Ok(log) => set.logs.push(log),
+                    Err(why) => set.failed.push(NotOpened { name, why }),
+                }
+            }
+            Ok(Done::Opened(set))
         })
     }
 
@@ -142,17 +226,18 @@ impl Job {
         let label = indexing_label(&name, Some(bytes.len() as u64)) + &letter.suffix();
         Self::run(
             Kind::Open(letter.slot()),
-            PathBuf::from(&name),
+            name.clone(),
             label,
             ctx,
             move || {
-                let log = model(Log::from_source(bytes.into()), name)?;
-                Ok(Done::Opened {
+                let called = name.clone();
+                let log = model(Log::from_source(bytes.into()), name, &called)?;
+                let opened = Opened {
                     origin: Origin::Person,
                     path: None,
                     log,
-                    b: None,
-                })
+                };
+                Ok(Done::Opened(opened.into()))
             },
         )
     }
@@ -164,18 +249,10 @@ impl Job {
         let label = demo::LABEL.to_string();
         Self::run(
             Kind::Open(Slot::A),
-            PathBuf::from(demo::NAME),
+            demo::NAME.to_string(),
             label,
             ctx,
-            || {
-                let Opened { origin, path, log } = demo_flight(Flight::A);
-                Ok(Done::Opened {
-                    origin,
-                    path,
-                    log,
-                    b: None,
-                })
-            },
+            || Ok(Done::Opened(demo_flight(Flight::A).into())),
         )
     }
 
@@ -186,28 +263,24 @@ impl Job {
         let label = demo::PAIR_LABEL.to_string();
         Self::run(
             Kind::Open(Slot::A),
-            PathBuf::from(demo::NAME),
+            demo::NAME.to_string(),
             label,
             ctx,
             || {
-                let Opened { origin, path, log } = demo_flight(Flight::A);
-                let b = Some(Ok(demo_flight(Flight::B)));
-                Ok(Done::Opened {
-                    origin,
-                    path,
-                    log,
-                    b,
-                })
+                Ok(Done::Opened(OpenedSet {
+                    logs: vec![demo_flight(Flight::A), demo_flight(Flight::B)],
+                    ..OpenedSet::default()
+                }))
             },
         )
     }
 
-    /// Run `work`, which reads or writes `path`, on a worker thread.
+    /// Run `work`, which reads or writes `subject`, on a worker thread.
     /// `ctx` is asked to repaint when the result is in.
     #[must_use]
     pub fn run(
         kind: Kind,
-        path: PathBuf,
+        subject: String,
         label: String,
         ctx: egui::Context,
         work: impl FnOnce() -> Result<Done, String> + Send + 'static,
@@ -224,7 +297,7 @@ impl Job {
         });
         Self {
             kind,
-            path,
+            subject,
             label,
             rx,
         }
@@ -237,24 +310,23 @@ impl Job {
             Err(TryRecvError::Empty) => None,
             Err(TryRecvError::Disconnected) => Some(Err(format!(
                 "{}: the worker ended without a result",
-                self.path.display()
+                self.subject
             ))),
         }
     }
 }
 
-/// Open and model the log at `path`; an error names the path, or the
-/// file alone when it is not a log.
+/// Open and model the log at `path`; an error names the path, or says
+/// `called` when the file is not a log.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_file(path: PathBuf) -> Result<Opened, String> {
+fn open_file(path: PathBuf, called: &str) -> Result<Opened, String> {
     let failed = |e: io::Error| format!("{}: {e}", path.display());
-    let name = file_name(&path);
     let file = File::open(&path).map_err(failed)?;
-    if let Some(err) = refusal(&name, file).map_err(failed)? {
+    if let Some(err) = refusal(called, file).map_err(failed)? {
         return Err(err);
     }
     let log = Log::open(&path).map_err(failed)?;
-    let log = model(log, name)?;
+    let log = model(log, file_name(&path), called)?;
     Ok(Opened {
         origin: Origin::Person,
         path: Some(path),
@@ -272,8 +344,8 @@ fn refusal(name: &str, file: impl Read) -> io::Result<Option<String>> {
     Ok(starts_as_another(&start).then(|| not_a_log(name, &start)))
 }
 
-/// Model a log read from a file called `name`, unless the file is not a
-/// log, which the error says.
+/// Model a log read from a file named `name`, unless the file is not a
+/// log, which the error says of `called`.
 ///
 /// A log defines its own message formats, and a file that defines none is
 /// something else. The count of records does not tell: the scan knows
@@ -285,10 +357,10 @@ fn refusal(name: &str, file: impl Read) -> io::Result<Option<String>> {
 /// formats, and two logs in it would open as one. A telemetry log recorded
 /// while a log was downloaded or streamed over the link holds that log in
 /// pieces, and would open garbled.
-fn model(log: Log, name: String) -> Result<Box<LoadedLog>, String> {
+fn model(log: Log, name: String, called: &str) -> Result<Box<LoadedLog>, String> {
     let data = log.data();
     if starts_as_another(data) || log.fmts.keys().all(|&id| id == FMT_TYPE) {
-        return Err(not_a_log(&name, data));
+        return Err(not_a_log(called, data));
     }
     Ok(Box::new(LoadedLog::build(log, name)))
 }
@@ -422,6 +494,14 @@ mod tests {
         }
     }
 
+    /// The logs a job opened, every file read a log.
+    fn all_opened(job: &mut Job) -> Vec<Opened> {
+        match wait(job) {
+            Ok(Done::Opened(set)) if set.failed.is_empty() && set.unread == 0 => set.logs,
+            other => panic!("the job opens every log: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_log_opens_in_the_background() {
         let dir = tempfile::tempdir().unwrap();
@@ -431,18 +511,12 @@ mod tests {
         assert_eq!(job.kind, Kind::Open(Slot::A));
         let kb = std::fs::metadata(&path).unwrap().len() as f64 / 1e6;
         assert_eq!(job.label, format!("Indexing flight.bin ({kb:.1} MB)"));
-        let Done::Opened {
-            origin: Origin::Person,
-            path: opened,
-            log,
-            b: None,
-        } = wait(&mut job).unwrap()
-        else {
-            panic!("an open job opens one log");
-        };
-        assert_eq!(opened, Some(path.clone()));
-        assert_eq!(log.name, "flight.bin");
-        assert_eq!(log.type_named("ATT").unwrap().count, 4);
+        let logs = all_opened(&mut job);
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].origin, Origin::Person);
+        assert_eq!(logs[0].path, Some(path.clone()));
+        assert_eq!(logs[0].log.name, "flight.bin");
+        assert_eq!(logs[0].log.type_named("ATT").unwrap().count, 4);
 
         // beside A, the job says as what while it runs
         let job = Job::open(path, Letter::of_other(1), egui::Context::default());
@@ -455,19 +529,13 @@ mod tests {
         let mut job = Job::open_demo(egui::Context::default());
         assert_eq!(job.kind, Kind::Open(Slot::A));
         assert_eq!(job.label, "Generating the demo log");
-        assert_eq!(job.path, PathBuf::from("demo.bin"));
-        let Done::Opened {
-            origin: Origin::Demo,
-            path,
-            log,
-            b: None,
-        } = wait(&mut job).unwrap()
-        else {
-            panic!("an open job opens one log");
-        };
-        assert_eq!(path, None);
-        assert_eq!(log.name, "demo.bin");
-        assert!(log.records() > 50_000, "{}", log.records());
+        assert_eq!(job.subject, "demo.bin");
+        let logs = all_opened(&mut job);
+        assert_eq!(logs.len(), 1);
+        assert_eq!((logs[0].origin, &logs[0].path), (Origin::Demo, &None));
+        assert_eq!(logs[0].log.name, "demo.bin");
+        let records = logs[0].log.records();
+        assert!(records > 50_000, "{records}");
     }
 
     #[test]
@@ -475,63 +543,157 @@ mod tests {
         let mut job = Job::open_demo_pair(egui::Context::default());
         assert_eq!(job.kind, Kind::Open(Slot::A));
         assert_eq!(job.label, "Generating the demo pair");
-        let Done::Opened {
-            origin: Origin::Demo,
-            path: None,
-            log,
-            b: Some(Ok(b)),
-        } = wait(&mut job).unwrap()
-        else {
-            panic!("the pair opens A and B");
-        };
-        assert_eq!(log.name, "demo.bin");
-        assert_eq!(b.path, None);
-        assert_eq!(b.log.name, "demo2.bin");
+        let logs = all_opened(&mut job);
+        let names: Vec<&str> = logs.iter().map(|opened| opened.log.name.as_str()).collect();
+        assert_eq!(names, ["demo.bin", "demo2.bin"]);
+        assert!(
+            logs.iter()
+                .all(|opened| opened.origin == Origin::Demo && opened.path.is_none())
+        );
     }
 
     #[test]
-    fn a_pair_of_files_opens_in_one_job_by_the_pair_rule() {
+    fn a_set_opens_in_one_job_the_logs_it_has_and_room_for() {
         let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (
-            dir.path().join("flight.bin"),
-            dir.path().join("baseline.bin"),
-        );
-        for path in [&a, &b] {
-            std::fs::write(path, crate::model::testlog::bytes()).unwrap();
-        }
-        let mut job = Job::open_pair(a.clone(), b.clone(), egui::Context::default());
-        assert_eq!(job.kind, Kind::Open(Slot::A));
-        let mb = std::fs::metadata(&a).unwrap().len() as f64 / 1e6;
-        assert_eq!(
-            job.label,
-            format!("Indexing flight.bin ({mb:.1} MB), then baseline.bin ({mb:.1} MB) as B")
-        );
-        let Done::Opened {
-            origin: Origin::Person,
-            path,
-            log,
-            b: Some(Ok(opened)),
-        } = wait(&mut job).unwrap()
-        else {
-            panic!("the pair opens A and B");
+        let file = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
         };
-        assert_eq!((path, log.name.as_str()), (Some(a.clone()), "flight.bin"));
-        assert_eq!(opened.path, Some(b.clone()));
-
-        // B missing: A opens, and B's error rides beside it
+        let log = crate::model::testlog::bytes();
         let gone = dir.path().join("gone.bin");
-        let mut job = Job::open_pair(a.clone(), gone.clone(), egui::Context::default());
-        let Done::Opened {
-            b: Some(Err(err)), ..
-        } = wait(&mut job).unwrap()
-        else {
-            panic!("A opens while B fails");
+        let paths = vec![
+            gone.clone(),
+            file("b.bin", &log),
+            file("notes.zip", b"PK\x03\x04\x14\0"),
+            file("a.bin", &log),
+            file("c.bin", &log),
+        ];
+        let open = |slot: Slot, room: usize| {
+            let mut job = Job::open_set(paths.clone(), slot, room, egui::Context::default());
+            assert_eq!(job.kind, Kind::Open(slot));
+            // any of them may be what a worker dies on
+            assert_eq!(job.subject, format!("{} and 4 more", gone.display()));
+            let label = job.label.clone();
+            let Done::Opened(set) = wait(&mut job).unwrap() else {
+                panic!("an open job opens logs");
+            };
+            (label, set)
         };
-        assert!(err.starts_with(&gone.display().to_string()), "{err}");
-        // A missing: the job fails, B unread
-        let mut job = Job::open_pair(gone.clone(), b, egui::Context::default());
-        let err = wait(&mut job).unwrap_err();
-        assert!(err.starts_with(&gone.display().to_string()), "{err}");
+        let names = |set: &OpenedSet| -> Vec<String> {
+            set.logs
+                .iter()
+                .map(|opened| opened.log.name.clone())
+                .collect()
+        };
+
+        // in the order given, without those that are no log
+        let (label, set) = open(Slot::A, 12);
+        assert_eq!(label, "Indexing 5 logs", "one has no size to add");
+        assert_eq!(names(&set), ["b.bin", "a.bin", "c.bin"]);
+        assert_eq!(set.logs[0].path, Some(paths[1].clone()));
+        assert_eq!((set.failed.len(), set.unread), (2, 0));
+        assert_eq!(set.failed[0].name, "gone.bin");
+        assert_eq!(set.failed[1].name, "notes.zip");
+        let trouble = set.trouble().unwrap();
+        let start = format!("3 of 5 opened. Not opened: {}: ", gone.display());
+        assert!(trouble.starts_with(&start), "{trouble}");
+        let end = "). notes.zip is a zip archive. Unpack it and open the .bin inside.";
+        assert!(trouble.ends_with(end), "{trouble}");
+
+        // the room counts the logs that open: those past it stay unread
+        let (label, set) = open(Slot::Other, 2);
+        assert_eq!(label, "Indexing 2 logs beside A");
+        assert_eq!(names(&set), ["b.bin", "a.bin"]);
+        assert_eq!((set.failed.len(), set.unread), (2, 1));
+        let (label, set) = open(Slot::Other, 1);
+        assert_eq!(label, "Indexing 1 log beside A");
+        assert_eq!(names(&set), ["b.bin"]);
+        assert_eq!((set.failed.len(), set.unread), (1, 3));
+
+        // with every size known the label adds up those there is room for
+        let large = file("large.bin", &vec![0; 1_500_000]);
+        let job = Job::open_set(vec![large; 3], Slot::A, 2, egui::Context::default());
+        assert_eq!(job.label, "Indexing 2 logs (3.0 MB)");
+    }
+
+    #[test]
+    fn files_of_one_name_are_told_apart_by_their_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (1..=7)
+            .map(|vehicle| {
+                let folder = dir.path().join(format!("v{vehicle}"));
+                std::fs::create_dir(&folder).unwrap();
+                let path = folder.join("00000012.BIN");
+                let log = crate::model::testlog::bytes();
+                std::fs::write(&path, if vehicle == 1 { &log } else { &b"no"[..] }).unwrap();
+                path
+            })
+            .collect();
+        let mut job = Job::open_set(paths, Slot::A, 12, egui::Context::default());
+        let Done::Opened(set) = wait(&mut job).unwrap() else {
+            panic!("an open job opens logs");
+        };
+        // the log keeps the file's name
+        assert_eq!(set.logs[0].log.name, "00000012.BIN");
+        let called = |vehicle: usize| {
+            let path = Path::new(&format!("v{vehicle}")).join("00000012.BIN");
+            path.display().to_string()
+        };
+        let trouble = set.trouble().unwrap();
+        for vehicle in 2..=6 {
+            let why = format!(" {} holds no dataflash records.", called(vehicle));
+            assert!(trouble.contains(&why), "{trouble}");
+        }
+        let end = format!(" Also not opened: {}.", called(7));
+        assert!(trouble.ends_with(&end), "{trouble}");
+    }
+
+    #[test]
+    fn every_file_that_did_not_open_is_named_and_the_first_few_say_why() {
+        let set = |logs: usize, failed: usize| OpenedSet {
+            logs: (0..logs).map(|_| opened_log()).collect(),
+            failed: (1..=failed)
+                .map(|i| NotOpened {
+                    name: format!("{i}.txt"),
+                    why: format!("{i}.txt: no log"),
+                })
+                .collect(),
+            unread: 0,
+        };
+        assert_eq!(set(2, 0).trouble(), None);
+        assert_eq!(
+            set(1, 1).trouble().as_deref(),
+            Some("1 of 2 opened. Not opened: 1.txt: no log.")
+        );
+        assert_eq!(
+            set(0, 2).trouble().as_deref(),
+            Some("None of 2 opened. 1.txt: no log. 2.txt: no log.")
+        );
+        let ends = |failed: usize| {
+            let trouble = set(0, failed).trouble().unwrap();
+            trouble.split_once("4.txt: no log. ").unwrap().1.to_string()
+        };
+        assert_eq!(ends(5), "5.txt: no log.");
+        assert_eq!(ends(6), "5.txt: no log. Also not opened: 6.txt.");
+        assert_eq!(
+            ends(8),
+            "5.txt: no log. Also not opened: 6.txt, 7.txt, 8.txt."
+        );
+        let many = set(1, 200).trouble().unwrap();
+        assert!((1..=200).all(|i| many.contains(&format!(" {i}.txt"))));
+    }
+
+    /// A log as a job hands it back.
+    fn opened_log() -> Opened {
+        Opened {
+            origin: Origin::Person,
+            path: None,
+            log: Box::new(LoadedLog::build(
+                Log::from_bytes(&crate::model::testlog::bytes()),
+                "t.bin".into(),
+            )),
+        }
     }
 
     #[test]
@@ -698,9 +860,10 @@ mod tests {
     fn a_log_cut_off_after_its_formats_still_opens() {
         let mut w = dflog::write::LogWriter::new();
         w.define(1, "BAT", "Qf", &["TimeUS", "Volt"]).unwrap();
-        let Done::Opened { log, .. } = open_bytes("cut.bin", &w.into_bytes()).unwrap() else {
+        let Done::Opened(set) = open_bytes("cut.bin", &w.into_bytes()).unwrap() else {
             panic!("an open job opens one log");
         };
+        let log = &set.logs[0].log;
         assert_eq!(log.name, "cut.bin");
         assert!(log.type_named("BAT").is_none(), "no record of it");
     }
@@ -741,7 +904,7 @@ mod tests {
         let path = PathBuf::from("logs/a/flight.bin");
         let mut job = Job::run(
             Kind::Open(Slot::A),
-            path.clone(),
+            path.display().to_string(),
             "Indexing flight.bin (1.0 MB)".into(),
             egui::Context::default(),
             || panic!("a worker that dies before it sends"),

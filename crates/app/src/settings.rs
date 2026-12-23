@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use crate::align::Align;
 use crate::playback::Speed;
 
+/// The most logs opened together that the File menu keeps each of.
+const MAX_TOGETHER: usize = 3;
 /// Recent paths kept in the File menu.
 const MAX_RECENT: usize = 8;
 
@@ -108,9 +110,23 @@ impl Settings {
         eframe::set_value(storage, Self::KEY, self);
     }
 
+    /// Put the logs at `paths`, opened together, at the front of the recent
+    /// list, the first on top. Of more than a few the first alone: the list
+    /// is short, and a large set would push out all that was there.
+    pub fn remember_together(&mut self, paths: &[PathBuf]) {
+        let few = if paths.len() > MAX_TOGETHER {
+            1
+        } else {
+            paths.len()
+        };
+        for path in paths[..few].iter().rev() {
+            self.remember(path);
+        }
+    }
+
     /// Put `path` at the front of the recent list: a log read from disk,
     /// which is the one kind that can be opened again.
-    pub fn remember(&mut self, path: &Path) {
+    fn remember(&mut self, path: &Path) {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);

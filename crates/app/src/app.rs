@@ -25,6 +25,8 @@ use crate::filter::Filter;
 use crate::letter::{Letter, Slot};
 use crate::map::MapPanel;
 use crate::model::{LoadedLog, Scale};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::order;
 use crate::others::{self, Compared, MAX_LOGS, Other, Others};
 use crate::paramfile::{self, ParamFile};
 use crate::params::ParamsPanel;
@@ -37,7 +39,7 @@ use crate::plot::{PlotB, PlotPanel};
 use crate::settings::{BottomTab, Settings, TimeAxis};
 use crate::timefmt;
 use crate::tree;
-use crate::worker::{self, Done, Job, Kind, Opened, Origin};
+use crate::worker::{self, Done, Job, Kind, Opened, OpenedSet, Origin};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -277,6 +279,8 @@ pub struct AftermissionApp {
     /// Why the last open failed, until the next one starts, the log on
     /// screen is closed or the line above the plot is dismissed.
     error: Option<String>,
+    /// Where the error scrolls to when next drawn: a new one to its start.
+    error_scroll: Option<f32>,
     /// Until the next job starts.
     notice: Option<Notice>,
     /// The CSV export's confirmation window, while it is open.
@@ -313,14 +317,12 @@ pub struct AftermissionApp {
 }
 
 impl AftermissionApp {
-    /// The app with its saved settings, opening `initial` when the
-    /// command line named a log.
+    /// The app with its saved settings, opening `initial`, the logs the
+    /// command line named, in the order they were typed.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Vec<PathBuf>) -> Self {
         let mut app = Self::with_settings(cc);
-        if let Some(path) = initial {
-            app.open_path(&path, &cc.egui_ctx);
-        }
+        app.open_paths(initial, &cc.egui_ctx);
         app
     }
 
@@ -349,39 +351,41 @@ impl AftermissionApp {
         app
     }
 
-    /// Start opening `path` as A. The logs on screen stay until the new
-    /// one is ready, and the others close when it lands. Refused while a
-    /// job runs.
+    /// Start opening `paths`, in their order: the first that opens as A
+    /// and the rest beside it. The logs on screen stay until the new ones
+    /// are ready, and close when they land. Refused while a job runs.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn open_path(&mut self, path: &Path, ctx: &Context) {
-        if self.may_start() {
-            self.job = Some(Job::open(path.to_path_buf(), Letter::A, ctx.clone()));
+    pub fn open_paths(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        self.start_open(paths, Slot::A, ctx);
+    }
+
+    /// Start opening `paths` beside A, in their order, to compare with it;
+    /// the logs open stay. Refused while a job runs, without an A to
+    /// compare them with, and when no more logs may open.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn compare_paths(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        if self.log.is_some() && !self.others.is_full() {
+            self.start_open(paths, Slot::Other, ctx);
         }
     }
 
-    /// Start opening `a` and `b` as a pair, A and B, in one job, as two
-    /// dropped files do: the logs beside the A before close, and a B that
-    /// fails leaves A open alone. Refused while a job runs.
+    /// Start the job that opens `paths`, the first into `slot`. One alone
+    /// is called by its name and its letter while it opens and when it
+    /// fails; several are counted.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn open_pair(&mut self, a: &Path, b: &Path, ctx: &Context) {
-        if self.may_start() {
-            self.job = Some(Job::open_pair(
-                a.to_path_buf(),
-                b.to_path_buf(),
-                ctx.clone(),
-            ));
+    fn start_open(&mut self, mut paths: Vec<PathBuf>, slot: Slot, ctx: &Context) {
+        if paths.is_empty() || !self.may_start() {
+            return;
         }
-    }
-
-    /// Start opening `path` beside A, to compare with it; the logs open
-    /// stay. Refused while a job runs, without an A to compare it with, and
-    /// when no more logs may open.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn compare_path(&mut self, path: &Path, ctx: &Context) {
-        if self.log.is_some() && !self.others.is_full() && self.may_start() {
-            let letter = self.others.next_letter();
-            self.job = Some(Job::open(path.to_path_buf(), letter, ctx.clone()));
-        }
+        self.job = Some(if paths.len() == 1 {
+            Job::open(paths.remove(0), self.letter_for(slot), ctx.clone())
+        } else {
+            let room = match slot {
+                Slot::A => MAX_LOGS,
+                Slot::Other => self.others.room(),
+            };
+            Job::open_set(paths, slot, room, ctx.clone())
+        });
     }
 
     /// The letter of the log an open into `slot` fills.
@@ -690,7 +694,7 @@ impl AftermissionApp {
                 slot: Slot::Other,
                 ..
             } if self.others.is_full() => {
-                self.error = Some(format!("{name} did not open. {}", full_text()));
+                self.fail(format!("{name} did not open. {}", full_text()));
             }
             Outcome::File { name, bytes, slot } => {
                 let letter = self.letter_for(slot);
@@ -716,14 +720,14 @@ impl AftermissionApp {
                     ""
                 };
                 let message = format!("{name}: the browser could not read it.{hint}");
-                self.error = Some(self.letter_for(slot).error(&message));
+                self.fail(self.letter_for(slot).error(&message));
             }
             Outcome::Refused { slot } => {
                 let what = match slot {
                     Slot::A => String::new(),
                     Slot::Other => format!(" for {}", self.others.next_letter()),
                 };
-                self.error = Some(format!(
+                self.fail(format!(
                     "The browser did not open the file chooser{what}. Try again."
                 ));
             }
@@ -839,18 +843,13 @@ impl AftermissionApp {
         // a refusal made while the job ran is over with it
         self.notice = None;
         match result {
-            Ok(Done::Opened {
-                origin,
-                path,
-                log,
-                b,
-            }) => {
-                let opened = Opened { origin, path, log };
-                if kind == Kind::Open(Slot::Other) {
-                    self.land_beside(opened);
-                } else {
-                    self.land_a(opened, b);
-                }
+            Ok(Done::Opened(set)) => {
+                let slot = match kind {
+                    Kind::Open(slot) => slot,
+                    // an export opens none
+                    Kind::Export => Slot::A,
+                };
+                self.land(set, slot);
                 self.retitle(ctx);
             }
             Ok(Done::Exported { path, summary }) => {
@@ -868,7 +867,7 @@ impl AftermissionApp {
                 // the logs on screen stay as they were
                 Kind::Open(slot) => {
                     tracing::warn!(%message, ?slot, "cannot open the log");
-                    self.error = Some(self.letter_for(slot).error(&message));
+                    self.fail(self.letter_for(slot).error(&message));
                 }
                 Kind::Export => {
                     tracing::warn!(%message, "the export failed");
@@ -881,11 +880,44 @@ impl AftermissionApp {
         }
     }
 
+    /// Show `message` as why the last open failed.
+    fn fail(&mut self, message: String) {
+        self.error = Some(message);
+        self.error_scroll = Some(0.0);
+    }
+
+    /// Take in what a job opened: the first log into `slot` and the rest
+    /// beside A, and say which files did not open and how many were left.
+    /// When none opened, the logs on screen stay as they were.
+    fn land(&mut self, set: OpenedSet, slot: Slot) {
+        if let Some(message) = set.trouble() {
+            tracing::warn!(%message, ?slot, "not every file opened");
+            self.fail(message);
+        }
+        if set.unread > 0 {
+            self.notice = Some(Notice {
+                text: unread_text(set.unread),
+                error: false,
+            });
+        }
+        // only a log that opened from a file is worth offering again: the
+        // browser's have no path, and the demo needs none
+        let paths: Vec<PathBuf> = set.logs.iter().filter_map(|o| o.path.clone()).collect();
+        let mut logs = set.logs.into_iter();
+        if slot == Slot::A
+            && let Some(a) = logs.next()
+        {
+            self.land_a(a);
+        }
+        self.land_beside(logs);
+        self.settings.remember_together(&paths);
+    }
+
     /// A new A, opened: every panel starts over on it, and the others
-    /// close, so the logs open were chosen together. For a pair, its B
-    /// lands beside it, or its error names B. The demo fills an empty plot
-    /// with its default picks, which the person's own log drops again.
-    fn land_a(&mut self, Opened { origin, path, log }: Opened, b: Option<Result<Opened, String>>) {
+    /// close, so the logs open were chosen together. The demo fills an
+    /// empty plot with its default picks, which the person's own log drops
+    /// again.
+    fn land_a(&mut self, Opened { origin, path, log }: Opened) {
         tracing::info!(name = %log.name, records = log.records(), "log opened");
         self.start_over();
         if origin == Origin::Person {
@@ -896,23 +928,9 @@ impl AftermissionApp {
             self.plot.pick_default(demo::default_picks(), &log);
         }
         self.log = Some(Arc::from(log));
-        self.log_path.clone_from(&path);
+        self.log_path = path;
         self.others.close_all();
         self.only_in_b = None;
-        match b {
-            Some(Ok(b)) => self.land_beside(b),
-            Some(Err(message)) => {
-                tracing::warn!(%message, "cannot open the pair's B");
-                self.error = Some(Letter::B.error(&message));
-            }
-            None => {}
-        }
-        // only a log that opened from a file is worth offering again: the
-        // browser's have no path, and the demo needs none. A's goes last,
-        // at the top of the list.
-        if let Some(path) = path {
-            self.settings.remember(&path);
-        }
     }
 
     /// Every panel but the plot starts over on a new A: playback pauses,
@@ -931,30 +949,33 @@ impl AftermissionApp {
         self.parquet_dialog.take();
     }
 
-    /// A log opened beside A, lined up with it the way the settings keep:
-    /// it is the one compared from here on, and the others stay open.
-    /// Nothing else moves: the playhead, the view and the series stay as
-    /// they were, and each series takes the new log's side.
-    fn land_beside(&mut self, Opened { path, log, .. }: Opened) {
-        let Some(a) = self.log.as_ref().filter(|_| !self.others.is_full()) else {
-            // nothing opens one without an A to compare it with, nor past
-            // the most there may be
-            tracing::warn!(name = %log.name, "no place beside A for a log; dropped");
-            return;
-        };
-        let lineup = align::line_up(a, &log, self.settings.align);
-        // offered again as any log is, and opened from there as A
-        if let Some(path) = &path {
-            self.settings.remember(path);
+    /// Logs opened beside A, each lined up with it the way the settings
+    /// keep: the first of them is the one compared from here on, and the
+    /// others stay open. Nothing else moves: the playhead, the view and the
+    /// series stay as they were, and each series takes the compared log's
+    /// side.
+    fn land_beside(&mut self, logs: impl Iterator<Item = Opened>) {
+        let first = self.others.len();
+        for Opened { path, log, .. } in logs {
+            let Some(a) = self.log.as_ref().filter(|_| !self.others.is_full()) else {
+                // nothing opens one without an A to compare it with, nor
+                // past the most there may be
+                tracing::warn!(name = %log.name, "no place beside A for a log; dropped");
+                continue;
+            };
+            let lineup = align::line_up(a, &log, self.settings.align);
+            tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
+            self.others.add(Other {
+                log: Arc::from(log),
+                path,
+                lineup,
+                by_hand: None,
+            });
         }
-        tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
-        self.others.add(Other {
-            log: Arc::from(log),
-            path,
-            lineup,
-            by_hand: None,
-        });
-        self.b_changed();
+        if self.others.len() > first {
+            self.others.pick(first);
+            self.b_changed();
+        }
     }
 
     /// Review the log compared as A, and A in its place, as the row's Swap
@@ -990,13 +1011,7 @@ impl AftermissionApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        // two files dropped at once open as a pair, the first as A and the
-        // second as B; more than two, the first two
-        match dropped.as_slice() {
-            [] => {}
-            [a] => self.open_path(a, ctx),
-            [a, b, ..] => self.open_pair(a, b, ctx),
-        }
+        self.open_paths(order::by_name(dropped), ctx);
     }
 
     /// A drop in the browser is a file to read, not a path: the first
@@ -1160,12 +1175,8 @@ impl AftermissionApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn open_dialog(&mut self, ctx: &Context) {
-        let picked = rfd::FileDialog::new()
-            .add_filter("Dataflash log", &["bin", "BIN"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.open_path(&path, ctx);
-        }
+        let paths = choose_logs(rfd::FileDialog::new());
+        self.open_paths(paths, ctx);
     }
 
     /// The browser's file chooser, as a numbered pick; what it yields
@@ -1176,16 +1187,11 @@ impl AftermissionApp {
         crate::picks::pick_file(pick, &tx, ctx);
     }
 
-    /// Ask for the log to open beside A.
+    /// Ask for the logs to open beside A.
     #[cfg(not(target_arch = "wasm32"))]
     fn compare_dialog(&mut self, ctx: &Context) {
-        let picked = rfd::FileDialog::new()
-            .set_title("Compare with")
-            .add_filter("Dataflash log", &["bin", "BIN"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.compare_path(&path, ctx);
-        }
+        let paths = choose_logs(rfd::FileDialog::new().set_title("Compare with"));
+        self.compare_paths(paths, ctx);
     }
 
     /// The browser's file chooser for one, as a numbered pick.
@@ -1370,10 +1376,7 @@ impl AftermissionApp {
                     has_log && !full && pair_busy.is_none(),
                     egui::Button::new("Compare with\u{2026}"),
                 )
-                .on_hover_text(format!(
-                    "Open another log as {}, beside this one",
-                    self.others.next_letter()
-                ))
+                .on_hover_text(compare_hint(Platform::HERE, self.others.next_letter()))
                 .on_disabled_hover_text(match pair_busy {
                     Some(why) => why.to_string(),
                     None if full => full_text(),
@@ -1410,7 +1413,7 @@ impl AftermissionApp {
                     for path in &recent {
                         if ui.button(path.display().to_string()).clicked() {
                             ui.close();
-                            self.open_path(path, ui.ctx());
+                            self.open_paths(vec![path.clone()], ui.ctx());
                         }
                     }
                     ui.separator();
@@ -1644,11 +1647,11 @@ impl AftermissionApp {
 
     /// Why the last open failed, in red, on the start screen. Whether
     /// there was anything to say.
-    fn error_ui(&self, ui: &mut egui::Ui) -> bool {
+    fn error_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(error) = &self.error else {
             return false;
         };
-        ui.colored_label(ui.visuals().error_fg_color, error);
+        error_text(ui, error, self.error_scroll.take());
         true
     }
 
@@ -1658,11 +1661,11 @@ impl AftermissionApp {
         let Some(error) = &self.error else {
             return;
         };
-        let text = egui::RichText::new(error).color(ui.visuals().error_fg_color);
+        let scroll_to = self.error_scroll.take();
         let dismissed = ui
             .horizontal_top(|ui| {
                 let button = ui.small_button("\u{d7}").on_hover_text("Dismiss");
-                ui.add(egui::Label::new(text).wrap());
+                error_text(ui, error, scroll_to);
                 button.clicked()
             })
             .inner;
@@ -1833,7 +1836,7 @@ impl AftermissionApp {
             &ui.ctx().format_shortcut(&OPEN_SHORTCUT),
         ));
         ui.add_space(4.0);
-        for line in START_LINES {
+        for line in start_lines(Platform::HERE) {
             ui.label(*line);
             ui.add_space(4.0);
         }
@@ -2312,7 +2315,7 @@ impl AftermissionApp {
         let label = format!("Writing Parquet files for {}", log.name);
         self.job = Some(Job::run(
             Kind::Export,
-            parent.clone(),
+            parent.display().to_string(),
             label,
             ctx.clone(),
             move || parquetdir::export(&log, &parent, split),
@@ -2396,7 +2399,7 @@ impl AftermissionApp {
         }
         let name = worker::file_name(&path);
         let label = format!("Writing {name}");
-        let subject = path.clone();
+        let subject = path.display().to_string();
         self.job = Some(Job::run(
             Kind::Export,
             subject,
@@ -2454,7 +2457,7 @@ impl AftermissionApp {
         let label = format!("Downloading {name}");
         self.job = Some(Job::run(
             Kind::Export,
-            path.clone(),
+            path.display().to_string(),
             label,
             ctx.clone(),
             move || {
@@ -2796,14 +2799,53 @@ fn from_a(ui: &mut egui::Ui, b_open: bool, log: &LoadedLog) {
     }
 }
 
+/// `error` in red, in a quarter of the window's height at most, past which
+/// it scrolls: it names every file that did not open, which for a folder of
+/// hundreds would leave the plot or the start screen's buttons no room.
+/// It stays where it is scrolled to unless `scroll_to` moves it.
+fn error_text(ui: &mut egui::Ui, error: &str, scroll_to: Option<f32>) {
+    let text = egui::RichText::new(error).color(ui.visuals().error_fg_color);
+    let most = ui.ctx().content_rect().height() / 4.0;
+    let mut area = egui::ScrollArea::vertical()
+        .max_height(most)
+        // the panel above the plot offers the height it had with the last
+        // text, which must not hold a longer one down
+        .min_scrolled_height(most)
+        .auto_shrink([false, true]);
+    if let Some(offset) = scroll_to {
+        area = area.vertical_scroll_offset(offset);
+    }
+    area.show(ui, |ui| ui.add(egui::Label::new(text).wrap()));
+}
+
+/// Ask `dialog` for one or more logs, in the order of their names. None
+/// chosen when it is canceled.
+#[cfg(not(target_arch = "wasm32"))]
+fn choose_logs(dialog: rfd::FileDialog) -> Vec<PathBuf> {
+    let chosen = dialog
+        .add_filter("Dataflash log", &["bin", "BIN"])
+        .pick_files();
+    order::by_name(chosen.unwrap_or_default())
+}
+
 /// What the shade over the window says while `files` are dragged over
-/// it: natively two or more open as a pair; the browser opens the first.
+/// it: natively several open together; the browser opens the first.
 fn drop_text(files: usize) -> &'static str {
     if files > 1 && cfg!(not(target_arch = "wasm32")) {
-        "Drop the logs to compare them: the first as A, the second as B"
+        "Drop the logs to compare them: the first by name as A"
     } else {
         "Drop the log to open it"
     }
+}
+
+/// The hover text of File > Compare with…, whose next log is `letter`.
+/// The browser's chooser takes one file.
+fn compare_hint(platform: Platform, letter: Letter) -> String {
+    let several = match platform {
+        Platform::Desktop => ", or several at once",
+        Platform::Browser => "",
+    };
+    format!("Open another log as {letter}, beside this one{several}")
 }
 
 /// The window's title: `flight.bin - Aftermission`, with another log
@@ -2928,13 +2970,13 @@ const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to 
 /// What Automatic does, in the hover text of the alignment's box: on the
 /// choice itself it would cover the one under it.
 const AUTOMATIC_HINT: &str = "Automatic: by UTC a log that shares time with A, at arming any other";
-/// How a second log opens, which nothing on the start screen does.
+/// How a second log opens in the browser, where nothing on the start
+/// screen opens one. On the desktop [`drop_hint`] says that several open
+/// together.
 const COMPARE_HINT: &str = "To compare two flights, open one, then File > Compare with\u{2026}";
 /// What does not open, said where the open button is, for whoever has
 /// both kinds of log from a flight.
 const FORMATS_HINT: &str = "Telemetry logs (.tlog) are a different format and do not open here.";
-/// The start screen's text under [`drop_hint`], top to bottom.
-const START_LINES: &[&str] = &[COMPARE_HINT, FORMATS_HINT];
 /// The app's name, on the start screen and as the title of a window with
 /// no log.
 const APP_NAME: &str = "Aftermission";
@@ -2996,6 +3038,14 @@ fn open_lines(platform: Platform, settings: &Settings) -> Vec<&'static str> {
     lines
 }
 
+/// The start screen's text under [`drop_hint`], top to bottom.
+fn start_lines(platform: Platform) -> &'static [&'static str] {
+    match platform {
+        Platform::Desktop => &[FORMATS_HINT],
+        Platform::Browser => &[COMPARE_HINT, FORMATS_HINT],
+    }
+}
+
 /// The line that opens the start screen's text, under its buttons, with
 /// the open dialog's key as `shortcut` names it. The browser opens only
 /// the first of two files dropped together.
@@ -3003,10 +3053,21 @@ fn drop_hint(platform: Platform, shortcut: &str) -> String {
     match platform {
         Platform::Browser => format!("Or drop a log onto the page, or press {shortcut}."),
         Platform::Desktop => format!(
-            "Or drop a log onto the window, or press {shortcut}. Two dropped together open side \
-             by side."
+            "Or drop a log onto the window, or press {shortcut}. Several dropped or chosen \
+             together open to compare."
         ),
     }
+}
+
+/// What is said of `files` left unread because as many logs opened as may.
+/// It outlasts them: the notice stays when logs close.
+fn unread_text(files: usize) -> String {
+    let left = if files == 1 {
+        "1 file".to_string()
+    } else {
+        format!("{files} files")
+    };
+    format!("{left} left unread: no more than {MAX_LOGS} logs open at once")
 }
 
 /// Why no more logs open beside A.
@@ -3064,7 +3125,7 @@ mod tests {
     /// Open `path` in `app` and wait until the job is done.
     fn reopen(app: &mut AftermissionApp, path: &Path) {
         let ctx = Context::default();
-        app.open_path(path, &ctx);
+        app.open_paths(vec![path.to_path_buf()], &ctx);
         assert!(app.job.is_some(), "the open runs in the background");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.job.is_some() {
@@ -3106,16 +3167,15 @@ mod tests {
     fn hold_job(app: &mut AftermissionApp, ctx: &Context, path: PathBuf) -> mpsc::Sender<()> {
         let (release, held) = mpsc::channel::<()>();
         let label = format!("Writing {}", worker::file_name(&path));
-        let job_path = path.clone();
         app.job = Some(Job::run(
             Kind::Export,
-            path,
+            path.display().to_string(),
             label,
             ctx.clone(),
             move || {
                 let _ = held.recv();
                 Ok(Done::Exported {
-                    path: job_path,
+                    path,
                     summary: "Released".into(),
                 })
             },
@@ -3148,9 +3208,11 @@ mod tests {
             harness.get_by_label(OPEN_LABEL);
             harness.get_by_label_contains("Or drop a log onto the window, or press ");
             let lines = open_lines(Platform::Desktop, &Settings::default());
-            for line in lines.iter().chain(START_LINES) {
+            for line in lines.iter().chain(start_lines(Platform::Desktop)) {
                 harness.get_by_label(line);
             }
+            // the line on several files says how to compare
+            assert!(harness.query_by_label(COMPARE_HINT).is_none());
         });
     }
 
@@ -3174,16 +3236,17 @@ mod tests {
         for settings in [&tiles_on, &tiles_off] {
             assert_eq!(open_lines(Platform::Desktop, settings), [OPEN_FOR]);
         }
-        // the page opens one dropped file, the window two as a pair
+        // the page opens one dropped file, the window several
         assert_eq!(
             drop_hint(Platform::Browser, "Ctrl+O"),
             "Or drop a log onto the page, or press Ctrl+O."
         );
         assert_eq!(
             drop_hint(Platform::Desktop, "Ctrl+O"),
-            "Or drop a log onto the window, or press Ctrl+O. Two dropped together open side by \
-             side."
+            "Or drop a log onto the window, or press Ctrl+O. Several dropped or chosen \
+             together open to compare."
         );
+        assert_eq!(start_lines(Platform::Browser), [COMPARE_HINT, FORMATS_HINT]);
         assert!(
             TILES_NOTE.contains(TILES_ITEM),
             "the note names the menu's item"
@@ -3997,7 +4060,7 @@ mod tests {
         // idle, or opening a log: nothing to lose
         assert!(!app.hold_close());
         let path = app.settings.recent[0].clone();
-        app.open_path(&path, &ctx);
+        app.open_paths(vec![path.clone()], &ctx);
         assert!(!app.hold_close());
         wait(&mut app, &ctx);
 
@@ -4005,7 +4068,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         app.job = Some(Job::run(
             Kind::Export,
-            dir.path().join("flight.csv"),
+            "flight.csv".into(),
             "Writing flight.csv".into(),
             ctx.clone(),
             move || {
@@ -4024,7 +4087,7 @@ mod tests {
         });
         assert_eq!(app.notice, warning);
         // a refusal while the close is held leaves the warning showing
-        app.open_path(&path, &ctx);
+        app.open_paths(vec![path.clone()], &ctx);
         assert_eq!(app.notice, warning);
         assert!(!app.hold_close(), "the second close closes");
 
@@ -4035,7 +4098,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         app.job = Some(Job::run(
             Kind::Export,
-            dir.path().join("flight.param"),
+            "flight.param".into(),
             "Writing flight.param".into(),
             ctx.clone(),
             move || {
@@ -4077,7 +4140,7 @@ mod tests {
         let path = dir.path().join("empty.bin");
         std::fs::write(&path, b"not a log").unwrap();
         let ctx = Context::default();
-        app.open_path(&path, &ctx);
+        app.open_paths(vec![path.clone()], &ctx);
         wait(&mut app, &ctx);
         assert!(app.log().is_none() && app.error.is_some());
         assert!(menu_item_disabled(&mut app));
@@ -4235,12 +4298,12 @@ mod tests {
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
         let ctx = Context::default();
-        app.open_path(&path, &ctx);
+        app.open_paths(vec![path.clone()], &ctx);
         let label = app.job.as_ref().unwrap().label.clone();
 
         // a second open while the first runs is refused, not queued
         let other = dir.path().join("other.bin");
-        app.open_path(&other, &ctx);
+        app.open_paths(vec![other.clone()], &ctx);
         assert_eq!(
             app.job.as_ref().unwrap().label,
             label,
@@ -4276,7 +4339,7 @@ mod tests {
         });
         // a job that runs until the test lets it go
         let release = hold_job(&mut app, &ctx, dir.path().join("held.csv"));
-        app.open_path(&dir.path().join("other.bin"), &ctx);
+        app.open_paths(vec![dir.path().join("other.bin")], &ctx);
 
         // the spinner asks for frames without end, so each run stops at the
         // step limit rather than when the window is still
@@ -4434,12 +4497,12 @@ mod tests {
                 "Indexing flight.bin".into(),
                 ctx.clone(),
                 move || {
-                    Ok(Done::Opened {
+                    let opened = Opened {
                         origin: Origin::Person,
                         path,
                         log,
-                        b: None,
-                    })
+                    };
+                    Ok(Done::Opened(opened.into()))
                 },
             ));
             wait(&mut app, &ctx);
@@ -4492,7 +4555,7 @@ mod tests {
     /// Open `path` beside A in `app` and wait until the job is done.
     fn compare(app: &mut AftermissionApp, path: &Path) {
         let ctx = Context::default();
-        app.compare_path(path, &ctx);
+        app.compare_paths(vec![path.to_path_buf()], &ctx);
         assert!(app.job.is_some(), "it opens in the background");
         wait(app, &ctx);
     }
@@ -4574,7 +4637,7 @@ mod tests {
         // one that fails is named by the letter it would have had, and
         // leaves the logs open as they were
         let gone = dir.path().join("gone.bin");
-        app.compare_path(&gone, &ctx);
+        app.compare_paths(vec![gone.clone()], &ctx);
         wait(&mut app, &ctx);
         let error = app.error.clone().unwrap();
         assert!(
@@ -4588,7 +4651,7 @@ mod tests {
         });
 
         // an A that fails leaves them all
-        app.open_path(&gone, &ctx);
+        app.open_paths(vec![gone.clone()], &ctx);
         wait(&mut app, &ctx);
         let error = app.error.clone().unwrap();
         assert!(error.starts_with(&gone.display().to_string()), "{error}");
@@ -4769,7 +4832,7 @@ mod tests {
         // not while a job runs: a log could land under a letter that
         // changed. The alignment and a hand offset apply meanwhile, and the
         // log that lands takes the alignment chosen, with no hand offset
-        app.compare_path(&b_path, &ctx);
+        app.compare_paths(vec![b_path.clone()], &ctx);
         app.apply(PairAction::Swap, &ctx);
         assert_eq!(app.log().unwrap().name, "flight.bin");
         app.apply(PairAction::Align(Align::Start), &ctx);
@@ -5350,7 +5413,7 @@ mod tests {
         }
         assert_eq!(app.others.letter().to_string(), "L");
         let ctx = Context::default();
-        app.compare_path(&path, &ctx);
+        app.compare_paths(vec![path.clone()], &ctx);
         assert!(app.job.is_none(), "no place for it");
         with_ui(&mut app, |harness| {
             harness.get_by_label("File").click();
@@ -5459,114 +5522,290 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_dropped_files_open_as_a_and_b_and_three_as_the_first_two() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = |name: &str| {
-            let path = dir.path().join(name);
-            std::fs::write(&path, crate::model::testlog::bytes()).unwrap();
-            path
+    /// Drop the files at `paths` on the window, in that order, and wait
+    /// until what they start is done.
+    fn drop_files(app: &mut AftermissionApp, paths: &[&PathBuf]) {
+        let ctx = Context::default();
+        let input = egui::RawInput {
+            dropped_files: paths
+                .iter()
+                .map(|path| Arc::new(DroppedPath((*path).clone())) as egui::DroppedFileHandle)
+                .collect(),
+            ..egui::RawInput::default()
         };
-        let (a, b, c) = (file("a.bin"), file("b.bin"), file("c.bin"));
+        let mut output = ctx.run_ui(input, |ui| app.show(ui));
+        output.textures_delta.clear();
+        wait(app, &ctx);
+    }
+
+    /// The names of the logs open, A's first and the compared one's in
+    /// brackets.
+    fn open_names(app: &AftermissionApp) -> Vec<String> {
+        let a = app.log().map(|log| log.name.clone());
+        a.into_iter().chain(places(app)).collect()
+    }
+
+    /// Write a log called `name` in `dir`.
+    fn log_file(dir: &tempfile::TempDir, name: &str) -> PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, crate::model::testlog::bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn files_dropped_together_open_together_in_the_order_of_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let [one, two, ten] = ["1.bin", "2.bin", "10.bin"].map(|name| log_file(&dir, name));
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        let drop = |app: &mut AftermissionApp, paths: &[&PathBuf]| {
-            let ctx = Context::default();
-            let input = egui::RawInput {
-                dropped_files: paths
-                    .iter()
-                    .map(|path| Arc::new(DroppedPath((*path).clone())) as egui::DroppedFileHandle)
-                    .collect(),
-                ..egui::RawInput::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| app.show(ui));
-            output.textures_delta.clear();
-            wait(app, &ctx);
-        };
-        drop(&mut app, &[&a, &b]);
+        // whatever order they come in; the first beside A is compared
+        drop_files(&mut app, &[&two, &one]);
         assert!(app.error.is_none(), "{:?}", app.error);
-        assert_eq!(app.log().unwrap().name, "a.bin");
-        assert_eq!(app.log_b().unwrap().name, "b.bin");
-        drop(&mut app, &[&c, &a, &b]);
-        assert_eq!(app.log().unwrap().name, "c.bin");
-        assert_eq!(app.log_b().unwrap().name, "a.bin");
-        // one file opens as A and closes B
-        drop(&mut app, &[&b]);
-        assert_eq!(app.log().unwrap().name, "b.bin");
-        assert!(app.log_b().is_none());
+        assert_eq!(open_names(&app), ["1.bin", "[2.bin]"]);
+        drop_files(&mut app, &[&ten, &one, &two]);
+        assert_eq!(open_names(&app), ["1.bin", "[2.bin]", "10.bin"]);
+        assert_eq!(app.title(), "1.bin vs 2.bin and 1 more - Aftermission");
+        assert!(app.error.is_none() && app.notice.is_none());
+        // one file opens as A and closes the others
+        drop_files(&mut app, &[&two]);
+        assert_eq!(open_names(&app), ["2.bin"]);
 
-        // by the pair's rule: B gone, A opens alone and the error names B;
-        // A gone, nothing changes
-        let gone = dir.path().join("gone.bin");
-        drop(&mut app, &[&a, &gone]);
-        assert_eq!(app.log().unwrap().name, "a.bin");
-        assert!(app.log_b().is_none());
-        assert!(app.error.as_deref().unwrap().starts_with("B: "));
-        drop(&mut app, &[&c, &b]);
-        drop(&mut app, &[&gone, &a]);
-        assert_eq!(app.log().unwrap().name, "c.bin");
-        assert_eq!(app.log_b().unwrap().name, "b.bin");
+        // one that fails is left out and named, and the next takes its
+        // place, A's too
+        let gone = dir.path().join("0.bin");
+        drop_files(&mut app, &[&one, &gone]);
+        assert_eq!(open_names(&app), ["1.bin"]);
         let error = app.error.clone().unwrap();
-        assert!(error.starts_with(&gone.display().to_string()), "{error}");
+        let start = format!("1 of 2 opened. Not opened: {}: ", gone.display());
+        assert!(error.starts_with(&start), "{error}");
+        drop_files(&mut app, &[&two, &gone, &ten]);
+        assert_eq!(open_names(&app), ["2.bin", "[10.bin]"]);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label_contains("2 of 3 opened. Not opened: ");
+        });
+        // with none that opens, nothing changes
+        let recent = app.settings.recent.clone();
+        drop_files(&mut app, &[&gone, &dir.path().join("3.bin")]);
+        assert_eq!(open_names(&app), ["2.bin", "[10.bin]"]);
+        assert_eq!(app.settings.recent, recent);
+        let error = app.error.clone().unwrap();
+        assert!(error.starts_with("None of 2 opened. "), "{error}");
 
-        // the shade says what a drop of two will do
+        // the shade says what a drop of several will do
         assert_eq!(drop_text(1), "Drop the log to open it");
         assert_eq!(
             drop_text(2),
-            "Drop the logs to compare them: the first as A, the second as B"
+            "Drop the logs to compare them: the first by name as A"
         );
     }
 
     #[test]
-    fn a_pair_opens_a_and_b_and_one_whose_b_fails_opens_a_alone() {
+    fn logs_named_on_the_command_line_open_in_the_order_typed() {
+        let dir = tempfile::tempdir().unwrap();
         let ctx = Context::default();
+        let paths = ["b.bin", "c.bin", "a.bin"].map(|name| log_file(&dir, name));
+        let mut app = AftermissionApp::default();
+        // none named starts nothing
+        app.open_paths(Vec::new(), &ctx);
+        assert!(app.job.is_none());
+        app.open_paths(paths.to_vec(), &ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(open_names(&app), ["b.bin", "[c.bin]", "a.bin"]);
+    }
+
+    #[test]
+    fn compare_with_takes_several_and_compares_the_first_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = opened(dir.path());
+        let [b, c, d] = ["b.bin", "c.bin", "d.bin"].map(|name| log_file(&dir, name));
+        compare(&mut app, &b);
+        app.plot.seek(2.1);
+        let gone = dir.path().join("gone.bin");
+        app.compare_paths(vec![c.clone(), gone, d.clone()], &ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(
+            open_names(&app),
+            ["flight.bin", "b.bin", "[c.bin]", "d.bin"]
+        );
+        // the plot has the one compared, and A stays where it was
+        assert_eq!(app.plot().playhead(), Some(2.1));
+        assert_eq!(app.others.letter().to_string(), "C");
+        // several are counted: no letter says which one failed
+        let error = app.error.clone().unwrap();
+        assert!(error.starts_with("2 of 3 opened. Not opened: "), "{error}");
+        // those that opened are offered again, the first on top
+        assert_eq!(app.settings.recent[..3], [c, d, b]);
+
+        // without an A there is nothing to compare them with
+        app.close(&ctx);
+        app.compare_paths(vec![dir.path().join("b.bin")], &ctx);
+        assert!(app.job.is_none());
+        assert_eq!(
+            compare_hint(Platform::Desktop, Letter::B),
+            "Open another log as B, beside this one, or several at once"
+        );
+        assert_eq!(
+            compare_hint(Platform::Browser, Letter::B),
+            "Open another log as B, beside this one"
+        );
+    }
+
+    #[test]
+    fn a_set_opens_until_the_most_logs_are_open_and_says_what_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut paths: Vec<PathBuf> = (1..=16)
+            .map(|i| log_file(&dir, &format!("{i}.bin")))
+            .collect();
+        // two that fail among the first 12 leave their places to the next
+        std::fs::write(&paths[0], b"not a log").unwrap();
+        std::fs::write(&paths[4], b"not a log").unwrap();
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        let model = |name: &str| {
-            Box::new(LoadedLog::build(
-                dflog::Log::from_source(crate::model::testlog::bytes().into()),
-                name.into(),
-            ))
-        };
-        let pair = |b: Result<Opened, String>| {
-            let log = model("a.bin");
-            Job::run(
-                Kind::Open(Slot::A),
-                "a.bin".into(),
-                "Indexing a.bin".into(),
-                ctx.clone(),
-                move || {
-                    Ok(Done::Opened {
-                        origin: Origin::Person,
-                        path: Some("logs/a.bin".into()),
-                        log,
-                        b: Some(b),
-                    })
-                },
-            )
-        };
-        app.job = Some(pair(Ok(Opened {
-            origin: Origin::Person,
-            path: Some("logs/b.bin".into()),
-            log: model("b.bin"),
-        })));
-        wait(&mut app, &ctx);
-        assert!(app.error.is_none(), "{:?}", app.error);
-        assert_eq!(app.log().unwrap().name, "a.bin");
-        assert_eq!(app.log_b().unwrap().name, "b.bin");
-        // A tops Open recent, B after it
-        assert_eq!(
-            app.settings.recent,
-            [PathBuf::from("logs/a.bin"), PathBuf::from("logs/b.bin")]
+        drop_files(&mut app, &paths.iter().rev().collect::<Vec<_>>());
+        let names = open_names(&app);
+        assert_eq!(names.len(), MAX_LOGS);
+        assert_eq!(names[0], "2.bin");
+        assert_eq!(names[MAX_LOGS - 1], "14.bin");
+        let error = app.error.clone().unwrap();
+        assert!(
+            error.starts_with("12 of 14 opened. Not opened: 1.bin "),
+            "{error}"
         );
+        let left = "2 files left unread: no more than 12 logs open at once";
+        with_ui(&mut app, |harness| {
+            harness.get_by_label(left);
+        });
+        // of a large set the first alone is offered again
+        assert_eq!(app.settings.recent, [paths[1].clone()]);
 
-        // B fails: A opens alone, the B before it goes with the A it was
-        // beside, and the error names B
-        app.job = Some(pair(Err("c.bin: not a log".into())));
+        // beside A there is room for what has closed
+        app.close_compared(&ctx);
+        app.close_compared(&ctx);
+        app.compare_paths(paths.split_off(13), &ctx);
+        assert_eq!(
+            app.job.as_ref().map(|job| job.label.contains("2 logs")),
+            Some(true)
+        );
         wait(&mut app, &ctx);
-        assert_eq!(app.log().unwrap().name, "a.bin");
-        assert!(app.log_b().is_none());
-        assert_eq!(app.error.as_deref(), Some("B: c.bin: not a log"));
+        assert!(app.others.is_full());
+        assert_eq!(app.others.compared().unwrap().log.name, "14.bin");
+        assert_eq!(app.others.letter().to_string(), "K");
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("1 file left unread: no more than 12 logs open at once")
+        );
+        // the next open takes the notice with it
+        drop_files(&mut app, &[&paths[1]]);
+        assert!(app.notice.is_none() && app.error.is_none());
+    }
+
+    #[test]
+    fn the_names_of_many_files_that_did_not_open_scroll_above_the_plot() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1000.0, 900.0))
+            .build_ui_state(
+                |ui, app: &mut AftermissionApp| app.show(ui),
+                opened(dir.path()),
+            );
+        // files that are no log, whose reasons name no folder: its path
+        // would make the text longer on one system than on another
+        let photos: Vec<PathBuf> = (1..=400)
+            .map(|i| {
+                let path = dir.path().join(format!("photo{i}.jpg"));
+                std::fs::write(&path, b"not a log").unwrap();
+                path
+            })
+            .collect();
+        let mut line_height = |files: usize| {
+            let app = harness.state_mut();
+            app.open_paths(photos[..files].to_vec(), &ctx);
+            wait(app, &ctx);
+            let last = format!("photo{files}.jpg");
+            assert!(app.error.as_ref().unwrap().contains(&last));
+            harness.run();
+            harness.get_by_label("\u{d7}");
+            panel_rect(&harness, "open_error").height()
+        };
+        // a folder's contents take a quarter of the window's 900 points,
+        // as the first error shown and after a short one, and a line or
+        // two take what they need
+        let many = line_height(400);
+        assert!((150.0..250.0).contains(&many), "{many}");
+        let one = line_height(1);
+        assert!(one < 50.0, "{one}");
+        let few = line_height(5);
+        assert!((70.0..150.0).contains(&few), "{few}");
+        assert_eq!(line_height(400), many);
+
+        // scrolled to its end, and the next one shows from its start
+        let top = |harness: &Harness<'_, AftermissionApp>| {
+            harness
+                .get_by_label_contains("None of 400 opened")
+                .rect()
+                .top()
+        };
+        let start = top(&harness);
+        harness.hover_at(panel_rect(&harness, "open_error").center());
+        harness.run();
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, -10_000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        // the wheel's scroll is spread over some frames
+        harness.run_steps(12);
+        assert!(top(&harness) < start - 100.0, "it scrolls");
+        let app = harness.state_mut();
+        app.open_paths(photos.clone(), &ctx);
+        wait(app, &ctx);
+        harness.run();
+        assert_eq!(top(&harness), start);
+
+        // a quarter of a smaller window too
+        harness.set_size(egui::vec2(1000.0, 480.0));
+        harness.run();
+        let less = panel_rect(&harness, "open_error").height();
+        assert!((100.0..140.0).contains(&less), "{less}");
+    }
+
+    #[test]
+    fn the_names_of_many_files_leave_the_start_screen_its_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let gone: Vec<PathBuf> = (1..=400)
+            .map(|i| dir.path().join(format!("photo{i}.jpg")))
+            .collect();
+        let mut app = AftermissionApp::default();
+        app.open_paths(gone, &ctx);
+        wait(&mut app, &ctx);
+        assert!(app.error.as_ref().unwrap().contains("photo400.jpg"));
+        with_ui(&mut app, |harness| {
+            let button = harness.get_by_label("Open log\u{2026}").rect();
+            assert!(button.bottom() < 900.0, "{button}");
+        });
+    }
+
+    #[test]
+    fn up_to_three_logs_opened_together_are_each_offered_again() {
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["a.bin", "b.bin", "c.bin", "d.bin"].map(|name| log_file(&dir, name));
+        for (count, kept) in [(2, 2), (3, 3), (4, 1)] {
+            let mut app = AftermissionApp::default();
+            app.settings.recent = vec!["logs/before.bin".into()];
+            app.open_paths(paths[..count].to_vec(), &ctx);
+            wait(&mut app, &ctx);
+            assert_eq!(app.others.len(), count - 1);
+            let mut expected = paths[..kept].to_vec();
+            expected.push("logs/before.bin".into());
+            assert_eq!(app.settings.recent, expected, "{count}");
+        }
     }
 
     #[test]
@@ -5582,7 +5821,7 @@ mod tests {
 
         // while a job runs, B neither opens nor closes
         let release = hold_job(&mut app, &ctx, dir.path().join("held.csv"));
-        app.compare_path(&baseline, &ctx);
+        app.compare_paths(vec![baseline.clone()], &ctx);
         assert_eq!(app.job.as_ref().unwrap().label, "Writing held.csv");
         assert_eq!(
             app.notice.as_ref().map(|n| n.text.as_str()),
@@ -5685,7 +5924,9 @@ mod tests {
         harness.step();
         assert!(playing(&harness));
         let ctx = harness.ctx.clone();
-        harness.state_mut().compare_path(&baseline, &ctx);
+        harness
+            .state_mut()
+            .compare_paths(vec![baseline.clone()], &ctx);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while harness.state().job.is_some() {
             assert!(std::time::Instant::now() < deadline, "B did not open");
@@ -6683,7 +6924,7 @@ mod tests {
         harness.step();
         assert!(playing(&harness));
         let ctx = harness.ctx.clone();
-        harness.state_mut().open_path(&path, &ctx);
+        harness.state_mut().open_paths(vec![path.clone()], &ctx);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while harness.state().job.is_some() {
             assert!(
@@ -6807,7 +7048,7 @@ mod tests {
     fn a_failed_open_is_reported_on_the_start_screen() {
         let mut app = AftermissionApp::default();
         let ctx = Context::default();
-        app.open_path(Path::new("no-such-folder/none.bin"), &ctx);
+        app.open_paths(vec!["no-such-folder/none.bin".into()], &ctx);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.job.is_some() {
             assert!(std::time::Instant::now() < deadline);
@@ -7136,7 +7377,7 @@ mod tests {
 
         // with nothing open, the start screen says so
         let mut app = AftermissionApp::default();
-        app.open_path(&wrong, &ctx);
+        app.open_paths(vec![wrong.clone()], &ctx);
         wait(&mut app, &ctx);
         assert!(app.log().is_none() && app.settings.recent.is_empty());
         with_ui(&mut app, |harness| {
@@ -7161,16 +7402,15 @@ mod tests {
             assert_eq!(app.plot().playhead(), Some(1.0));
             assert_eq!(app.settings.recent, recent);
         };
-        // as A, as the A of a pair, whose good B stays closed too, and
-        // beside the two open, as C
-        app.open_path(&wrong, &ctx);
+        // as A, as both of a pair, and beside the two open, as C
+        app.open_paths(vec![wrong.clone()], &ctx);
         wait(&mut app, &ctx);
         unchanged(&app);
         assert_eq!(app.error.as_deref(), Some(says));
-        app.open_pair(&wrong, &flight, &ctx);
+        app.open_paths(vec![wrong.clone(), wrong.clone()], &ctx);
         wait(&mut app, &ctx);
         unchanged(&app);
-        assert_eq!(app.error.as_deref(), Some(says));
+        assert_eq!(app.error, Some(format!("None of 2 opened. {says} {says}")));
         compare(&mut app, &wrong);
         unchanged(&app);
         assert_eq!(app.error.as_deref(), Some(b_says.as_str()));
@@ -7204,12 +7444,18 @@ mod tests {
         assert!(app.error.is_none());
         unchanged(&app);
 
-        // as the B of a pair: A opens alone
-        app.open_pair(&flight, &wrong, &ctx);
-        wait(&mut app, &ctx);
-        assert_eq!(app.log().unwrap().name, "flight.bin");
-        assert!(app.log_b().is_none());
-        assert_eq!(app.error, Some(format!("B: {says}")));
+        // as one of a pair, the first or the second: the other opens alone
+        for pair in [[&wrong, &flight], [&flight, &wrong]] {
+            compare(&mut app, &baseline);
+            app.open_paths(pair.map(PathBuf::clone).to_vec(), &ctx);
+            wait(&mut app, &ctx);
+            assert_eq!(app.log().unwrap().name, "flight.bin");
+            assert!(app.log_b().is_none());
+            assert_eq!(
+                app.error,
+                Some(format!("1 of 2 opened. Not opened: {says}"))
+            );
+        }
     }
 
     /// The README's pictures, rendered from the demo log by the real UI.
@@ -7468,7 +7714,7 @@ mod tests {
         ten_series(&mut app, &syn_keys);
         measure_frames(&mut app, "synthetic, whole flight", None);
         measure_frames(&mut app, "synthetic, a minute in view", Some(600.0..=660.0));
-        app.open_pair(&long, &long2, &ctx);
+        app.open_paths(vec![long.clone(), long2.clone()], &ctx);
         wait(&mut app, &ctx);
         assert!(app.log_b().is_some(), "{:?}", app.error);
         assert_eq!(app.plot.selected.len(), 10);

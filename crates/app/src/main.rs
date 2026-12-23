@@ -19,6 +19,8 @@ mod letter;
 mod map;
 mod model;
 mod modes;
+#[cfg(not(target_arch = "wasm32"))]
+mod order;
 mod others;
 mod paramfile;
 mod params;
@@ -33,6 +35,9 @@ mod style;
 mod timefmt;
 mod tree;
 mod worker;
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::PathBuf;
 
 // The Parquet export needs a folder picker and the arrow tree, neither
 // of which the browser build has; Trunk.toml turns the feature off.
@@ -51,7 +56,6 @@ const DEFAULT_LOG: &str = "aftermission=info,wgpu_core=warn,wgpu_hal=error,naga=
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     use std::io::IsTerminal as _;
-    use std::path::PathBuf;
 
     // Colors for a terminal only: a log redirected to a file, the one way
     // to keep the Windows release build's, stays plain text.
@@ -63,8 +67,11 @@ fn main() -> eframe::Result {
         )
         .init();
 
-    // Optional log to open on start: `aftermission flight.bin`.
-    let initial: Option<PathBuf> = std::env::args_os().nth(1).map(PathBuf::from);
+    // Logs to open on start, if any: `aftermission a.bin b.bin c.bin`.
+    let initial: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(|typed| full_path(typed.into()))
+        .collect();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -80,6 +87,14 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(app::AftermissionApp::new(cc, initial)))),
     )
+}
+
+/// `typed` with the folder the app was started from, where it names none:
+/// File > Open recent offers it again from any other. One that cannot be
+/// made whole, such as an empty one, stays as typed and fails to open.
+#[cfg(not(target_arch = "wasm32"))]
+fn full_path(typed: PathBuf) -> PathBuf {
+    std::path::absolute(&typed).unwrap_or(typed)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -200,13 +215,26 @@ mod web_log {
 
 #[cfg(test)]
 mod tests {
-    use super::{app::Startup, icon, query_has, startup};
+    use std::path::PathBuf;
+
+    use super::{app::Startup, full_path, icon, query_has, startup};
 
     #[test]
     fn the_window_icon_is_the_painted_png() {
         let icon = icon();
         assert_eq!((icon.width, icon.height), (256, 256));
         assert_eq!(icon.rgba.len(), 256 * 256 * 4);
+    }
+
+    #[test]
+    fn a_path_typed_without_its_folder_gets_the_one_the_app_started_in() {
+        let here = std::env::current_dir().unwrap();
+        for typed in ["a.bin", "./a.bin"] {
+            assert_eq!(full_path(typed.into()), here.join("a.bin"));
+        }
+        let whole = here.join("logs").join("a.bin");
+        assert_eq!(full_path(whole.clone()), whole);
+        assert_eq!(full_path(PathBuf::new()), PathBuf::new());
     }
 
     #[test]

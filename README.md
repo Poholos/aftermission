@@ -86,19 +86,20 @@ own way:
 
 The tool is early. What works today:
 
-- **Opening a log** by drag and drop, the file dialog (Ctrl+O) or a path on
-  the command line. The file is read into memory and indexed on a worker
-  thread, so the window stays live; the last eight logs are kept under
-  File > Open recent. A file that is not a dataflash log does not open:
-  the log on screen stays, and the error says what the file is, such as a
-  zip archive or a telemetry log. File > Open demo log opens the demo flight
-  above, to try the tool without a log at hand. File > Close closes the
-  log, and a second one open beside it, and goes back to the start
-  screen, as Ctrl+W does in the desktop app while no text field has the
-  keyboard and neither an export window nor About is open; the series on
-  the plot stay picked for the next log, except the two the demo opens
-  with, if you left them as they were. The items that open a log or close
-  one wait while another is being indexed or an export written.
+- **Opening a log** by drag and drop, the file dialog (Ctrl+O) or a path
+  on the command line, or several at once (desktop). The file is read
+  into memory and indexed on a worker thread, so the window stays live;
+  the last eight logs are kept under File > Open recent. A file that is
+  not a dataflash log does not open: the log on screen stays, and the
+  error says what the file is, such as a zip archive or a telemetry log.
+  File > Open demo log opens the demo flight above, to try the tool
+  without a log at hand. File > Close closes the log, and any others open
+  beside it, and goes back to the start screen, as Ctrl+W does in the
+  desktop app while no text field has the keyboard and neither an export
+  window nor About is open; the series on the plot stay picked for the
+  next log, except the two the demo opens with, if you left them as they
+  were. The items that open a log or close one wait while another is
+  being indexed or an export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,
@@ -148,13 +149,20 @@ The tool is early. What works today:
   after boot, and a filter to a name.
 - **Comparing logs**: File > Compare with… opens a second log, B,
   beside the one under review, A, named in a row above the plot with a
-  button that closes it and one that swaps the two; two files dropped
-  on the window together open as A and B (desktop). Every series on the
+  button that closes it and one that swaps the two. Every series on the
   plot draws B's samples too, in its color but lighter, and the readout
   gives B's value and the difference from A's. Automatic, the default,
   lines two logs that share time up by UTC, through their GPS time, and
   any others at arming; or choose at arming, at the start, by UTC, or an
   offset set by hand.
+- **Several logs at once** (desktop): files dropped on the window together,
+  or chosen together in the file dialog, open in the order of their names,
+  2.bin before 10.bin, the first as A and the rest beside it. The command
+  line takes several paths too, `aftermission a.bin b.bin c.bin`, and keeps
+  the order typed. Compare with… adds several to those open. Files that
+  do not open are left out, and the error names each, with the reason for
+  the first five. Open recent keeps each of up to three logs opened
+  together, and the first of more.
 - **More than two logs**: each further Compare with… adds one, C, D and
   so on, up to 12 logs with A. One at a time is compared with A: the name
   in the row above the plot becomes a menu of the logs open, with each

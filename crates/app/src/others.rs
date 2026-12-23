@@ -64,10 +64,16 @@ impl Others {
         self.logs.is_empty()
     }
 
+    /// How many more logs may open beside A.
+    #[must_use]
+    pub fn room(&self) -> usize {
+        MAX_LOGS.saturating_sub(self.logs.len() + 1)
+    }
+
     /// Whether A and these are all that may be open at once.
     #[must_use]
     pub fn is_full(&self) -> bool {
-        self.logs.len() + 1 >= MAX_LOGS
+        self.room() == 0
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Other> {
