@@ -1,8 +1,9 @@
 //! The map: the vehicle's track over OpenStreetMap tiles, with the plot's
 //! cursor marked on it by an arrow along the vehicle's heading, and a
 //! view that can follow it. Hovering the track reads a point's time; a
-//! click seeks the plot to it. While a second log, B, is open, its track
-//! draws under A's, lighter, with a marker of its own.
+//! click seeks the plot to it. While another log is compared with it, that
+//! log's track draws under A's, lighter, with a marker of its own. It is
+//! called B here, whichever letter it goes by on screen.
 
 use dflog::time::TimeBase;
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
@@ -12,10 +13,11 @@ use walkers::{
     Tiles, lat_lon,
 };
 
+use crate::letter::{Letter, Slot};
 use crate::model::{Bounds, LoadedLog, Track, nearest_within};
+use crate::others::Compared;
 use crate::settings::TimeAxis;
 use crate::timefmt;
-use crate::worker::Slot;
 
 /// The map's state between frames.
 pub struct MapPanel {
@@ -94,7 +96,7 @@ const FOLLOW_REACH: f32 = 0.45;
 /// labels read through.
 #[derive(Clone, Copy)]
 struct Shown<'a> {
-    slot: Slot,
+    letter: Letter,
     log: &'a LoadedLog,
     clock: Option<TimeBase>,
 }
@@ -113,8 +115,8 @@ impl MapPanel {
         self.projected_b = None;
     }
 
-    /// Fit the view to the tracks on the next frame, as B's arrival and
-    /// its closing do.
+    /// Fit the view to the tracks on the next frame, as a log's arrival
+    /// beside A and its closing do.
     pub fn refit(&mut self) {
         self.fit_pending = true;
     }
@@ -144,25 +146,25 @@ impl MapPanel {
         &mut self,
         ui: &mut egui::Ui,
         log: &LoadedLog,
-        b: Option<(&LoadedLog, f64)>,
+        b: Option<Compared<'_>>,
         cursor: Option<f64>,
         axis: TimeAxis,
         online: bool,
         follow: &mut bool,
     ) -> Option<(Slot, f64)> {
         let a = Shown {
-            slot: Slot::A,
+            letter: Letter::A,
             log,
             clock: log.wall_clock(axis),
         };
-        let shown_b = b.map(|(b, _)| Shown {
-            slot: Slot::B,
-            log: b,
-            clock: b.wall_clock(axis),
+        let shown_b = b.map(|b| Shown {
+            letter: b.letter,
+            log: b.log,
+            clock: b.log.wall_clock(axis),
         });
         let track = a.track();
-        let track_b = b.map(|(b, _)| &b.track).filter(|t| !t.is_empty());
-        let bounds = self.header(ui, track, track_b, b.is_some())?;
+        let track_b = b.map(|b| &b.log.track).filter(|t| !t.is_empty());
+        let bounds = self.header(ui, track, track_b, b.map(|b| b.letter))?;
         self.sync_tiles(ui.ctx(), online);
 
         let center = center(bounds);
@@ -183,7 +185,7 @@ impl MapPanel {
         // B's point at the cursor, on B's clock, only where B's track is
         let marker_b = b
             .zip(track_b)
-            .and_then(|((_, offset), t)| within(t, cursor? - offset));
+            .and_then(|(b, t)| within(t, cursor? - b.offset));
         let attribution = self.tiles.as_ref().map(Tiles::attribution);
         let tiles = self.tiles.as_mut().map(|t| t as &mut dyn Tiles);
         let (projected, projected_b) = (&mut self.projected, &mut self.projected_b);
@@ -245,16 +247,16 @@ impl MapPanel {
 
     /// The line above the map, what each track came from and the Fit
     /// button, and the bounds that take in the tracks; or, with none to
-    /// draw, the reason why, and None.
+    /// draw, the reason why, and None. `letter` is B's, while it is open.
     fn header(
         &mut self,
         ui: &mut egui::Ui,
         track: &Track,
         track_b: Option<&Track>,
-        b_open: bool,
+        letter: Option<Letter>,
     ) -> Option<Bounds> {
         let Some(bounds) = union(track.bounds(), track_b.and_then(Track::bounds)) else {
-            let text = if b_open {
+            let text = if letter.is_some() {
                 "No position in either log: no POS records, and no GPS records with a fix."
             } else {
                 "No position in this log: no POS records, and no GPS records with a fix."
@@ -272,8 +274,8 @@ impl MapPanel {
                     track.len()
                 ));
             }
-            if let Some(t) = track_b {
-                ui.weak(format!("B from {} ({} points)", t.source, t.len()));
+            if let Some((letter, t)) = letter.zip(track_b) {
+                ui.weak(format!("{letter} from {} ({} points)", t.source, t.len()));
             }
             if ui
                 .small_button("Fit")
@@ -515,8 +517,8 @@ fn ring(painter: &Painter, at: Pos2, color: Color32) {
 
 /// The point under the pointer, of the first of `tracks` with one within
 /// reach, marked and labeled with its time on its own log's clock and its
-/// altitude, a point of B's named B's. Returns whose it is and its time,
-/// on its log's clock, when it is clicked.
+/// altitude, a point of B's named by its letter. Returns whose it is and
+/// its time, on its log's clock, when it is clicked.
 fn hover(
     ui: &egui::Ui,
     response: &egui::Response,
@@ -545,15 +547,17 @@ fn hover(
         ui.visuals().window_fill.gamma_multiply(0.9),
     );
     painter.galley(pos, galley, ui.visuals().text_color());
-    response.clicked().then(|| (shown.slot, track.times[i]))
+    response
+        .clicked()
+        .then(|| (shown.letter.slot(), track.times[i]))
 }
 
 /// What a hovered point of `shown`'s track says: its time on its own
-/// log's clock and its altitude, a point of B's named B's.
+/// log's clock and its altitude, a point of B's named by its letter.
 fn point_label(shown: Shown<'_>, i: usize) -> String {
     let track = shown.track();
     let time = timefmt::stamp(shown.clock, track.times[i]);
-    let whose = shown.slot.prefix();
+    let whose = shown.letter.prefix();
     match track.alts[i] {
         alt if alt.is_finite() => format!("{whose}{time}, {alt:.1} m"),
         _ => format!("{whose}{time}"),
@@ -823,6 +827,7 @@ mod tests {
         map: MapPanel,
         a: LoadedLog,
         b: Option<(LoadedLog, f64)>,
+        letter: Letter,
         cursor: Option<f64>,
         follow: bool,
         seek: Option<(Slot, f64)>,
@@ -833,7 +838,11 @@ mod tests {
             .with_size(egui::vec2(600.0, 400.0))
             .build_ui_state(
                 |ui, pair: &mut Pair| {
-                    let b = pair.b.as_ref().map(|(b, offset)| (b, *offset));
+                    let b = pair.b.as_ref().map(|(log, offset)| Compared {
+                        log,
+                        offset: *offset,
+                        letter: pair.letter,
+                    });
                     let seek = pair.map.show(
                         ui,
                         &pair.a,
@@ -859,7 +868,7 @@ mod tests {
         let map = &harness.state().map;
         let kept = match slot {
             Slot::A => &map.projected,
-            Slot::B => &map.projected_b,
+            Slot::Other => &map.projected_b,
         };
         let at = kept
             .as_ref()
@@ -888,6 +897,7 @@ mod tests {
             map: MapPanel::default(),
             a: a_log(),
             b: Some((b_log(), -8.0)),
+            letter: Letter::B,
             cursor: None,
             follow: false,
             seek: None,
@@ -918,6 +928,11 @@ mod tests {
         harness.state_mut().b = Some((track_log(&[]), 0.0));
         harness.run();
         harness.get_by_label_contains("No position in either log");
+        // by the letter it goes by
+        harness.state_mut().b = Some((b_log(), -8.0));
+        harness.state_mut().letter = Letter::of_other(1);
+        harness.run();
+        harness.get_by_label("C from POS (3 points)");
         harness.state_mut().b = None;
         harness.run();
         harness.get_by_label_contains("No position in this log");
@@ -929,14 +944,15 @@ mod tests {
             map: MapPanel::default(),
             a: a_log(),
             b: Some((b_log(), -8.0)),
+            letter: Letter::B,
             cursor: None,
             follow: false,
             seek: None,
         };
         let mut harness = pair_harness(pair);
         // a point of B's alone: its time on B's clock, B's
-        click_point(&mut harness, Slot::B, 2);
-        assert_eq!(harness.state().seek, Some((Slot::B, 12.0)));
+        click_point(&mut harness, Slot::Other, 2);
+        assert_eq!(harness.state().seek, Some((Slot::Other, 12.0)));
         // A's last point, where B's first lies too: A's comes first
         click_point(&mut harness, Slot::A, 2);
         assert_eq!(harness.state().seek, Some((Slot::A, 3.0)));
@@ -948,17 +964,17 @@ mod tests {
         harness.state_mut().b = Some((other, 0.0));
         harness.run();
         assert_eq!(harness.state().map.projected_b.as_ref().unwrap().log, id);
-        click_point(&mut harness, Slot::B, 1);
-        assert_eq!(harness.state().seek, Some((Slot::B, 21.0)));
+        click_point(&mut harness, Slot::Other, 1);
+        assert_eq!(harness.state().seek, Some((Slot::Other, 21.0)));
     }
 
     #[test]
     fn a_hovered_point_reads_on_its_own_log_clock() {
         use crate::demo::{self, Flight};
 
-        fn shown(slot: Slot, log: &LoadedLog) -> Shown<'_> {
+        fn shown(letter: Letter, log: &LoadedLog) -> Shown<'_> {
             Shown {
-                slot,
+                letter,
                 log,
                 clock: log.wall_clock(TimeAxis::Utc),
             }
@@ -973,9 +989,9 @@ mod tests {
         let (a, b) = (flight(Flight::A), flight(Flight::B));
         // each log's first point after its origin, at 22 s since its boot:
         // A's at 14:30:22, B's two hours later on B's own clock
-        assert!(point_label(shown(Slot::A, &a), 0).starts_with("2026-05-14 14:30:22.0"));
-        assert!(point_label(shown(Slot::B, &b), 0).starts_with("B 2026-05-14 16:30:22.0"));
-        assert!(point_label(shown(Slot::B, &b), 0).ends_with(", 306.0 m"));
+        assert!(point_label(shown(Letter::A, &a), 0).starts_with("2026-05-14 14:30:22.0"));
+        assert!(point_label(shown(Letter::B, &b), 0).starts_with("B 2026-05-14 16:30:22.0"));
+        assert!(point_label(shown(Letter::B, &b), 0).ends_with(", 306.0 m"));
     }
 
     #[test]
@@ -991,6 +1007,7 @@ mod tests {
             map: MapPanel::default(),
             a: track_log(&[]),
             b: Some((b_log(), -8.0)),
+            letter: Letter::B,
             cursor: Some(2.0),
             follow: true,
             seek: None,

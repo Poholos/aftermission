@@ -1,6 +1,6 @@
 //! Preferences that survive a restart: theme, time axis, mode bands, which
 //! panels are open and what the bottom one shows, map tiles, the playback
-//! speed, how a second log lines up with the first, recent files and the
+//! speed, how the other logs line up with the first, recent files and the
 //! export folder. Stored through eframe's key-value storage, a file next
 //! to the app's config on native.
 
@@ -24,8 +24,8 @@ pub enum TimeAxis {
     Utc,
 }
 
-/// How log B lines up with A on the time axis: the ways worked out
-/// from the logs. An offset set by hand lasts only while the pair is
+/// How the logs beside A line up with it on the time axis: the ways worked
+/// out from the logs. An offset set by hand lasts only while its log is
 /// open, and is not one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Align {
@@ -48,6 +48,16 @@ impl Align {
             Align::Arming => "At arming",
             Align::Start => "At the start",
             Align::Utc => "By UTC",
+        }
+    }
+
+    /// The same within a line: `by UTC, +12.0 s`.
+    #[must_use]
+    pub fn phrase(self) -> &'static str {
+        match self {
+            Align::Arming => "at arming",
+            Align::Start => "at the start",
+            Align::Utc => "by UTC",
         }
     }
 }
@@ -88,7 +98,7 @@ pub struct Settings {
     pub speed: Speed,
     /// The map keeps the vehicle in view, until moved by hand.
     pub follow_map: bool,
-    /// How a second log lines up with the first.
+    /// How every log beside the first lines up with it.
     pub align: Align,
     /// Most recent first.
     pub recent: Vec<PathBuf>,

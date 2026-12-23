@@ -3,8 +3,8 @@
 //! runs at a time. The browser has no thread to give, so there a job
 //! runs to its end inside `run` and its result waits at the first poll.
 //!
-//! A log opens as A, the log under review, or as B, the one compared
-//! with it; a pair opens both in one job.
+//! A log opens as A, the log under review, or beside it, under the next
+//! letter; a pair opens A and B in one job.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
@@ -16,46 +16,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use dflog::{FMT_TYPE, Log};
 
 use crate::demo::{self, Flight};
+use crate::letter::{Letter, Slot};
 use crate::model::LoadedLog;
-
-/// Which log an open fills: A, the log under review, or B, the one
-/// compared with it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Slot {
-    A,
-    B,
-}
-
-impl Slot {
-    /// What a line about the log ends with: nothing for A, ` as B` for B,
-    /// as in `Indexing flight.bin as B`.
-    #[must_use]
-    pub fn suffix(self) -> &'static str {
-        match self {
-            Slot::A => "",
-            Slot::B => " as B",
-        }
-    }
-
-    /// What a row about one of the log's items starts with: nothing for
-    /// A, `B ` for B, as in `B 0:12.30, 40.0 m`.
-    #[must_use]
-    pub fn prefix(self) -> &'static str {
-        match self {
-            Slot::A => "",
-            Slot::B => "B ",
-        }
-    }
-
-    /// Why an open failed, naming B: `B: flight.bin: ...`.
-    #[must_use]
-    pub fn error(self, message: &str) -> String {
-        match self {
-            Slot::A => message.to_string(),
-            Slot::B => format!("B: {message}"),
-        }
-    }
-}
 
 /// What a job is doing, for where its outcome goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,15 +88,16 @@ impl std::fmt::Debug for Job {
 }
 
 impl Job {
-    /// Open and model the log at `path` in the background, as `slot`.
+    /// Open and model the log at `path` in the background, as `letter`.
     #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
-    pub fn open(path: PathBuf, slot: Slot, ctx: egui::Context) -> Self {
+    pub fn open(path: PathBuf, letter: Letter, ctx: egui::Context) -> Self {
         let label = indexing_label(
             &file_name(&path),
             std::fs::metadata(&path).ok().map(|m| m.len()),
-        ) + slot.suffix();
-        Self::run(Kind::Open(slot), path.clone(), label, ctx, move || {
+        ) + &letter.suffix();
+        let kind = Kind::Open(letter.slot());
+        Self::run(kind, path.clone(), label, ctx, move || {
             let Opened { origin, path, log } = open_file(path)?;
             Ok(Done::Opened {
                 origin,
@@ -156,7 +119,7 @@ impl Job {
             "Indexing {}, then {}{}",
             sized(&file_name(&a), size(&a)),
             sized(&file_name(&b), size(&b)),
-            Slot::B.suffix()
+            Letter::B.suffix()
         );
         Self::run(Kind::Open(Slot::A), a.clone(), label, ctx, move || {
             let Opened { origin, path, log } = open_file(a)?;
@@ -170,15 +133,15 @@ impl Job {
         })
     }
 
-    /// Model a log read into memory as `name`, as `slot`: one the browser
+    /// Model a log read into memory as `name`, as `letter`: one the browser
     /// read, or a test's. It comes back with no path, since the browser
     /// has none to open again; the name stands for one in an error.
     #[cfg(any(target_arch = "wasm32", test))]
     #[must_use]
-    pub fn open_bytes(name: String, bytes: Vec<u8>, slot: Slot, ctx: egui::Context) -> Self {
-        let label = indexing_label(&name, Some(bytes.len() as u64)) + slot.suffix();
+    pub fn open_bytes(name: String, bytes: Vec<u8>, letter: Letter, ctx: egui::Context) -> Self {
+        let label = indexing_label(&name, Some(bytes.len() as u64)) + &letter.suffix();
         Self::run(
-            Kind::Open(slot),
+            Kind::Open(letter.slot()),
             PathBuf::from(&name),
             label,
             ctx,
@@ -464,7 +427,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("flight.bin");
         std::fs::write(&path, crate::model::testlog::bytes()).unwrap();
-        let mut job = Job::open(path.clone(), Slot::A, egui::Context::default());
+        let mut job = Job::open(path.clone(), Letter::A, egui::Context::default());
         assert_eq!(job.kind, Kind::Open(Slot::A));
         let kb = std::fs::metadata(&path).unwrap().len() as f64 / 1e6;
         assert_eq!(job.label, format!("Indexing flight.bin ({kb:.1} MB)"));
@@ -481,18 +444,10 @@ mod tests {
         assert_eq!(log.name, "flight.bin");
         assert_eq!(log.type_named("ATT").unwrap().count, 4);
 
-        // as B, the job says so while it runs
-        let job = Job::open(path, Slot::B, egui::Context::default());
-        assert_eq!(job.kind, Kind::Open(Slot::B));
-        assert_eq!(job.label, format!("Indexing flight.bin ({kb:.1} MB) as B"));
-    }
-
-    #[test]
-    fn a_slot_names_b_and_leaves_a_plain() {
-        assert_eq!(Slot::A.suffix(), "");
-        assert_eq!(Slot::B.suffix(), " as B");
-        assert_eq!(Slot::A.error("a.bin: gone"), "a.bin: gone");
-        assert_eq!(Slot::B.error("b.bin: gone"), "B: b.bin: gone");
+        // beside A, the job says as what while it runs
+        let job = Job::open(path, Letter::of_other(1), egui::Context::default());
+        assert_eq!(job.kind, Kind::Open(Slot::Other));
+        assert_eq!(job.label, format!("Indexing flight.bin ({kb:.1} MB) as C"));
     }
 
     #[test]
@@ -582,7 +537,7 @@ mod tests {
     #[test]
     fn a_missing_file_is_an_error_with_its_path() {
         let path = PathBuf::from("no-such-folder/no-such-log.bin");
-        let mut job = Job::open(path.clone(), Slot::A, egui::Context::default());
+        let mut job = Job::open(path.clone(), Letter::A, egui::Context::default());
         assert_eq!(job.label, "Indexing no-such-log.bin", "no size to show");
         let err = wait(&mut job).unwrap_err();
         assert!(err.starts_with(&path.display().to_string()), "{err}");
@@ -593,7 +548,7 @@ mod tests {
         wait(&mut Job::open_bytes(
             name.into(),
             bytes.to_vec(),
-            Slot::A,
+            Letter::A,
             egui::Context::default(),
         ))
     }
@@ -630,7 +585,7 @@ mod tests {
             // a file on disk, the same, with no folder in the way
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
-            let mut job = Job::open(path, Slot::A, egui::Context::default());
+            let mut job = Job::open(path, Letter::A, egui::Context::default());
             assert_eq!(wait(&mut job).unwrap_err(), says);
         }
     }

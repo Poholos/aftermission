@@ -1,7 +1,8 @@
 //! The log's parameters: the dump at boot and the changes after it, read
 //! from the `PARM` records, and the table that lists them with the
-//! history of each one that changed. While a second log, B, is open, the
-//! table shows B's values beside A's and can narrow to what differs.
+//! history of each one that changed. While another log is compared with
+//! it, the table shows that log's values beside A's and can narrow to what
+//! differs. It is called B here, whichever letter it goes by on screen.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
@@ -12,7 +13,9 @@ use dflog::time::TimeBase;
 use egui_extras::{Column, TableBuilder};
 
 use crate::filter::Filter;
+use crate::letter::Letter;
 use crate::model::{LoadedLog, time_of};
+use crate::others::Compared;
 use crate::settings::Settings;
 use crate::timefmt;
 
@@ -335,8 +338,8 @@ struct Counts {
 struct Clocks {
     a: Option<TimeBase>,
     b: Option<TimeBase>,
-    /// Whether B is open, and the table has its columns.
-    with_b: bool,
+    /// What B is called, while it is open and the table has its columns.
+    letter: Option<Letter>,
 }
 
 impl ParamsPanel {
@@ -356,17 +359,18 @@ impl ParamsPanel {
         self.open.clear();
     }
 
-    /// The table of `log`'s parameters, and of `b`'s beside them while B
-    /// is open, with the toggles and the filter above it. A click on a
-    /// parameter of A with changes unfolds its history; the time of a
-    /// clicked change is returned, to seek to.
+    /// The table of `log`'s parameters, and those of `compared` beside
+    /// them while B is open, with the toggles and the filter above it. A
+    /// click on a parameter of A with changes unfolds its history; the time
+    /// of a clicked change is returned, to seek to.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         log: &LoadedLog,
-        b: Option<&LoadedLog>,
+        compared: Option<Compared<'_>>,
         settings: &Settings,
     ) -> Option<f64> {
+        let b = compared.map(|b| b.log);
         let before = self.narrowing();
         let (mut rows, counts) = self.rows(log, b);
         crate::app::toolbar(ui, |ui| {
@@ -429,7 +433,7 @@ impl ParamsPanel {
         let clocks = Clocks {
             a: log.wall_clock(settings.time_axis),
             b: b.and_then(|b| b.wall_clock(settings.time_axis)),
-            with_b: b.is_some(),
+            letter: compared.map(|b| b.letter),
         };
         let (seek, toggled) = table(ui, &rows, clocks);
         if let Some(name) = toggled
@@ -512,9 +516,10 @@ fn has_defaults(log: &LoadedLog, b: Option<&LoadedLog>) -> bool {
 /// clicked change, and the name of a clicked parameter with changes, to
 /// fold or unfold. Each layout has its own id, so each keeps its widths.
 fn table(ui: &mut egui::Ui, rows: &[Row<'_>], clocks: Clocks) -> (Option<f64>, Option<String>) {
-    let two = clocks.with_b;
+    let two = clocks.letter.is_some();
+    let letter = clocks.letter.map_or_default(|letter| letter.to_string());
     let (id, titles): (&str, &[&str]) = if two {
-        ("params_ab", &["Name", "A", "B", "Default", "Changes"])
+        ("params_ab", &["Name", "A", &letter, "Default", "Changes"])
     } else {
         ("params", &["Name", "Value", "Default", "Changes"])
     };
@@ -578,8 +583,7 @@ fn table(ui: &mut egui::Ui, rows: &[Row<'_>], clocks: Clocks) -> (Option<f64>, O
                     });
                     let mut response = row.response();
                     // told only while hovered: most rows never are
-                    if two
-                        && response.hovered()
+                    if response.hovered()
                         && let Some(note) = note(&pair, clocks)
                     {
                         response = response.on_hover_text(note);
@@ -651,8 +655,9 @@ const STORY_CHANGES: usize = 4;
 /// flights, for a name that differs or changed, marked when only their
 /// values at boot differ; B's default where it is not A's; and whether
 /// the value is one the autopilot learns. None when there is nothing to
-/// add to the row.
+/// add to the row, and without B.
 fn note(pair: &Pair<'_>, clocks: Clocks) -> Option<String> {
+    let letter = clocks.letter?;
     let mut lines = Vec::new();
     if let (Some(a), Some(b)) = (pair.a, pair.b) {
         if pair.differs() || pair.changed() {
@@ -662,13 +667,13 @@ fn note(pair: &Pair<'_>, clocks: Clocks) -> Option<String> {
                 ""
             };
             lines.push(format!(
-                "{lead}A {}; B {}",
+                "{lead}A {}; {letter} {}",
                 story(a, clocks.a),
                 story(b, clocks.b)
             ));
         }
         if let Some(default) = b.default.filter(|&d| Some(d) != a.default) {
-            lines.push(format!("B's default {}", value_text(default)));
+            lines.push(format!("{letter}'s default {}", value_text(default)));
         }
     }
     if is_learned(pair.name) {
@@ -1217,16 +1222,21 @@ mod tests {
         let clocks = Clocks {
             a: None,
             b: None,
-            with_b: true,
+            letter: Some(Letter::B),
         };
         assert_eq!(
             note(&pairs[1], clocks).as_deref(),
             Some("Apart at boot: A 800 at boot, 1000 from 4:10; B 1000")
         );
+        // by the letter it goes by
+        let as_c = Clocks {
+            letter: Some(Letter::of_other(1)),
+            ..clocks
+        };
         assert_eq!(
-            note(&pairs[0], clocks).as_deref(),
+            note(&pairs[0], as_c).as_deref(),
             Some(
-                "A 0.42; B 0.44\nB's default 0.3\n\
+                "A 0.42; C 0.44\nC's default 0.3\n\
                  Learned: the autopilot sets it by itself from flight to flight"
             )
         );
@@ -1239,7 +1249,7 @@ mod tests {
         let utc = Clocks {
             a: Some(base(1_778_769_000_000)),
             b: Some(base(1_778_776_200_000)),
-            with_b: true,
+            letter: Some(Letter::B),
         };
         let a_story = &a[1];
         let mut b_story = b[1].clone();

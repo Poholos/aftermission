@@ -1,10 +1,12 @@
 //! The side panel: the log's summary and its message types, each
 //! unfolding to its fields, or to its instances and their fields, with a
-//! checkbox per numeric field that puts the series on the plot. While a
-//! second log, B, is open, what B logs and A does not is listed under
-//! A's types, to plot from B.
+//! checkbox per numeric field that puts the series on the plot. While
+//! another log is compared with it, what that log logs and A does not is
+//! listed under A's types, to plot from it. It is called B here, whichever
+//! letter it goes by on screen.
 
 use crate::filter::Filter;
+use crate::letter::Letter;
 use crate::model::{LoadedLog, MessageType, SeriesKey};
 use crate::plot::PlotPanel;
 use crate::settings::{Settings, TimeAxis};
@@ -103,14 +105,15 @@ pub fn types(
     shown
 }
 
-/// What only B logs, under A's types: a header, "Only in B (N)", closed
-/// by default, N the types it shows, and inside each type laid out as
-/// A's are, its name weaker, with a checkbox per field that plots it from
-/// B. `filter` matches type names and field names and `open` forces the
-/// headers, as in [`types`]. Returns how many types it shows.
+/// What only B logs, under A's types: a header, "Only in B (N)" by B's
+/// `letter`, closed by default, N the types it shows, and inside each type
+/// laid out as A's are, its name weaker, with a checkbox per field that
+/// plots it from B. `filter` matches type names and field names and `open`
+/// forces the headers, as in [`types`]. Returns how many types it shows.
 pub fn b_types(
     ui: &mut egui::Ui,
     only: &[OnlyType],
+    letter: Letter,
     plot: &mut PlotPanel,
     filter: &Filter,
     open: Option<bool>,
@@ -129,7 +132,7 @@ pub fn b_types(
     if shown.is_empty() {
         return 0;
     }
-    egui::CollapsingHeader::new(format!("Only in B ({})", shown.len()))
+    egui::CollapsingHeader::new(format!("Only in {letter} ({})", shown.len()))
         .id_salt("only_in_b")
         .default_open(false)
         .open(open)

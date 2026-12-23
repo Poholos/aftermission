@@ -473,6 +473,24 @@ impl LoadedLog {
             .map(|base| base.gps_start_unix_ms - base.ms_offset)
     }
 
+    /// The vehicle's `MAVLink` system ID, which tells the logs of several
+    /// vehicles apart: the last value of `MAV_SYSID`, or of the name it had
+    /// before firmware 4.7. None for a log without either, or whose value
+    /// is no ID.
+    #[must_use]
+    pub fn sysid(&self) -> Option<u8> {
+        ["MAV_SYSID", "SYSID_THISMAV"].iter().find_map(|name| {
+            let at = self
+                .params
+                .binary_search_by(|param| param.name.as_str().cmp(name))
+                .ok()?;
+            let value = self.params[at].last();
+            // 0 is a broadcast, not a vehicle's
+            let is_id = value.fract() == 0.0 && (1.0..=255.0).contains(&value);
+            is_id.then_some(value as u8)
+        })
+    }
+
     /// Seconds from the first record's time to the last one's; None for a
     /// log without a timed record.
     #[must_use]
@@ -1052,6 +1070,28 @@ pub(crate) mod testlog {
                 .unwrap();
             w.record("IMU", &[Value::U64(t), Value::U64(0), Value::F64(0.75)])
                 .unwrap();
+        }
+        w.into_bytes()
+    }
+
+    /// A log of a vehicle that says its ID in the parameter `name`: `ATT`
+    /// with a roll at 1 s and 2 s, and the parameter at boot.
+    pub fn vehicle_bytes(name: &str, id: f64) -> Vec<u8> {
+        let mut w = LogWriter::new();
+        w.define(1, "PARM", "QNf", &["TimeUS", "Name", "Value"])
+            .unwrap();
+        w.define(6, "ATT", "Qc", &["TimeUS", "Roll"]).unwrap();
+        w.record(
+            "PARM",
+            &[
+                Value::U64(1_000_000),
+                Value::Str(name.into()),
+                Value::F64(id),
+            ],
+        )
+        .unwrap();
+        for t in [1_000_000, 2_000_000] {
+            w.record("ATT", &[Value::U64(t), Value::F64(1.0)]).unwrap();
         }
         w.into_bytes()
     }
@@ -1798,6 +1838,21 @@ mod tests {
         };
         assert_eq!(key_in(&three, &note), None);
         assert_eq!(key_in(&two, &note), None, "no VIBE in A");
+    }
+
+    #[test]
+    fn the_system_id_is_read_under_its_name_now_and_the_one_before() {
+        let sysid = |name: &str, value: f64| {
+            let bytes = testlog::vehicle_bytes(name, value);
+            LoadedLog::build(dflog::Log::from_bytes(&bytes), "x.bin".into()).sysid()
+        };
+        assert_eq!(sysid("MAV_SYSID", 3.0), Some(3));
+        assert_eq!(sysid("SYSID_THISMAV", 255.0), Some(255));
+        assert_eq!(sysid("SYSID_MYGCS", 255.0), None);
+        // not what a vehicle may be called
+        for value in [0.0, 256.0, 2.5, -1.0, f64::NAN] {
+            assert_eq!(sysid("MAV_SYSID", value), None, "{value}");
+        }
     }
 
     #[test]

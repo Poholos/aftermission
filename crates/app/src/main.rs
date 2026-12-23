@@ -15,9 +15,11 @@ mod demo;
 mod download;
 mod events;
 mod filter;
+mod letter;
 mod map;
 mod model;
 mod modes;
+mod others;
 mod paramfile;
 mod params;
 #[cfg(feature = "parquet")]

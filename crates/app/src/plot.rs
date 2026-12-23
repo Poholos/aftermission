@@ -1,8 +1,10 @@
 //! The plot: the chosen series against time, each on the left or the right
 //! axis, over the flight mode bands, with a readout of every series at the
-//! cursor, and the playhead that playback and every seek move. While a
-//! second log, B, is open, every series draws B's samples of the field
-//! too, lighter and moved onto A's clock, and the readout reads both.
+//! cursor, and the playhead that playback and every seek move. While
+//! another log is compared with the one under review, A, every series
+//! draws that log's samples of the field too, lighter and moved onto A's
+//! clock, and the readout reads both. It is called B here, whichever
+//! letter it goes by on screen.
 
 use std::fmt::Write as _;
 use std::hash::Hash;
@@ -15,6 +17,7 @@ use egui_plot::{
     PlotItem, PlotItemBase, PlotMemory, PlotPoint, PlotPoints, PlotTransform, Span,
 };
 
+use crate::letter::Letter;
 use crate::model::{
     LoadedLog, ModeChange, Series, SeriesKey, extent, key_in, nearest_index, nearest_within,
 };
@@ -64,7 +67,7 @@ pub struct Selected {
     /// The field's unit in B.
     unit_b: Option<String>,
     /// Where B's samples are those of another instance, which stands for
-    /// A's: `B's GPS[0].Spd`.
+    /// A's: that instance's name, `GPS[0].Spd`.
     b_note: Option<String>,
     /// The key A's side was read by, which the side panel ticks: the
     /// series' own, or after a swap that of the instance standing for it
@@ -87,6 +90,21 @@ pub struct Selected {
     summary: Summary,
     /// The blocks of `data_b`, built with it.
     summary_b: Option<Summary>,
+    /// A's line in the legend, and B's.
+    legend_a: LegendLine,
+    legend_b: LegendLine,
+}
+
+/// What the legend last said of one of a series' lines. The plot forgets
+/// that a line is hidden as soon as a frame does not draw it, as when the
+/// log compared next lacks the field, so the series remembers it for the
+/// next log that has it.
+#[derive(Debug, Default, Clone, Copy)]
+struct LegendLine {
+    hidden: bool,
+    /// The last frame drew it, so the plot's memory tells whether it is
+    /// hidden.
+    drawn: bool,
 }
 
 impl Selected {
@@ -111,11 +129,14 @@ impl Selected {
             thinned: None,
             thinned_b: None,
             summary_b: None,
+            legend_a: LegendLine::default(),
+            legend_b: LegendLine::default(),
         }
     }
 
     /// Whether A lacks the field, and the series stands for B's side
-    /// alone, which it goes with.
+    /// alone, which it goes with. B's side is missing too while the log
+    /// picked to compare with A lacks the field as well.
     fn only_b(&self) -> bool {
         self.a_key.is_none()
     }
@@ -146,7 +167,7 @@ impl Selected {
             return;
         };
         if key.instance != self.key.instance {
-            self.b_note = Some(format!("B's {}", key.label()));
+            self.b_note = Some(key.label());
         }
         self.unit_b = unit(b, &key);
         self.extent_b = extent(data.ys.iter().copied());
@@ -158,6 +179,15 @@ impl Selected {
             self.title = title(b, &key);
         }
         self.b_key = Some(key);
+    }
+
+    /// The id of A's line and of B's, each with whether there is one to
+    /// draw and what the legend last said of it.
+    fn lines(&self) -> [(ItemId, bool, LegendLine); 2] {
+        [
+            (line_id(&self.key), !self.only_b(), self.legend_a),
+            (line_id_b(&self.key), self.data_b.is_some(), self.legend_b),
+        ]
     }
 
     /// Find B's extent over its samples within `window`, on B's clock,
@@ -200,22 +230,27 @@ impl Selected {
         matches!((&self.unit, &self.unit_b), (Some(a), Some(b)) if kind(a) != kind(b))
     }
 
-    /// What the chip says on hover while B is open: that B lacks the
-    /// field, which instance of B's stands for A's, and a unit of B's that
-    /// is not A's, against which no difference is read.
-    fn b_hover(&self) -> Option<String> {
-        if self.only_b() {
-            return Some("not in A".to_string());
-        }
-        if self.data_b.is_none() {
-            return Some("not in B".to_string());
+    /// What the chip says on hover while B is open, called `letter`: that
+    /// A, B or neither has the field, which instance of B's stands for A's,
+    /// and a unit of B's that is not A's, against which no difference is
+    /// read.
+    fn b_hover(&self, letter: Letter) -> Option<String> {
+        match (self.only_b(), self.data_b.is_none()) {
+            (true, true) => return Some(format!("not in A or {letter}")),
+            (true, false) => return Some("not in A".to_string()),
+            (false, true) => return Some(format!("not in {letter}")),
+            (false, false) => {}
         }
         let unit = self
             .unit_b
             .as_deref()
             .filter(|_| self.units_differ())
-            .map(|unit| format!("B logs it in {unit}: no \u{394} is read"));
-        match (self.b_note.clone(), unit) {
+            .map(|unit| format!("{letter} logs it in {unit}: no \u{394} is read"));
+        let note = self
+            .b_note
+            .as_ref()
+            .map(|note| format!("{letter}'s {note}"));
+        match (note, unit) {
             (Some(note), Some(unit)) => Some(format!("{note}; {unit}")),
             (note, unit) => note.or(unit),
         }
@@ -255,12 +290,13 @@ pub struct Readout {
     pub difference: Option<f64>,
 }
 
-/// Log B as the plot holds it: the log, and the seconds that move its
-/// times onto A's clock.
+/// Log B as the plot holds it: the log, the seconds that move its times
+/// onto A's clock, and what it is called on screen.
 #[derive(Debug)]
-struct PlotB {
-    log: Arc<LoadedLog>,
-    offset: f64,
+pub struct PlotB {
+    pub log: Arc<LoadedLog>,
+    pub offset: f64,
+    pub letter: Letter,
 }
 
 /// Who picked the series on the plot.
@@ -324,7 +360,8 @@ pub struct PlotPanel {
     /// A seek the events list has yet to bring into view: it may be on
     /// the other tab, or filtered empty, when the seek is made.
     follow: bool,
-    /// Log B while it is open, set through [`Self::set_b`].
+    /// Log B while it is open, set through [`Self::set_b`] and
+    /// [`Self::pick_b`].
     b: Option<PlotB>,
     /// B changed: the lines hidden for the B before are shown again on
     /// the next frame, where the plot's memory is.
@@ -520,42 +557,79 @@ impl PlotPanel {
         };
     }
 
-    /// Open log B beside A, moved onto A's clock by `offset` seconds, or
-    /// close it with None: B's side of every series is taken when the log
-    /// changes, and the readout reads again, so a new offset shows at once.
-    pub fn set_b(&mut self, b: Option<(Arc<LoadedLog>, f64)>) {
+    /// Compare `b` with A, or nothing with None: B's side of every series
+    /// is taken when the log changes, and the readout reads again, so a new
+    /// offset shows at once. Another log here has just opened, or is what
+    /// a close left, and the pair is set up afresh: B's lines all show, and
+    /// a series neither log has goes. For one the person flips to, see
+    /// [`Self::pick_b`].
+    pub fn set_b(&mut self, b: Option<PlotB>) {
         let same = match (&self.b, &b) {
-            (Some(old), Some((log, _))) => Arc::ptr_eq(&old.log, log),
+            (Some(old), Some(new)) => Arc::ptr_eq(&old.log, &new.log),
             (old, new) => old.is_none() && new.is_none(),
         };
-        self.b = b.map(|(log, offset)| PlotB { log, offset });
+        self.b = b;
         if !same {
-            let b = self.b.as_ref().map(|b| &*b.log);
-            for s in &mut self.selected {
-                s.extract_b(b);
-            }
-            // a series A lacks, kept by a swap for B's side, goes with it
+            self.extract_b_sides();
             self.selected.retain(|s| !s.only_b() || s.data_b.is_some());
-            // B's lines keep their ids from one B to the next, and a pair
-            // is set up afresh
+            // B's lines keep their ids from one B to the next
             self.show_b_lines = true;
+            for s in &mut self.selected {
+                s.legend_b = LegendLine::default();
+            }
             let shown: Vec<ItemId> = self.selected.iter().map(|s| line_id_b(&s.key)).collect();
             self.hidden.retain(|id| !shown.contains(id));
         }
         self.refresh_readout();
     }
 
+    /// Compare `b`, open already, with A in place of the log before it,
+    /// and leave the plot as it is set up: a line hidden through the legend
+    /// stays hidden, and a series only the log before had stays, empty,
+    /// until a log that has it is compared again.
+    pub fn pick_b(&mut self, b: PlotB) {
+        self.b = Some(b);
+        self.extract_b_sides();
+        self.hide_remembered();
+        self.refresh_readout();
+    }
+
+    /// Take B's side of every series from the B that is open now.
+    fn extract_b_sides(&mut self) {
+        let b = self.b.as_ref().map(|b| &*b.log);
+        for s in &mut self.selected {
+            s.extract_b(b);
+        }
+    }
+
+    /// Hide the lines that came back to a series and were hidden when last
+    /// drawn, so the readout leaves them out before the next frame puts
+    /// them back into the plot's memory.
+    fn hide_remembered(&mut self) {
+        for s in &self.selected {
+            for (id, _, legend) in s.lines().into_iter().filter(|(_, has, _)| *has) {
+                if legend.hidden && !self.hidden.contains(&id) {
+                    self.hidden.push(id);
+                }
+            }
+        }
+        // sorted, so the same set always compares equal
+        self.hidden.sort_unstable_by_key(|id| id.value());
+    }
+
     /// Swap A and B under the series, as the pair's Swap does: `a` is
-    /// the new A, and `b`, moved onto its clock by `offset`, the new B.
+    /// the new A, and `b`, moved onto its clock by its offset, the new B.
     /// Every series stays, A's side taken from `a`, or none where `a`
     /// lacks the field, so that a second swap brings back what the first
-    /// took. The lines hidden through the legend swap sides, and the
-    /// playhead, the cursor and a zoomed view move by `offset` onto the
-    /// new A's clock, where the same moment is, the playhead kept within
-    /// the new A's range, and a zoomed view then panned onto it. Default
-    /// picks are the person's from here on: they have compared two logs on
-    /// them, and one of the two may be their own.
-    pub fn swap(&mut self, a: &LoadedLog, b: Arc<LoadedLog>, offset: f64) {
+    /// took; one neither has, which another open log may, stays too. The
+    /// lines hidden through the legend swap sides, and the playhead, the
+    /// cursor and a zoomed view move by the offset onto the new A's clock,
+    /// where the same moment is, the playhead kept within the new A's
+    /// range, and a zoomed view then panned onto it. Default picks are the
+    /// person's from here on: they have compared two logs on them, and one
+    /// of the two may be their own.
+    pub fn swap(&mut self, a: &LoadedLog, b: PlotB) {
+        let offset = b.offset;
         self.picked_by = PickedBy::Person;
         for s in &mut self.selected {
             // A's side found as B's is, so the instance B drew a moment
@@ -570,15 +644,13 @@ impl PlotPanel {
                 s.unit = None;
                 s.a_key = None;
             }
-            s.extract_b(Some(&b));
+            s.extract_b(Some(&b.log));
+            std::mem::swap(&mut s.legend_a, &mut s.legend_b);
         }
-        self.selected.retain(|s| !s.only_b() || s.data_b.is_some());
-        self.b = Some(PlotB { log: b, offset });
+        self.b = Some(b);
         // the readout reads the swapped sides until the next frame reads
         // the plot's memory, swapped the same way then
-        let mut hidden: Vec<ItemId> = self.hidden.iter().map(|id| self.other_side(*id)).collect();
-        hidden.sort_unstable_by_key(|id| id.value());
-        self.hidden = hidden;
+        self.hidden = self.hidden.iter().map(|id| self.other_side(*id)).collect();
         let range = a.time_range();
         let held = |time: f64| match &range {
             Some(range) => time.clamp(*range.start(), *range.end()),
@@ -778,6 +850,7 @@ impl PlotPanel {
             range: &range,
             width: transform.frame().width(),
             b_offset,
+            letter: self.b_letter(),
             within_range,
         };
         self.selected
@@ -824,20 +897,21 @@ impl PlotPanel {
             ui.weak(empty_hint);
             return;
         }
-        let b_open = self.b.is_some();
+        let b = self.b.as_ref().map(|b| b.letter);
         let dark = ui.visuals().dark_mode;
         let mut remove = None;
         ui.horizontal_wrapped(|ui| {
             for (index, s) in self.selected.iter_mut().enumerate() {
                 ui.colored_label(line_color(s.color, dark), "\u{25A0}");
                 // a series for B's side alone is marked as B's, weaker,
-                // so it does not read as one of A's
-                let name = if s.only_b() {
-                    ui.weak(format!("B {}", s.title))
-                } else {
-                    ui.label(&s.title)
+                // so it does not read as one of A's; one neither log has
+                // is weaker too, and marked as no one's
+                let name = match b.filter(|_| s.data_b.is_some()) {
+                    Some(letter) if s.only_b() => ui.weak(format!("{letter} {}", s.title)),
+                    _ if s.only_b() => ui.weak(&s.title),
+                    _ => ui.label(&s.title),
                 };
-                if b_open && let Some(text) = s.b_hover() {
+                if let Some(text) = b.and_then(|letter| s.b_hover(letter)) {
                     name.on_hover_text(text);
                 }
                 let axis = match s.axis {
@@ -889,6 +963,7 @@ impl PlotPanel {
         let plot = new_plot(log, settings, map, height, playing, reset)
             .grid_color(ui.visuals().weak_text_color());
 
+        let letter = self.b_letter();
         let selected = &mut self.selected;
         let hidden = &self.hidden;
         let (playhead, cursor, last_hover) = (self.playhead, self.cursor, self.hover);
@@ -962,6 +1037,7 @@ impl PlotPanel {
                 range: &x_range,
                 width,
                 b_offset,
+                letter,
                 within_range,
             };
             let misses = lines.draw_all(plot_ui, selected, hidden);
@@ -1067,6 +1143,11 @@ impl PlotPanel {
         }
     }
 
+    /// What B is called; with none open, nothing asks.
+    fn b_letter(&self) -> Letter {
+        self.b.as_ref().map_or(Letter::B, |b| b.letter)
+    }
+
     /// B, while it is open and logs mode changes to name.
     fn b_modes(&self) -> Option<&PlotB> {
         self.b.as_ref().filter(|b| !b.log.modes.is_empty())
@@ -1086,26 +1167,37 @@ impl PlotPanel {
         mode_labels(ui, &b.log, b.offset, transform, lane_b, true);
     }
 
-    /// Take the series hidden through the legend from the plot's memory,
-    /// to leave them out of the readout too. On a `reset` frame the plot
-    /// rebuilds its memory with nothing hidden, so the stored set no
-    /// longer holds. The id of a line no longer drawn, as of a series
-    /// taken off while hidden, is dropped from the memory: the plot drops
-    /// them only while its legend has an entry, and kept, it would hide
-    /// the line again when the series comes back.
+    /// Take the lines hidden through the legend from the plot's memory, to
+    /// leave them out of the readout too, and give it back those of a line
+    /// the frame before did not draw and this one does; see
+    /// [`LegendLine`]. On a `reset` frame the plot rebuilds its memory with
+    /// nothing hidden, so what was hidden no longer holds. The id of a line
+    /// not drawn, as of a series taken off while hidden, is dropped from
+    /// the memory: the plot drops them only while its legend has an entry,
+    /// and kept, it would hide the line again when the series comes back.
     fn sync_hidden(&mut self, ctx: &egui::Context, reset: bool) {
         let id = Id::unique(PLOT_ID);
+        let memory = PlotMemory::load(ctx, id).filter(|_| !reset);
         let mut hidden = Vec::new();
-        if !reset && let Some(mut memory) = PlotMemory::load(ctx, id) {
-            let lines: Vec<ItemId> = self
-                .selected
-                .iter()
-                .flat_map(|s| [line_id(&s.key), line_id_b(&s.key)])
-                .collect();
-            let before = memory.hidden_items.len();
-            memory.hidden_items.retain(|id| lines.contains(id));
-            hidden = memory.hidden_items.iter().copied().collect();
-            if hidden.len() != before {
+        for s in &mut self.selected {
+            let lines = s.lines();
+            for ((id, has, _), legend) in lines.into_iter().zip([&mut s.legend_a, &mut s.legend_b])
+            {
+                let in_memory = memory
+                    .as_ref()
+                    .is_some_and(|memory| memory.hidden_items.contains(&id));
+                let remembered = legend.hidden && !legend.drawn && !reset;
+                legend.hidden = in_memory || remembered;
+                legend.drawn = has;
+                if has && legend.hidden {
+                    hidden.push(id);
+                }
+            }
+        }
+        if let Some(mut memory) = memory {
+            let held = &memory.hidden_items;
+            if held.len() != hidden.len() || !hidden.iter().all(|id| held.contains(id)) {
+                memory.hidden_items = hidden.iter().copied().collect();
                 memory.store(ctx, id);
             }
         }
@@ -1130,19 +1222,20 @@ impl PlotPanel {
                 return;
             };
             ui.monospace(timefmt::stamp(log.wall_clock(settings.time_axis), cursor));
-            let b_at = self.b.as_ref().map(|b| cursor - b.offset);
+            let b = self.b.as_ref().map(|b| (b.letter, cursor - b.offset));
             for r in &self.readout {
                 ui.colored_label(line_color(r.color, ui.visuals().dark_mode), "\u{25A0}");
-                ui.label(readout_text(r, cursor, b_at));
+                ui.label(readout_text(r, cursor, b));
             }
         });
     }
 }
 
 /// What the readout says for one series at `cursor`: `ATT.Roll (deg) =
-/// 3.21`, and while B is open, read at `b_at` on B's clock, `B 2.87  Δ
-/// +0.34`, each side noting how far off its sample lies.
-fn readout_text(r: &Readout, cursor: f64, b_at: Option<f64>) -> String {
+/// 3.21`, and while B is open, called by its letter and read at the time
+/// given with it, on B's clock, `B 2.87  Δ +0.34`, each side noting how far
+/// off its sample lies.
+fn readout_text(r: &Readout, cursor: f64, b: Option<(Letter, f64)>) -> String {
     let side = |sample: Option<(f64, f64)>, at: f64| match sample {
         Some((time, value)) => format!(
             "{}{}",
@@ -1152,7 +1245,7 @@ fn readout_text(r: &Readout, cursor: f64, b_at: Option<f64>) -> String {
         None => DASH.to_string(),
     };
     let mut text = format!("{} = {}", r.title, side(r.a, cursor));
-    if let Some(b_at) = b_at {
+    if let Some((letter, b_at)) = b {
         let difference = r.difference.map_or_else(
             || DASH.to_string(),
             |d| {
@@ -1160,7 +1253,7 @@ fn readout_text(r: &Readout, cursor: f64, b_at: Option<f64>) -> String {
                 format!("{sign}{}", egui_plot::format_number(d, 4))
             },
         );
-        let _ = write!(text, "  B {}  \u{394} {difference}", side(r.b, b_at));
+        let _ = write!(text, "  {letter} {}  \u{394} {difference}", side(r.b, b_at));
     }
     text
 }
@@ -1177,6 +1270,8 @@ struct Lines<'a> {
     width: f32,
     /// B's offset onto A's clock, while B is open.
     b_offset: Option<f64>,
+    /// What the legend calls B.
+    letter: Letter,
     /// Whether B's line keeps within `range`, as it does while the bounds
     /// follow the data.
     within_range: bool,
@@ -1357,7 +1452,7 @@ impl Lines<'_> {
             let id = line_id_b(&s.key);
             plot_ui.line(
                 Line::new(
-                    format!("{} (B)", s.title),
+                    format!("{} ({})", s.title, self.letter),
                     PlotPoints::Borrowed(points(&s.thinned_b, id)),
                 )
                 .color(color.gamma_multiply(B_OPACITY))
@@ -2301,7 +2396,7 @@ mod tests {
             instance: None,
         };
         plot.toggle(roll.clone(), &log);
-        plot.set_b(Some((b_log(), 0.0)));
+        plot.set_b(Some(b_at(b_log(), 0.0)));
         plot.seek(1.0);
         assert!(plot.selected[0].data_b.is_some());
 
@@ -2959,7 +3054,7 @@ mod tests {
             harness
                 .state_mut()
                 .0
-                .set_b(Some((Arc::clone(&b_log), 0.05)));
+                .set_b(Some(b_at(Arc::clone(&b_log), 0.05)));
             harness.run();
             *transform(&harness).frame()
         };
@@ -2973,7 +3068,10 @@ mod tests {
             dflog::Log::from_bytes(&crate::model::testlog::b_bytes()),
             "b.bin".into(),
         ));
-        harness.state_mut().0.set_b(Some((b_without_modes, 0.0)));
+        harness
+            .state_mut()
+            .0
+            .set_b(Some(b_at(b_without_modes, 0.0)));
         harness.run();
         assert!((transform(&harness).frame().top() - frame.top()).abs() < 1.0);
     }
@@ -2985,7 +3083,7 @@ mod tests {
         let log = test_log();
         let settings = Settings::default();
         let mut harness = roll_plot(&log, &settings);
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         harness.run();
         let misses = harness.state().0.misses;
         assert!(misses >= 2, "both lines were thinned: {misses}");
@@ -3025,6 +3123,7 @@ mod tests {
                 range,
                 width,
                 b_offset: Some(offset),
+                letter: Letter::B,
                 within_range: within,
             }
         }
@@ -3100,13 +3199,14 @@ mod tests {
         let b = b_log();
         let mut plot = PlotPanel::default();
         plot.toggle(roll(), &log);
-        plot.set_b(Some((Arc::clone(&b), -8.0)));
+        plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
         let full = 0.0..=20.0;
         let lines = Lines {
             map: None,
             range: &full,
             width: 100.0,
             b_offset: Some(-8.0),
+            letter: Letter::B,
             within_range: true,
         };
         let kept = |plot: &PlotPanel| {
@@ -3115,10 +3215,10 @@ mod tests {
         };
         assert_eq!(lines.refresh(&mut plot.selected[0], &[]), 2);
         assert_eq!(kept(&plot), (true, true));
-        plot.set_b(Some((b_log(), -8.0)));
+        plot.set_b(Some(b_at(b_log(), -8.0)));
         assert_eq!(kept(&plot), (true, false), "a new B clears B's");
         lines.refresh(&mut plot.selected[0], &[]);
-        plot.swap(&b, Arc::new(test_log()), 8.0);
+        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
         assert_eq!(kept(&plot), (false, false), "a swap clears both");
         lines.refresh(&mut plot.selected[0], &[]);
         plot.reload(&log);
@@ -3155,7 +3255,7 @@ mod tests {
         let log = test_log();
         let settings = Settings::default();
         let mut harness = roll_plot(&log, &settings);
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         harness.run();
         let id = Id::unique(PLOT_ID);
         let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
@@ -3343,7 +3443,7 @@ mod tests {
         let s = &plot.selected[0];
         assert_eq!(s.summary.levels[0].len(), s.data.ys.len().div_ceil(16));
         assert!(s.summary_b.is_none());
-        plot.set_b(Some((b_log(), -8.0)));
+        plot.set_b(Some(b_at(b_log(), -8.0)));
         let s = &plot.selected[0];
         let b = s.data_b.as_ref().unwrap();
         assert_eq!(
@@ -3394,6 +3494,15 @@ mod tests {
         )
     }
 
+    /// `log` as B, moved onto A's clock by `offset`.
+    fn b_at(log: Arc<LoadedLog>, offset: f64) -> PlotB {
+        PlotB {
+            log,
+            offset,
+            letter: Letter::B,
+        }
+    }
+
     fn b_log() -> Arc<LoadedLog> {
         Arc::new(LoadedLog::build(
             dflog::Log::from_bytes(&crate::model::testlog::b_bytes()),
@@ -3418,7 +3527,7 @@ mod tests {
         assert!(plot.selected.iter().all(|s| s.data_b.is_none()), "no B yet");
 
         // B has the roll, no pitch, and its one IMU stands for A's first
-        plot.set_b(Some((Arc::clone(&b), -8.0)));
+        plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
         let sides: Vec<(bool, Option<&str>)> = plot
             .selected
             .iter()
@@ -3429,7 +3538,7 @@ mod tests {
             [
                 (true, None),
                 (false, None),
-                (true, Some("B's IMU.GyrX")),
+                (true, Some("IMU.GyrX")),
                 (false, None)
             ]
         );
@@ -3447,7 +3556,7 @@ mod tests {
         assert!(plot.readout[1].a.is_some() && plot.readout[1].b.is_none());
         // a new offset reads again at once, keeping the extracted sides
         let data = plot.selected[0].data_b.as_ref().unwrap().xs.as_ptr();
-        plot.set_b(Some((Arc::clone(&b), -7.9)));
+        plot.set_b(Some(b_at(Arc::clone(&b), -7.9)));
         assert_eq!(plot.readout[0].b, Some((10.0, 5.0)));
         assert_eq!(plot.selected[0].data_b.as_ref().unwrap().xs.as_ptr(), data);
 
@@ -3461,7 +3570,7 @@ mod tests {
         assert!(plot.selected.iter().all(|s| s.data_b.is_none()));
         assert!(plot.readout.iter().all(|r| r.b.is_none()));
         // a new A closes B
-        plot.set_b(Some((Arc::clone(&b), -8.0)));
+        plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
         plot.reload(&a);
         assert!(plot.b.is_none());
         assert!(plot.selected.iter().all(|s| s.data_b.is_none()));
@@ -3469,11 +3578,8 @@ mod tests {
         // the other way round: A logs the type as one instance, B as two
         let mut swapped = PlotPanel::default();
         swapped.toggle(key("IMU", "GyrX", None), &b);
-        swapped.set_b(Some((Arc::new(test_log()), 0.0)));
-        assert_eq!(
-            swapped.selected[0].b_note.as_deref(),
-            Some("B's IMU[0].GyrX")
-        );
+        swapped.set_b(Some(b_at(Arc::new(test_log()), 0.0)));
+        assert_eq!(swapped.selected[0].b_note.as_deref(), Some("IMU[0].GyrX"));
         assert_eq!(swapped.selected[0].data_b.as_ref().unwrap().ys[..1], [0.25]);
     }
 
@@ -3516,7 +3622,7 @@ mod tests {
             (Some((1.0, 20.0)), Some((1.0, 18.0)), Some(2.0))
         );
         assert_eq!(
-            readout_text(r, 1.0, Some(1.1)),
+            readout_text(r, 1.0, Some((Letter::B, 1.1))),
             "alt = 20  B 18 (-0.100 s)  \u{394} +2"
         );
         // outside a side's samples, that side is a dash, and so is the
@@ -3524,8 +3630,8 @@ mod tests {
         let r = &readout_at(&both, 2.5, &[], Some(0.6))[0];
         assert_eq!((r.a, r.b), (None, Some((2.0, 33.0))));
         assert_eq!(
-            readout_text(r, 2.5, Some(1.9)),
-            "alt = \u{2013}  B 33 (+0.100 s)  \u{394} \u{2013}"
+            readout_text(r, 2.5, Some((Letter::of_other(1), 1.9))),
+            "alt = \u{2013}  C 33 (+0.100 s)  \u{394} \u{2013}"
         );
         // a hidden line reads as a dash; with both hidden the row goes
         let key = both[0].key.clone();
@@ -3556,7 +3662,7 @@ mod tests {
         let mut alt = pair("alt", [10.0; 3], [900.0; 3], "m");
         alt.unit_b = Some("cm".into());
         assert_eq!(
-            alt.b_hover().as_deref(),
+            alt.b_hover(Letter::B).as_deref(),
             Some("B logs it in cm: no \u{394} is read")
         );
         let r = &readout_at(std::slice::from_ref(&alt), 1.0, &[], Some(0.0))[0];
@@ -3565,7 +3671,7 @@ mod tests {
             (Some((1.0, 10.0)), Some((1.0, 900.0)), None)
         );
         alt.unit_b = Some("m".into());
-        assert_eq!(alt.b_hover(), None);
+        assert_eq!(alt.b_hover(Letter::B), None);
         // a heading is degrees, as an angle is
         let mut yaw = [pair("yaw", [359.0; 3], [1.0; 3], "deg")];
         yaw[0].unit_b = Some("degheading".into());
@@ -3574,7 +3680,7 @@ mod tests {
             Some(-2.0)
         );
         alt.data_b = None;
-        assert_eq!(alt.b_hover().as_deref(), Some("not in B"));
+        assert_eq!(alt.b_hover(Letter::B).as_deref(), Some("not in B"));
         assert!((difference(10.0, 190.0, true) - 180.0).abs() < 1e-12);
     }
 
@@ -3608,12 +3714,12 @@ mod tests {
         plot.toggle(gyr(Some(0)), &a);
         plot.toggle(gyr(Some(1)), &a);
         // B's one IMU stands for A's first
-        plot.set_b(Some((Arc::clone(&b), -8.0)));
-        assert_eq!(plot.selected[0].b_note.as_deref(), Some("B's IMU.GyrX"));
+        plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
+        assert_eq!(plot.selected[0].b_note.as_deref(), Some("IMU.GyrX"));
 
         // swapped, that IMU is A's side of the first, under its own name,
         // and the second, which the new A lacks, is B's alone
-        plot.swap(&b, Arc::new(test_log()), 8.0);
+        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
         let sides: Vec<(String, bool, bool)> = plot
             .selected
             .iter()
@@ -3637,7 +3743,7 @@ mod tests {
         assert!(!plot.is_selected(&gyr(Some(0))) && !plot.is_selected(&gyr(Some(1))));
 
         // and back, as it was
-        plot.swap(&a, Arc::clone(&b), -8.0);
+        plot.swap(&a, b_at(Arc::clone(&b), -8.0));
         let titles: Vec<String> = plot.selected.iter().map(name).collect();
         assert_eq!(titles, ["IMU[0].GyrX", "IMU[1].GyrX"]);
         assert!(plot.selected.iter().all(|s| !s.only_b()));
@@ -3645,7 +3751,7 @@ mod tests {
 
         // swapped again, unticking the new A's field takes off the series
         // already there rather than adding a second
-        plot.swap(&b, Arc::new(test_log()), 8.0);
+        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
         plot.toggle(gyr(None), &b);
         let keys: Vec<&SeriesKey> = plot.selected.iter().map(|s| &s.key).collect();
         assert_eq!(keys, [&gyr(Some(1))]);
@@ -3670,7 +3776,7 @@ mod tests {
         assert!(plot.selected.is_empty());
 
         plot.toggle(roll(), &a);
-        plot.set_b(Some((Arc::clone(&extra), -10.0)));
+        plot.set_b(Some(b_at(Arc::clone(&extra), -10.0)));
         plot.toggle_b(gyr2.clone());
         assert_eq!(plot.selected.len(), 2);
         let s = &plot.selected[1];
@@ -3682,7 +3788,7 @@ mod tests {
         );
         assert_eq!(s.title, "IMU[2].GyrX (rad/s)");
         assert_eq!(s.color, PALETTE[1], "the next color");
-        assert_eq!(s.b_hover().as_deref(), Some("not in A"));
+        assert_eq!(s.b_hover(Letter::B).as_deref(), Some("not in A"));
         // ticked as B's, not A's, and never written as one of A's
         assert!(plot.is_selected_b(&gyr2) && !plot.is_selected(&gyr2));
         assert_eq!(plot.showing().count(), 1);
@@ -3743,10 +3849,10 @@ mod tests {
         plot.toggle(gyr(None), &one);
         // swapped with a log of two, then compared with one of none, and
         // swapped again: B's alone, keyed IMU, B's side read as IMU[0]
-        plot.set_b(Some((Arc::clone(&two), 0.0)));
-        plot.swap(&two, Arc::clone(&one), 0.0);
-        plot.set_b(Some((Arc::clone(&no_imu), 0.0)));
-        plot.swap(&no_imu, Arc::clone(&two), 0.0);
+        plot.set_b(Some(b_at(Arc::clone(&two), 0.0)));
+        plot.swap(&two, b_at(Arc::clone(&one), 0.0));
+        plot.set_b(Some(b_at(Arc::clone(&no_imu), 0.0)));
+        plot.swap(&no_imu, b_at(Arc::clone(&two), 0.0));
         let s = &plot.selected[0];
         assert!(s.only_b());
         assert_eq!(
@@ -3775,21 +3881,21 @@ mod tests {
             instance: None,
         };
         let mut plot = PlotPanel::default();
-        plot.set_b(Some((Arc::clone(&extra), 0.0)));
+        plot.set_b(Some(b_at(Arc::clone(&extra), 0.0)));
         plot.toggle_b(vibe.clone());
         // swapped, the field is the new A's, which A's tree ticks
-        plot.swap(&extra, Arc::new(test_log()), 0.0);
+        plot.swap(&extra, b_at(Arc::new(test_log()), 0.0));
         assert!(!plot.selected[0].only_b());
         assert!(plot.is_selected(&vibe) && !plot.is_selected_b(&vibe));
         // swapped back, B's alone again
-        plot.swap(&a, Arc::clone(&extra), 0.0);
+        plot.swap(&a, b_at(Arc::clone(&extra), 0.0));
         assert!(plot.selected[0].only_b() && plot.is_selected_b(&vibe));
         // Close B drops it
         plot.set_b(None);
         assert!(plot.selected.is_empty());
 
         // picked from B, then a new A that logs the field: A's
-        plot.set_b(Some((Arc::clone(&extra), 0.0)));
+        plot.set_b(Some(b_at(Arc::clone(&extra), 0.0)));
         plot.toggle_b(vibe.clone());
         let other = LoadedLog::build(
             dflog::Log::from_bytes(&crate::model::testlog::b_extra_bytes()),
@@ -3814,8 +3920,8 @@ mod tests {
         let mut plot = PlotPanel::default();
         plot.toggle(gyr(Some(0)), &a);
         plot.toggle(gyr(Some(1)), &a);
-        plot.set_b(Some((Arc::clone(&b), -8.0)));
-        plot.swap(&b, Arc::new(test_log()), 8.0);
+        plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
+        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
         assert!(plot.is_selected(&gyr(None)));
 
         // another log of one IMU opened as A: the series showing its IMU
@@ -3837,7 +3943,10 @@ mod tests {
         let settings = Settings::default();
         let mut harness = roll_plot(&log, &settings);
         let b = b_log();
-        harness.state_mut().0.set_b(Some((Arc::clone(&b), -8.0)));
+        harness
+            .state_mut()
+            .0
+            .set_b(Some(b_at(Arc::clone(&b), -8.0)));
         harness.run();
         // A's roll hidden, the view on 2 s to 3 s, the playhead at 2.1 s
         let id = Id::unique(PLOT_ID);
@@ -3850,7 +3959,10 @@ mod tests {
         assert_eq!(harness.state().0.hidden, [line_id(&roll())]);
 
         // B the new A, and the test log B, 8 s on on its clock
-        harness.state_mut().0.swap(&b, Arc::new(test_log()), 8.0);
+        harness
+            .state_mut()
+            .0
+            .swap(&b, b_at(Arc::new(test_log()), 8.0));
         assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
         harness.run();
         let memory = PlotMemory::load(&harness.ctx, id).unwrap();
@@ -3869,7 +3981,7 @@ mod tests {
         // A's end: the playhead is held at the end, and the view, moved
         // by the offset alone, pans onto it
         let end = *log.time_range().unwrap().end();
-        harness.state_mut().0.swap(&log, Arc::clone(&b), 30.0);
+        harness.state_mut().0.swap(&log, b_at(Arc::clone(&b), 30.0));
         harness.run();
         let playhead = harness.state().0.playhead.unwrap();
         assert!((playhead - end).abs() < 1e-9, "{playhead} at the end {end}");
@@ -3886,14 +3998,14 @@ mod tests {
         let end = *a.time_range().unwrap().end();
         let mut plot = PlotPanel::default();
         plot.toggle(roll(), &a);
-        plot.set_b(Some((Arc::clone(&b), 0.0)));
+        plot.set_b(Some(b_at(Arc::clone(&b), 0.0)));
         // within the new A's range, the view moves with the playhead
         plot.playhead = Some(1.0);
-        plot.swap(&a, Arc::clone(&b), 0.5);
+        plot.swap(&a, b_at(Arc::clone(&b), 0.5));
         assert_eq!((plot.playhead, plot.pending_seek), (Some(1.5), None));
         // held back to the new A's end, the view pans there
         plot.playhead = Some(end + 5.0);
-        plot.swap(&a, b, 0.0);
+        plot.swap(&a, b_at(b, 0.0));
         assert_eq!((plot.playhead, plot.pending_seek), (Some(end), Some(end)));
     }
 
@@ -3935,10 +4047,7 @@ mod tests {
         // later than A on A's clock, A's 0 s to 2 s are B's -1 s to 1 s
         let mut plot = PlotPanel {
             selected: both.into(),
-            b: Some(PlotB {
-                log: b_log(),
-                offset: 1.0,
-            }),
+            b: Some(b_at(b_log(), 1.0)),
             ..PlotPanel::default()
         };
         plot.fit_b_extents();
@@ -3973,16 +4082,16 @@ mod tests {
 
         // B lined up over A, with a sample past a gap far after A's end:
         // the view stays A's
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         harness.run();
         assert_eq!(transform(&harness).bounds().range_x(), alone);
         // and B flying two hours after A draws nothing in it
-        harness.state_mut().0.set_b(Some((b_log(), 7200.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), 7200.0)));
         harness.run();
         assert_eq!(transform(&harness).bounds().range_x(), alone);
 
         // B's entry in the legend hides B's line alone
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         harness.run();
         let frame = *transform(&harness).frame();
         let entry = harness
@@ -4003,7 +4112,7 @@ mod tests {
         let log = test_log();
         let settings = Settings::default();
         let mut harness = roll_plot(&log, &settings);
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         let id = Id::unique(PLOT_ID);
         let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
         memory.hidden_items.insert(line_id(&roll()));
@@ -4018,6 +4127,103 @@ mod tests {
     }
 
     #[test]
+    fn a_line_hidden_stays_hidden_through_a_log_without_its_field() {
+        let log = test_log();
+        let settings = Settings::default();
+        let mut harness = roll_plot(&log, &settings);
+        let c = |log: &Arc<LoadedLog>| PlotB {
+            letter: Letter::of_other(1),
+            ..b_at(Arc::clone(log), -8.0)
+        };
+        let first = b_log();
+        let mut w = dflog::write::LogWriter::new();
+        w.define(6, "BAT", "Qf", &["TimeUS", "Volt"]).unwrap();
+        w.record(
+            "BAT",
+            &[
+                dflog::access::Value::U64(1_000_000),
+                dflog::access::Value::F64(12.0),
+            ],
+        )
+        .unwrap();
+        let no_att = Arc::new(LoadedLog::build(
+            dflog::Log::from_bytes(&w.into_bytes()),
+            "none.bin".into(),
+        ));
+        harness.state_mut().0.set_b(Some(c(&first)));
+        harness.run();
+        let id = Id::unique(PLOT_ID);
+        let held = |harness: &egui_kittest::Harness<'_, _>| {
+            let memory = PlotMemory::load(&harness.ctx, id).unwrap();
+            memory.hidden_items.contains(&line_id_b(&roll()))
+        };
+        let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
+        memory.hidden_items.insert(line_id_b(&roll()));
+        memory.store(&harness.ctx, id);
+        harness.run();
+
+        // a log without the field draws no line to hide
+        harness.state_mut().0.pick_b(b_at(Arc::clone(&no_att), 0.0));
+        harness.run();
+        harness.run();
+        assert!(harness.state().0.hidden.is_empty() && !held(&harness));
+        // back: hidden at once in the readout, and in the legend
+        harness.state_mut().0.pick_b(c(&first));
+        assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
+        harness.state_mut().0.seek(2.1);
+        assert!(harness.state().0.readout[0].b.is_none());
+        harness.run();
+        assert!(held(&harness));
+        assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
+
+        // between two logs that both have it, it stays as it was, and
+        // shown through the legend it stays shown
+        harness.state_mut().0.pick_b(b_at(b_log(), 0.0));
+        harness.run();
+        assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
+        let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
+        memory.hidden_items.clear();
+        memory.store(&harness.ctx, id);
+        harness.run();
+        for b in [&no_att, &first] {
+            harness.state_mut().0.pick_b(c(b));
+            harness.run();
+            assert!(harness.state().0.hidden.is_empty() && !held(&harness));
+        }
+
+        // a log that lands in between starts with every line shown
+        let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
+        memory.hidden_items.insert(line_id_b(&roll()));
+        memory.store(&harness.ctx, id);
+        harness.run();
+        harness.state_mut().0.pick_b(c(&no_att));
+        harness.run();
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
+        harness.run();
+        assert!(harness.state().0.hidden.is_empty() && !held(&harness));
+
+        // hidden, then not drawn, it changes sides with its log in a swap:
+        // the old A's line, B's now, shows
+        let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
+        memory.hidden_items.insert(line_id_b(&roll()));
+        memory.store(&harness.ctx, id);
+        harness.run();
+        harness.state_mut().0.pick_b(b_at(Arc::clone(&no_att), 0.0));
+        harness.run();
+        let old_a = Arc::new(test_log());
+        harness.state_mut().0.swap(&no_att, b_at(old_a, 0.0));
+        harness.run();
+        assert!(harness.state().0.hidden.is_empty() && !held(&harness));
+        // and a second swap brings it back, hidden where it was
+        harness.state_mut().0.swap(&log, b_at(no_att, 0.0));
+        harness.run();
+        harness.state_mut().0.pick_b(c(&first));
+        harness.run();
+        assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
+        assert!(held(&harness));
+    }
+
+    #[test]
     fn a_new_b_starts_with_its_lines_shown() {
         let log = test_log();
         let settings = Settings::default();
@@ -4026,7 +4232,7 @@ mod tests {
         harness
             .state_mut()
             .0
-            .set_b(Some((Arc::clone(&first), -8.0)));
+            .set_b(Some(b_at(Arc::clone(&first), -8.0)));
         harness.run();
         let id = Id::unique(PLOT_ID);
         let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
@@ -4038,12 +4244,12 @@ mod tests {
         harness
             .state_mut()
             .0
-            .set_b(Some((Arc::clone(&first), -7.0)));
+            .set_b(Some(b_at(Arc::clone(&first), -7.0)));
         harness.run();
         assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
         // another B, or the same log opened again, starts afresh, and so
         // does the readout
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         harness.state_mut().0.seek(2.1);
         assert!(harness.state().0.readout[0].b.is_some());
         harness.run();
@@ -4089,7 +4295,7 @@ mod tests {
         ] {
             harness.state_mut().0.toggle(key, &log);
         }
-        harness.state_mut().0.set_b(Some((b_log(), -8.0)));
+        harness.state_mut().0.set_b(Some(b_at(b_log(), -8.0)));
         harness.run();
         let frame = *transform(&harness).frame();
         let chip = |harness: &egui_kittest::Harness<'_, (PlotPanel, bool)>, title: &str| {

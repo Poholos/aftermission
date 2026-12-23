@@ -2,16 +2,18 @@
 //! parameter changes in one list, in time order, a click on a row seeking
 //! the plot and the map to its time, and a seek from the map or a
 //! parameter change, or playback reaching the next event, bringing its
-//! row into view. While a second log, B, is open, its events can join the
-//! list at their times on A's clock.
+//! row into view. While another log is compared with it, that log's events
+//! can join the list at their times on A's clock. It is called B here,
+//! whichever letter it goes by on screen.
 
 use egui::{Rect, RichText};
 
 use crate::filter::Filter;
+use crate::letter::Slot;
 use crate::model::{Event, EventKind, LoadedLog};
+use crate::others::Compared;
 use crate::settings::Settings;
 use crate::timefmt;
-use crate::worker::Slot;
 
 /// The kinds of event, in the order the panel offers them.
 const KINDS: [EventKind; 5] = [
@@ -75,9 +77,16 @@ struct Row<'a> {
 const DATED_WIDTH: f32 = 400.0;
 
 impl EventsPanel {
-    /// A new log is on: nothing of the last one is highlighted.
+    /// Another log is on, as A or beside it: nothing is highlighted, since
+    /// what was may be an event of the one before.
     pub fn reload(&mut self) {
         self.highlighted = None;
+    }
+
+    /// Whether an event is highlighted, for tests.
+    #[cfg(test)]
+    pub(crate) fn highlights(&self) -> bool {
+        self.highlighted.is_some()
     }
 
     #[cfg(test)]
@@ -97,8 +106,9 @@ impl EventsPanel {
     /// the pointer leaves. The cursor's own moves, as the pointer sweeps the
     /// plot, leave the list where it is. With `b` open, B's events join
     /// the list when its toggle is on, each at its time moved onto A's
-    /// clock by the offset, tagged B, lighter, and hovered with its time
-    /// on B's own clock; the kind toggles and the filter apply to both.
+    /// clock by the offset, tagged by its letter, lighter, and hovered with
+    /// its time on B's own clock; the kind toggles and the filter apply to
+    /// both.
     /// The time of a clicked row is returned, on its own log's clock, with
     /// whose event it is, to seek to.
     #[expect(
@@ -109,7 +119,7 @@ impl EventsPanel {
         &mut self,
         ui: &mut egui::Ui,
         log: &LoadedLog,
-        b: Option<(&LoadedLog, f64)>,
+        b: Option<Compared<'_>>,
         settings: &Settings,
         cursor: Option<f64>,
         follow: &mut bool,
@@ -119,25 +129,12 @@ impl EventsPanel {
         self.note_hand_scroll(ui, ui.max_rect());
         // before the toolbar, whose one row can reach past the panel
         let width = ui.available_width();
-        crate::app::toolbar(ui, |ui| {
-            for (kind, shown) in KINDS.iter().zip(&mut self.shown) {
-                ui.toggle_value(shown, kind_name(*kind));
-            }
-            if b.is_some() {
-                ui.toggle_value(&mut self.with_b, "B's events")
-                    .on_hover_text("B's events too, at their times on A's clock");
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text("Filter events")
-                    .desired_width(180.0),
-            );
-        });
+        self.toolbar(ui, b);
         // B's events count only while its toggle is on screen
         let b = b.filter(|_| self.with_b);
         let rows = self.rows(log, b);
         if rows.is_empty() {
-            let logs = || [Some(log), b.map(|(b, _)| b)].into_iter().flatten();
+            let logs = || [Some(log), b.map(|b| b.log)].into_iter().flatten();
             ui.weak(if logs().all(|l| l.events.is_empty()) {
                 "No messages, errors or events in this log."
             } else if !logs().any(|l| l.events.iter().any(|e| self.is_shown(e.kind))) {
@@ -169,7 +166,8 @@ impl EventsPanel {
         }
         let scroll_to = (room && (reached || followed)).then(|| current.unwrap_or(0));
         let time_base = log.wall_clock(settings.time_axis);
-        let time_base_b = b.and_then(|(b, _)| b.wall_clock(settings.time_axis));
+        let time_base_b = b.and_then(|b| b.log.wall_clock(settings.time_axis));
+        let prefix_b = b.map_or_default(|b| b.letter.prefix());
 
         let mut seek = None;
         let row_height = ui.spacing().interact_size.y;
@@ -196,7 +194,10 @@ impl EventsPanel {
                 for index in range {
                     let row = rows[index];
                     let e = row.event;
-                    let whose = row.slot.prefix();
+                    let whose = match row.slot {
+                        Slot::A => "",
+                        Slot::Other => prefix_b.as_str(),
+                    };
                     let time = if width < DATED_WIDTH {
                         timefmt::clock(time_base, row.time, 0.001)
                     } else {
@@ -222,9 +223,12 @@ impl EventsPanel {
                     {
                         response = response.on_hover_text(e.text.as_str());
                     }
-                    if row.slot == Slot::B {
-                        response = response
-                            .on_hover_text(format!("B's {}", timefmt::stamp(time_base_b, e.time)));
+                    if let Some(b) = b.filter(|_| row.slot == Slot::Other) {
+                        response = response.on_hover_text(format!(
+                            "{}'s {}",
+                            b.letter,
+                            timefmt::stamp(time_base_b, e.time)
+                        ));
                     }
                     if response.clicked() {
                         seek = Some((row.slot, e.time));
@@ -232,6 +236,26 @@ impl EventsPanel {
                 }
             });
         seek
+    }
+
+    /// The toggles of the kinds, that of B's events while it is open, and
+    /// the filter.
+    fn toolbar(&mut self, ui: &mut egui::Ui, b: Option<Compared<'_>>) {
+        crate::app::toolbar(ui, |ui| {
+            for (kind, shown) in KINDS.iter().zip(&mut self.shown) {
+                ui.toggle_value(shown, kind_name(*kind));
+            }
+            if let Some(b) = b {
+                let events = format!("{}'s events", b.letter);
+                ui.toggle_value(&mut self.with_b, &events)
+                    .on_hover_text(format!("{events} too, at their times on A's clock"));
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text("Filter events")
+                    .desired_width(180.0),
+            );
+        });
     }
 
     /// Note a scroll by hand: the wheel with the pointer over `panel`, or
@@ -265,7 +289,7 @@ impl EventsPanel {
     /// with `b`, B's moved onto A's clock, in time order, A's first of any
     /// at the same time. Each log's events are in time order already, so
     /// the two merge in one pass, as they do each frame.
-    fn rows<'a>(&self, log: &'a LoadedLog, b: Option<(&'a LoadedLog, f64)>) -> Vec<Row<'a>> {
+    fn rows<'a>(&self, log: &'a LoadedLog, b: Option<Compared<'a>>) -> Vec<Row<'a>> {
         let filter = Filter::new(&self.filter);
         let of = |slot: Slot, log: &'a LoadedLog, offset: f64| {
             log.events
@@ -279,12 +303,12 @@ impl EventsPanel {
                     event,
                 })
         };
-        let Some((b, offset)) = b else {
+        let Some(b) = b else {
             return of(Slot::A, log, 0.0).collect();
         };
         let (mut a, mut b) = (
             of(Slot::A, log, 0.0).peekable(),
-            of(Slot::B, b, offset).peekable(),
+            of(Slot::Other, b.log, b.offset).peekable(),
         );
         let mut rows = Vec::new();
         loop {
@@ -327,8 +351,8 @@ fn row_color(kind: EventKind, slot: Slot, visuals: &egui::Visuals) -> Option<egu
     let error = visuals.error_fg_color;
     match (kind, slot) {
         (EventKind::Error, Slot::A) => Some(error),
-        (EventKind::Error, Slot::B) => Some(error.gamma_multiply(B_ERROR_OPACITY)),
-        (_, Slot::B) => Some(visuals.weak_text_color()),
+        (EventKind::Error, Slot::Other) => Some(error.gamma_multiply(B_ERROR_OPACITY)),
+        (_, Slot::Other) => Some(visuals.weak_text_color()),
         (_, Slot::A) => None,
     }
 }
@@ -350,6 +374,7 @@ const B_ERROR_OPACITY: f32 = 0.8;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::letter::Letter;
     use dflog::Log;
     use dflog::access::Value;
     use dflog::write::LogWriter;
@@ -834,6 +859,15 @@ mod tests {
         assert!(harness.state().follow, "kept for when the list has room");
     }
 
+    /// `log` compared with A, as C, moved by `offset`.
+    fn beside(log: &LoadedLog, offset: f64) -> Compared<'_> {
+        Compared {
+            log,
+            offset,
+            letter: Letter::of_other(1),
+        }
+    }
+
     #[test]
     fn b_events_join_the_list_at_their_moved_times() {
         let a = notes();
@@ -841,7 +875,13 @@ mod tests {
         let mut panel = EventsPanel::default();
         let lines = |rows: &[Row<'_>]| -> Vec<String> {
             rows.iter()
-                .map(|r| format!("{:?} {:.1} {}", r.slot, r.time, r.event.text))
+                .map(|r| {
+                    let whose = match r.slot {
+                        Slot::A => 'A',
+                        Slot::Other => 'B',
+                    };
+                    format!("{whose} {:.1} {}", r.time, r.event.text)
+                })
                 .collect()
         };
         // off by default, and ignored while B is not open
@@ -849,7 +889,7 @@ mod tests {
         panel.with_b = true;
         // B moved 0.25 s later: its note 00 at 1.25 s, its first error at
         // 0.75 s, both among A's notes in time order
-        let rows = panel.rows(&a, Some((&b, 0.25)));
+        let rows = panel.rows(&a, Some(beside(&b, 0.25)));
         assert_eq!(rows.len(), 180);
         assert_eq!(
             lines(&rows[..4]),
@@ -862,14 +902,14 @@ mod tests {
         );
         assert_eq!((rows[2].index, rows[2].event.time), (1, 1.0));
         // A's first where both have an event at the same time
-        let rows = panel.rows(&a, Some((&b, 0.0)));
+        let rows = panel.rows(&a, Some(beside(&b, 0.0)));
         assert_eq!(lines(&rows[1..3]), ["A 1.0 note 00", "B 1.0 note 00"]);
 
         // the kind toggles and the filter apply to both
         panel.shown[1] = false;
-        assert_eq!(panel.rows(&a, Some((&b, 0.25))).len(), 120);
+        assert_eq!(panel.rows(&a, Some(beside(&b, 0.25))).len(), 120);
         panel.filter = "note 01".into();
-        let rows = panel.rows(&a, Some((&b, 0.25)));
+        let rows = panel.rows(&a, Some(beside(&b, 0.25)));
         assert_eq!(lines(&rows), ["A 2.0 note 01", "B 2.2 note 01"]);
     }
 
@@ -890,7 +930,7 @@ mod tests {
                 if let Some(asked) = panel.show(
                     ui,
                     &a,
-                    Some((&b, 100.0)),
+                    Some(beside(&b, 100.0)),
                     &settings,
                     None,
                     &mut follow,
@@ -902,15 +942,16 @@ mod tests {
         harness.run();
         // the toggle shows while B is open, and is off
         harness.get_by_label_contains("MSG  note 59");
-        assert!(harness.query_by_label_contains("MSG  B note 59").is_none());
-        harness.get_by_label("B's events").click();
+        assert!(harness.query_by_label_contains("MSG  C note 59").is_none());
+        harness.get_by_label("C's events").click();
         harness.run();
-        // B's note, tagged, 100 s after its own time, on A's clock
+        // its note, tagged by its letter, 100 s after its own time, on A's
+        // clock
         harness
-            .get_by_label_contains("2:40.000  MSG  B note 59")
+            .get_by_label_contains("2:40.000  MSG  C note 59")
             .click();
         harness.run();
         drop(harness);
-        assert_eq!(seek, Some((Slot::B, 60.0)));
+        assert_eq!(seek, Some((Slot::Other, 60.0)));
     }
 }

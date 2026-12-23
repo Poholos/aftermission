@@ -1,30 +1,31 @@
 //! The application: menus, the side panel with the log's types, the plot,
 //! the map, the bottom panel with the events list and the parameter
 //! table, the transport that plays the log back, the ways a log gets
-//! opened, a second log compared with it, and the exports.
+//! opened, the logs compared with it, and the exports.
 //!
-//! The log under review is A. A second log, B, opens beside it through
-//! Compare with…, and closes when a new A lands, so the two on screen are
-//! always a pair chosen together.
+//! The log under review is A. Others open beside it through Compare with…
+//! and close when a new A lands, so what is on screen was always chosen
+//! together. The panels compare one of them with A at a time; within a
+//! panel that one is B, whichever letter it goes by on screen.
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::BufWriter;
 use std::io::Write;
 use std::ops::RangeInclusive;
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Align2, Color32, Context};
 
-use crate::align::{self, Lineup};
+use crate::align;
 use crate::csv::{self, Column, Digits, Export};
 use crate::demo;
 use crate::events::EventsPanel;
 use crate::filter::Filter;
+use crate::letter::{Letter, Slot};
 use crate::map::MapPanel;
 use crate::model::{LoadedLog, Scale};
+use crate::others::{self, Compared, MAX_LOGS, Other, Others};
 use crate::paramfile::{self, ParamFile};
 use crate::params::ParamsPanel;
 #[cfg(feature = "parquet")]
@@ -32,11 +33,11 @@ use crate::parquetdir;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::picks::{Outcome, Picks};
 use crate::playback::{self, Playback, Speed, Step};
-use crate::plot::PlotPanel;
+use crate::plot::{PlotB, PlotPanel};
 use crate::settings::{Align, BottomTab, Settings, TimeAxis};
 use crate::timefmt;
 use crate::tree;
-use crate::worker::{self, Done, Job, Kind, Opened, Origin, Slot};
+use crate::worker::{self, Done, Job, Kind, Opened, Origin};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -89,11 +90,11 @@ struct Armed {
 /// What an armed scan opens.
 #[cfg(any(target_arch = "wasm32", test))]
 enum Pending {
-    /// A file the browser read, for its slot.
+    /// A file the browser read, and the letter it opens under.
     Bytes {
         name: String,
         bytes: Vec<u8>,
-        slot: Slot,
+        letter: Letter,
     },
     /// The demo flight, generated once the scan starts, so that too runs
     /// under the label rather than in the frame that asked for it.
@@ -107,9 +108,11 @@ impl Pending {
     /// What the status line says while it waits and while it runs.
     fn label(&self) -> String {
         match self {
-            Self::Bytes { name, bytes, slot } => {
-                worker::indexing_label(name, Some(bytes.len() as u64)) + slot.suffix()
-            }
+            Self::Bytes {
+                name,
+                bytes,
+                letter,
+            } => worker::indexing_label(name, Some(bytes.len() as u64)) + &letter.suffix(),
             Self::Demo => demo::LABEL.to_string(),
             Self::Pair => demo::PAIR_LABEL.to_string(),
         }
@@ -118,7 +121,7 @@ impl Pending {
     /// The slot the scan opens into; a pair opens from A.
     fn slot(&self) -> Slot {
         match self {
-            Self::Bytes { slot, .. } => *slot,
+            Self::Bytes { letter, .. } => letter.slot(),
             Self::Demo | Self::Pair => Slot::A,
         }
     }
@@ -135,25 +138,6 @@ pub enum Startup {
     Pair,
 }
 
-/// Log B, the one compared with the log under review, A, and how it
-/// lines up with A.
-#[derive(Debug)]
-struct LogB {
-    log: Arc<LoadedLog>,
-    /// How B lines up under the alignment chosen: the offset worked out.
-    lineup: Lineup,
-    /// An offset set by hand, in seconds; None follows the lineup. It
-    /// lasts until A or B is replaced or closed.
-    by_hand: Option<f64>,
-}
-
-impl LogB {
-    /// Seconds added to B's times to put them on A's clock.
-    fn offset(&self) -> f64 {
-        self.by_hand.unwrap_or(self.lineup.offset)
-    }
-}
-
 /// What only B logs, worked out once for a pair, by the ids of its two
 /// logs ([`LoadedLog::id`] never repeats), and kept between frames:
 /// owned, since the logs are reached through `Arc`s cloned each frame.
@@ -163,19 +147,23 @@ struct OnlyInB {
     types: Vec<tree::OnlyType>,
 }
 
-/// What the user asks of the pair in the row above the plot, applied
+/// What the user asks of the logs open in the row above the plot, applied
 /// once the panels have drawn, so no frame draws half with one pair and
 /// half with another.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PairAction {
-    CloseB,
-    /// Line up the worked-out way chosen, which the settings keep.
+    /// Compare the log at this place beside A.
+    Pick(usize),
+    /// Close the log compared.
+    Close,
+    /// Line every log up the worked-out way chosen, which the settings
+    /// keep.
     Align(Align),
-    /// An offset set by hand, in seconds.
+    /// An offset set by hand for the log compared, in seconds.
     ByHand(f64),
     /// Back from an offset set by hand to the one worked out.
     Reset,
-    /// Review B as A and A as B.
+    /// Review the log compared as A, and A in its place.
     Swap,
 }
 
@@ -277,8 +265,10 @@ pub struct AftermissionApp {
     /// A, the log under review. Shared with an export job that reads the
     /// whole log on a worker.
     log: Option<Arc<LoadedLog>>,
-    /// B, the log compared with A, while one is open.
-    log_b: Option<LogB>,
+    /// The file A came from; None in the browser and for the demo.
+    log_path: Option<PathBuf>,
+    /// The logs open beside A, one of them compared with it.
+    others: Others,
     /// What only B logs, which the side panel lists under A's types,
     /// kept for the pair it was worked out for.
     only_in_b: Option<OnlyInB>,
@@ -360,17 +350,18 @@ impl AftermissionApp {
     }
 
     /// Start opening `path` as A. The logs on screen stay until the new
-    /// one is ready, and B closes when it lands. Refused while a job runs.
+    /// one is ready, and the others close when it lands. Refused while a
+    /// job runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_path(&mut self, path: &Path, ctx: &Context) {
         if self.may_start() {
-            self.job = Some(Job::open(path.to_path_buf(), Slot::A, ctx.clone()));
+            self.job = Some(Job::open(path.to_path_buf(), Letter::A, ctx.clone()));
         }
     }
 
     /// Start opening `a` and `b` as a pair, A and B, in one job, as two
-    /// dropped files do: B closes and opens anew with the new A, and a B
-    /// that fails leaves A open alone. Refused while a job runs.
+    /// dropped files do: the logs beside the A before close, and a B that
+    /// fails leaves A open alone. Refused while a job runs.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_pair(&mut self, a: &Path, b: &Path, ctx: &Context) {
         if self.may_start() {
@@ -382,13 +373,22 @@ impl AftermissionApp {
         }
     }
 
-    /// Start opening `path` as B, beside A, replacing any B before it;
-    /// A stays as it is. Refused while a job runs, and without an A to
-    /// compare it with.
+    /// Start opening `path` beside A, to compare with it; the logs open
+    /// stay. Refused while a job runs, without an A to compare it with, and
+    /// when no more logs may open.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn compare_path(&mut self, path: &Path, ctx: &Context) {
-        if self.log.is_some() && self.may_start() {
-            self.job = Some(Job::open(path.to_path_buf(), Slot::B, ctx.clone()));
+        if self.log.is_some() && !self.others.is_full() && self.may_start() {
+            let letter = self.others.next_letter();
+            self.job = Some(Job::open(path.to_path_buf(), letter, ctx.clone()));
+        }
+    }
+
+    /// The letter of the log an open into `slot` fills.
+    fn letter_for(&self, slot: Slot) -> Letter {
+        match slot {
+            Slot::A => Letter::A,
+            Slot::Other => self.others.next_letter(),
         }
     }
 
@@ -426,42 +426,73 @@ impl AftermissionApp {
         self.arm(Pending::Pair, ctx);
     }
 
-    /// Close B, as the button above the plot and File > Close B do. Not
-    /// while a job runs or a file is read, as B does not open then either.
-    fn close_b(&mut self, ctx: &Context) {
-        if self.pair_busy().is_none() && self.log_b.take().is_some() {
-            tracing::info!("log B closed");
+    /// Close the log compared with A, as the button above the plot and
+    /// File > Close B do; one of the others, if any, is compared next. Not
+    /// while a job runs or a file is read, as none opens then either.
+    fn close_compared(&mut self, ctx: &Context) {
+        if self.pair_busy().is_some() {
+            return;
+        }
+        if let Some(closed) = self.others.close_compared() {
+            tracing::info!(name = %closed.log.name, "a log beside A closed");
             self.b_changed();
             self.retitle(ctx);
         }
     }
 
-    /// Close the log, and B with it, as File > Close does: the window is
-    /// back at the start screen, and what the logs held in memory is
-    /// free, the samples on the plot included. The series stay picked
+    /// Close every log but A, as File > Close the others does, and no more
+    /// while a job runs than [`Self::close_compared`] does.
+    fn close_others(&mut self, ctx: &Context) {
+        if self.pair_busy().is_none() && self.others.close_all() {
+            tracing::info!("the logs beside A closed");
+            self.b_changed();
+            self.retitle(ctx);
+        }
+    }
+
+    /// Compare the log at `place` beside A, open already, with it. The
+    /// person flips from one log to the next, so the screen stays as it
+    /// is: the map's view, the series and what the legend hides. The events
+    /// list forgets its highlight, which would name an event of the log
+    /// before. It waits for no job, since nothing opens or closes.
+    fn pick(&mut self, place: usize, ctx: &Context) {
+        if self.others.pick(place)
+            && let Some(b) = self.plot_b()
+        {
+            self.plot.pick_b(b);
+            self.events.reload();
+            self.retitle(ctx);
+        }
+    }
+
+    /// Close the log, and the others with it, as File > Close does: the
+    /// window is back at the start screen, and what the logs held in memory
+    /// is free, the samples on the plot included. The series stay picked
     /// for the next log, unless they are the demo's own. Not while a job
-    /// runs or a file is read: an export reads the log, and a B on its
-    /// way would land beside no A.
+    /// runs or a file is read: an export reads the log, and one on its way
+    /// to be compared would land beside no A.
     fn close(&mut self, ctx: &Context) {
         if self.pair_busy().is_some() || self.log.take().is_none() {
             return;
         }
         tracing::info!("log closed");
-        self.log_b = None;
+        self.log_path = None;
+        self.others.close_all();
         self.only_in_b = None;
         self.start_over();
         self.plot.unload();
-        // an error beside a log was about its B, or about a log that did
+        // an error beside a log was about one beside it, or one that did
         // not open in its place; with the log closed it explains nothing
         self.error = None;
         self.retitle(ctx);
     }
 
-    /// What follows B's arrival or departure: each series takes B's side
-    /// or loses it, the events list forgets its highlight, which would
-    /// name another event of this B, the map's view takes in both tracks
-    /// or A's alone again, and the list of what only B logs is worked out
-    /// anew for the pair, or goes.
+    /// What follows a log's arrival beside A or its departure, which sets
+    /// up afresh the pair compared: each series takes B's side or loses it,
+    /// the events list forgets its highlight, which would name another
+    /// event of this B, the map's view takes in both tracks or A's alone
+    /// again, and the list of what only B logs is worked out anew for the
+    /// pair, or goes.
     fn b_changed(&mut self) {
         self.sync_b();
         self.events.reload();
@@ -475,8 +506,8 @@ impl AftermissionApp {
     fn seek_to(&mut self, slot: Slot, time: f64) {
         let time = match slot {
             Slot::A => time,
-            Slot::B => {
-                let (Some(b), Some(range)) = (&self.log_b, self.time_range()) else {
+            Slot::Other => {
+                let (Some(b), Some(range)) = (self.others.compared(), self.time_range()) else {
                     return;
                 };
                 (time + b.offset()).clamp(*range.start(), *range.end())
@@ -488,36 +519,42 @@ impl AftermissionApp {
     /// Give the plot B and its offset as they are now, so the readout it
     /// refreshes before it draws reads them.
     fn sync_b(&mut self) {
-        let b = self
-            .log_b
-            .as_ref()
-            .map(|b| (Arc::clone(&b.log), b.offset()));
+        let b = self.plot_b();
         self.plot.set_b(b);
+    }
+
+    /// The log compared with A, as the plot holds it.
+    fn plot_b(&self) -> Option<PlotB> {
+        self.others.compared().map(|b| PlotB {
+            log: Arc::clone(&b.log),
+            offset: b.offset(),
+            letter: self.others.letter(),
+        })
     }
 
     /// Do what the row above the plot asked, once the panels have drawn.
     fn apply(&mut self, action: PairAction, ctx: &Context) {
         match action {
-            PairAction::CloseB => self.close_b(ctx),
+            PairAction::Pick(place) => self.pick(place, ctx),
+            PairAction::Close => self.close_compared(ctx),
             PairAction::Swap => self.swap(ctx),
             PairAction::Align(chosen) => {
                 self.settings.align = chosen;
-                if let (Some(a), Some(b)) = (&self.log, &mut self.log_b) {
-                    b.lineup = align::line_up(a, &b.log, chosen);
-                    b.by_hand = None;
+                if let Some(a) = &self.log {
+                    self.others.line_up(a, chosen);
                 }
                 self.sync_b();
             }
             // a typed inf or NaN is no offset: the field shows the last one
             PairAction::ByHand(offset) if !offset.is_finite() => {}
             PairAction::ByHand(offset) => {
-                if let Some(b) = &mut self.log_b {
+                if let Some(b) = self.others.compared_mut() {
                     b.by_hand = Some(offset);
                 }
                 self.sync_b();
             }
             PairAction::Reset => {
-                if let Some(b) = &mut self.log_b {
+                if let Some(b) = self.others.compared_mut() {
                     b.by_hand = None;
                 }
                 self.sync_b();
@@ -525,9 +562,9 @@ impl AftermissionApp {
         }
     }
 
-    /// Why B may not open or close now, for the items that wait: while a
-    /// job runs or a file is being read, a B could land in a slot that
-    /// changed meaning under it. None when it may.
+    /// Why no log may open beside A or close now, for the items that wait:
+    /// while a job runs or a file is being read, one could land under a
+    /// letter that changed meaning under it. None when one may.
     fn pair_busy(&self) -> Option<&'static str> {
         #[cfg(any(target_arch = "wasm32", test))]
         let reading = self.picks.reading().is_some();
@@ -542,16 +579,33 @@ impl AftermissionApp {
         }
     }
 
+    /// What to call each open log, A first and the others in order: its
+    /// file's name, with its folder where two share one.
+    fn names(&self) -> Vec<String> {
+        let a = self
+            .log
+            .iter()
+            .map(|log| (log.name.as_str(), self.log_path.as_deref()));
+        let others = self
+            .others
+            .iter()
+            .map(|other| (other.log.name.as_str(), other.path.as_deref()));
+        others::names(&a.chain(others).collect::<Vec<_>>())
+    }
+
     /// The window's title: the logs open, or the app's name alone once
     /// they are closed.
     fn title(&self) -> String {
-        match &self.log {
-            Some(log) => {
-                let b = self.log_b.as_ref().map(|b| b.log.name.as_str());
-                window_title(&log.name, b)
-            }
-            None => APP_NAME.into(),
-        }
+        let names = self.names();
+        let Some((a, others)) = names.split_first() else {
+            return APP_NAME.into();
+        };
+        let compared = others.get(self.others.compared_place());
+        window_title(
+            a,
+            compared.map(String::as_str),
+            others.len().saturating_sub(1),
+        )
     }
 
     /// Name the window after what is open.
@@ -563,7 +617,7 @@ impl AftermissionApp {
     /// this frame or the next; see [`Armed`]. Refused while a job runs or
     /// a scan is armed, as an open by path is. A scan for A drops any
     /// file the browser is still reading: it is the newer choice, as a
-    /// newer pick is, and a B would land beside the wrong A.
+    /// newer pick is, and one to compare would land beside the wrong A.
     #[cfg(any(target_arch = "wasm32", test))]
     fn arm(&mut self, pending: Pending, ctx: &Context) {
         if !self.may_start() {
@@ -630,8 +684,24 @@ impl AftermissionApp {
         // rely on the screen changing.
         ctx.request_repaint();
         match outcome {
+            // a chooser opened when there was still room
+            Outcome::File {
+                name,
+                slot: Slot::Other,
+                ..
+            } if self.others.is_full() => {
+                self.error = Some(format!("{name} did not open. {}", full_text()));
+            }
             Outcome::File { name, bytes, slot } => {
-                self.arm(Pending::Bytes { name, bytes, slot }, ctx);
+                let letter = self.letter_for(slot);
+                self.arm(
+                    Pending::Bytes {
+                        name,
+                        bytes,
+                        letter,
+                    },
+                    ctx,
+                );
             }
             Outcome::Unreadable {
                 name,
@@ -645,13 +715,13 @@ impl AftermissionApp {
                 } else {
                     ""
                 };
-                self.error =
-                    Some(slot.error(&format!("{name}: the browser could not read it.{hint}")));
+                let message = format!("{name}: the browser could not read it.{hint}");
+                self.error = Some(self.letter_for(slot).error(&message));
             }
             Outcome::Refused { slot } => {
                 let what = match slot {
-                    Slot::A => "",
-                    Slot::B => " for B",
+                    Slot::A => String::new(),
+                    Slot::Other => format!(" for {}", self.others.next_letter()),
                 };
                 self.error = Some(format!(
                     "The browser did not open the file chooser{what}. Try again."
@@ -683,7 +753,11 @@ impl AftermissionApp {
             return;
         };
         self.job = Some(match pending {
-            Pending::Bytes { name, bytes, slot } => Job::open_bytes(name, bytes, slot, ctx.clone()),
+            Pending::Bytes {
+                name,
+                bytes,
+                letter,
+            } => Job::open_bytes(name, bytes, letter, ctx.clone()),
             Pending::Demo => Job::open_demo(ctx.clone()),
             Pending::Pair => Job::open_demo_pair(ctx.clone()),
         });
@@ -716,10 +790,10 @@ impl AftermissionApp {
         self.log.as_deref()
     }
 
-    /// Log B, for tests.
+    /// The log compared with A, for tests.
     #[cfg(test)]
     pub(crate) fn log_b(&self) -> Option<&LoadedLog> {
-        self.log_b.as_ref().map(|b| &*b.log)
+        self.others.compared().map(|b| &*b.log)
     }
 
     #[cfg(test)]
@@ -772,8 +846,8 @@ impl AftermissionApp {
                 b,
             }) => {
                 let opened = Opened { origin, path, log };
-                if kind == Kind::Open(Slot::B) {
-                    self.land_b(opened);
+                if kind == Kind::Open(Slot::Other) {
+                    self.land_beside(opened);
                 } else {
                     self.land_a(opened, b);
                 }
@@ -794,7 +868,7 @@ impl AftermissionApp {
                 // the logs on screen stay as they were
                 Kind::Open(slot) => {
                     tracing::warn!(%message, ?slot, "cannot open the log");
-                    self.error = Some(slot.error(&message));
+                    self.error = Some(self.letter_for(slot).error(&message));
                 }
                 Kind::Export => {
                     tracing::warn!(%message, "the export failed");
@@ -807,8 +881,8 @@ impl AftermissionApp {
         }
     }
 
-    /// A new A, opened: every panel starts over on it, and B closes, so
-    /// the two on screen are a pair chosen together. For a pair, its B
+    /// A new A, opened: every panel starts over on it, and the others
+    /// close, so the logs open were chosen together. For a pair, its B
     /// lands beside it, or its error names B. The demo fills an empty plot
     /// with its default picks, which the person's own log drops again.
     fn land_a(&mut self, Opened { origin, path, log }: Opened, b: Option<Result<Opened, String>>) {
@@ -822,13 +896,14 @@ impl AftermissionApp {
             self.plot.pick_default(demo::default_picks(), &log);
         }
         self.log = Some(Arc::from(log));
-        self.log_b = None;
+        self.log_path.clone_from(&path);
+        self.others.close_all();
         self.only_in_b = None;
         match b {
-            Some(Ok(b)) => self.land_b(b),
+            Some(Ok(b)) => self.land_beside(b),
             Some(Err(message)) => {
                 tracing::warn!(%message, "cannot open the pair's B");
-                self.error = Some(Slot::B.error(&message));
+                self.error = Some(Letter::B.error(&message));
             }
             None => {}
         }
@@ -856,55 +931,53 @@ impl AftermissionApp {
         self.parquet_dialog.take();
     }
 
-    /// B, opened beside A, replacing any B before it, and lined up with A
-    /// the way the settings keep. Nothing else moves: the playhead, the
-    /// view and the series stay as they were, and each series takes B's
-    /// side.
-    fn land_b(&mut self, Opened { path, log, .. }: Opened) {
-        let Some(a) = &self.log else {
-            // nothing opens B without an A to compare it with
-            tracing::warn!(name = %log.name, "a log B with no A; dropped");
+    /// A log opened beside A, lined up with it the way the settings keep:
+    /// it is the one compared from here on, and the others stay open.
+    /// Nothing else moves: the playhead, the view and the series stay as
+    /// they were, and each series takes the new log's side.
+    fn land_beside(&mut self, Opened { path, log, .. }: Opened) {
+        let Some(a) = self.log.as_ref().filter(|_| !self.others.is_full()) else {
+            // nothing opens one without an A to compare it with, nor past
+            // the most there may be
+            tracing::warn!(name = %log.name, "no place beside A for a log; dropped");
             return;
         };
         let lineup = align::line_up(a, &log, self.settings.align);
         // offered again as any log is, and opened from there as A
-        if let Some(path) = path {
-            self.settings.remember(&path);
+        if let Some(path) = &path {
+            self.settings.remember(path);
         }
-        tracing::info!(name = %log.name, records = log.records(), "log B opened");
-        self.log_b = Some(LogB {
+        tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
+        self.others.add(Other {
             log: Arc::from(log),
+            path,
             lineup,
             by_hand: None,
         });
         self.b_changed();
     }
 
-    /// Review B as A and A as B, as the row's Swap does for a pair that
-    /// came the other way round, as two dropped files can. The other
-    /// panels start over on the new A, as on any new A; the plot keeps its
-    /// series and its moment in view, and an offset set by hand stays with
-    /// the pair, turned round, so a second swap undoes the first. Not
-    /// while a job runs or a file is read, as B does not open or close
-    /// then either.
+    /// Review the log compared as A, and A in its place, as the row's Swap
+    /// and Make A do. The other panels start over on the new A, as on any
+    /// new A; the plot keeps its series and its moment in view. Every log
+    /// is lined up with the new A, an offset set by hand kept, so a second
+    /// swap undoes the first. Not while a job runs or a file is read, as no
+    /// log opens or closes then either.
     fn swap(&mut self, ctx: &Context) {
-        if self.pair_busy().is_some() {
+        if self.pair_busy().is_some() || self.others.is_empty() {
             return;
         }
-        let (Some(a), Some(b)) = (&self.log, &self.log_b) else {
+        let Some(a) = &mut self.log else {
             return;
         };
-        let (a, b, by_hand) = (Arc::clone(a), Arc::clone(&b.log), b.by_hand);
-        tracing::info!(a = %b.name, b = %a.name, "logs A and B swapped");
-        let pair = LogB {
-            lineup: align::line_up(&b, &a, self.settings.align),
-            log: a,
-            by_hand: by_hand.map(|offset| -offset),
-        };
+        self.others
+            .exchange(a, &mut self.log_path, self.settings.align);
+        let a = Arc::clone(a);
+        tracing::info!(a = %a.name, "the log compared is A now");
         self.start_over();
-        self.plot.swap(&b, Arc::clone(&pair.log), pair.offset());
-        self.log = Some(b);
-        self.log_b = Some(pair);
+        if let Some(b) = self.plot_b() {
+            self.plot.swap(&a, b);
+        }
         self.retitle(ctx);
     }
 
@@ -1103,7 +1176,7 @@ impl AftermissionApp {
         crate::picks::pick_file(pick, &tx, ctx);
     }
 
-    /// Ask for the log to open as B.
+    /// Ask for the log to open beside A.
     #[cfg(not(target_arch = "wasm32"))]
     fn compare_dialog(&mut self, ctx: &Context) {
         let picked = rfd::FileDialog::new()
@@ -1115,10 +1188,10 @@ impl AftermissionApp {
         }
     }
 
-    /// The browser's file chooser for B, as a numbered pick.
+    /// The browser's file chooser for one, as a numbered pick.
     #[cfg(target_arch = "wasm32")]
     fn compare_dialog(&mut self, ctx: &Context) {
-        let (pick, tx) = self.picks.start(Slot::B);
+        let (pick, tx) = self.picks.start(Slot::Other);
         crate::picks::pick_file(pick, &tx, ctx);
     }
 
@@ -1252,9 +1325,13 @@ impl AftermissionApp {
             let _ = self.scopes.replace((window_scope, ui.scope_id()));
             if let Some(log) = &side_alone {
                 self.plot.out_of_sight();
+                let action = self.open_logs(log).menu_alone(ui);
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| self.side_ui(ui, log));
+                if let Some(action) = action {
+                    self.apply(action, &ctx);
+                }
             } else {
                 self.central_ui(ui, room);
             }
@@ -1269,10 +1346,12 @@ impl AftermissionApp {
 
     fn file_menu(&mut self, ui: &mut egui::Ui) {
         // Nothing opens while a job runs: the job would refuse it after the
-        // dialog, with the choice lost. B waits for a file being read too.
+        // dialog, with the choice lost. One to compare waits for a file
+        // being read too.
         let idle = self.running().is_none();
         let pair_busy = self.pair_busy();
         let has_log = self.log.is_some();
+        let full = self.others.is_full();
         ui.menu_button("File", |ui| {
             if ui
                 .add_enabled(
@@ -1288,11 +1367,18 @@ impl AftermissionApp {
             }
             if ui
                 .add_enabled(
-                    has_log && pair_busy.is_none(),
+                    has_log && !full && pair_busy.is_none(),
                     egui::Button::new("Compare with\u{2026}"),
                 )
-                .on_hover_text("Open a second log as B, beside this one")
-                .on_disabled_hover_text(pair_busy.unwrap_or(NEED_LOG))
+                .on_hover_text(format!(
+                    "Open another log as {}, beside this one",
+                    self.others.next_letter()
+                ))
+                .on_disabled_hover_text(match pair_busy {
+                    Some(why) => why.to_string(),
+                    None if full => full_text(),
+                    None => NEED_LOG.to_string(),
+                })
                 .clicked()
             {
                 ui.close();
@@ -1334,28 +1420,7 @@ impl AftermissionApp {
                     }
                 });
             });
-            if self.log_b.is_some()
-                && ui
-                    .add_enabled(pair_busy.is_none(), egui::Button::new("Close B"))
-                    .on_disabled_hover_text(pair_busy.unwrap_or_default())
-                    .clicked()
-            {
-                ui.close();
-                self.close_b(ui.ctx());
-            }
-            let mut close = egui::Button::new("Close");
-            if Platform::HERE == Platform::Desktop {
-                close = close.shortcut_text(ui.ctx().format_shortcut(&CLOSE_SHORTCUT));
-            }
-            if ui
-                .add_enabled(has_log && pair_busy.is_none(), close)
-                .on_hover_text(CLOSE_HINT)
-                .on_disabled_hover_text(pair_busy.unwrap_or(NEED_LOG))
-                .clicked()
-            {
-                ui.close();
-                self.close(ui.ctx());
-            }
+            self.close_items(ui);
             ui.separator();
             self.export_menu(ui, idle);
             // a page has no window to close
@@ -1369,13 +1434,47 @@ impl AftermissionApp {
         });
     }
 
+    /// The File menu's ways to close: the log compared, all the others when
+    /// there are more, and the log with every one beside it.
+    fn close_items(&mut self, ui: &mut egui::Ui) {
+        let pair_busy = self.pair_busy();
+        let close_item = |ui: &mut egui::Ui, text: String| {
+            ui.add_enabled(pair_busy.is_none(), egui::Button::new(text))
+                .on_disabled_hover_text(pair_busy.unwrap_or_default())
+                .clicked()
+        };
+        if !self.others.is_empty() && close_item(ui, format!("Close {}", self.others.letter())) {
+            ui.close();
+            self.close_compared(ui.ctx());
+        }
+        if self.others.len() > 1 && close_item(ui, "Close the others".to_string()) {
+            ui.close();
+            self.close_others(ui.ctx());
+        }
+        let mut close = egui::Button::new("Close");
+        if Platform::HERE == Platform::Desktop {
+            close = close.shortcut_text(ui.ctx().format_shortcut(&CLOSE_SHORTCUT));
+        }
+        if ui
+            .add_enabled(self.log.is_some() && pair_busy.is_none(), close)
+            .on_hover_text(CLOSE_HINT)
+            .on_disabled_hover_text(pair_busy.unwrap_or(NEED_LOG))
+            .clicked()
+        {
+            ui.close();
+            self.close(ui.ctx());
+        }
+    }
+
     /// Why the CSV export has nothing to write: B's lines alone are
-    /// plotted, which no export writes, or no line of A's shows.
-    fn unplotted(&self) -> &'static str {
-        if self.plot.selected.is_empty() || self.plot.has_a_series() {
-            "Plot a series first"
+    /// plotted, which no export writes, or no line of A's shows. A series
+    /// neither log has, kept from another log compared, draws no line.
+    fn unplotted(&self) -> String {
+        let b_drawn = self.plot.selected.iter().any(|s| s.data_b.is_some());
+        if b_drawn && !self.plot.has_a_series() {
+            format!("{}'s lines are not exported", self.others.letter())
         } else {
-            "B's lines are not exported"
+            "Plot a series first".to_string()
         }
     }
 
@@ -1388,14 +1487,14 @@ impl AftermissionApp {
         #[cfg(feature = "parquet")]
         let has_records = self.log.as_ref().is_some_and(|l| l.parquet_counts().1 > 0);
         let has_log = self.log.is_some();
-        let why = |reason| disabled_reason(idle, has_log, reason);
+        let why = |reason: &str| disabled_reason(idle, has_log, reason).to_string();
         ui.menu_button("Export", |ui| {
             if ui
                 .add_enabled(
                     plotted && idle,
                     egui::Button::new("Plotted series as CSV\u{2026}"),
                 )
-                .on_disabled_hover_text(why(unplotted))
+                .on_disabled_hover_text(why(&unplotted))
                 .clicked()
             {
                 ui.close();
@@ -1520,16 +1619,17 @@ impl AftermissionApp {
         }
         #[cfg(any(target_arch = "wasm32", test))]
         if let Some((name, slot)) = self.picks.reading() {
-            work.push(format!("Reading {name}{}\u{2026}", slot.suffix()));
+            let suffix = self.letter_for(slot).suffix();
+            work.push(format!("Reading {name}{suffix}\u{2026}"));
         }
         work
     }
 
     /// Keep the list of what only B logs for the pair on screen: worked
     /// out when the pair's ids are not those it was worked out for, as
-    /// after a swap, a new B or a new A, and gone with B.
+    /// after a swap, another log compared or a new A, and gone with B.
     fn keep_only_in_b(&mut self) {
-        let (Some(a), Some(b)) = (&self.log, &self.log_b) else {
+        let (Some(a), Some(b)) = (&self.log, self.others.compared()) else {
             self.only_in_b = None;
             return;
         };
@@ -1603,7 +1703,8 @@ impl AftermissionApp {
         self.filter_was_active = filtering;
         let shown = tree::types(ui, log, &mut self.plot, &filter, open);
         let shown_b = self.only_in_b.as_ref().map_or(0, |only| {
-            tree::b_types(ui, &only.types, &mut self.plot, &filter, open)
+            let letter = self.others.letter();
+            tree::b_types(ui, &only.types, letter, &mut self.plot, &filter, open)
         });
         if shown + shown_b == 0 {
             ui.weak("Nothing matches the filter.");
@@ -1739,7 +1840,7 @@ impl AftermissionApp {
     }
 
     /// The map, for `log` and B moved onto its clock.
-    fn map_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog, b: Option<(&LoadedLog, f64)>) {
+    fn map_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog, b: Option<Compared<'_>>) {
         let follow = &mut self.settings.follow_map;
         if let Some((slot, time)) = self.map.show(
             ui,
@@ -1754,6 +1855,19 @@ impl AftermissionApp {
         }
     }
 
+    /// The logs open, `log` as A, for the row above the plot.
+    fn open_logs<'a>(&'a self, log: &'a LoadedLog) -> OpenLogs<'a> {
+        OpenLogs {
+            a: log,
+            a_path: self.log_path.as_deref(),
+            others: &self.others,
+            names: self.names(),
+            align: self.settings.align,
+            busy: self.pair_busy(),
+            axis: self.settings.time_axis,
+        }
+    }
+
     /// The start screen, or the plot, the map and the events of the log,
     /// with the panes there is `room` for.
     fn central_ui(&mut self, ui: &mut egui::Ui, room: Room) {
@@ -1764,12 +1878,16 @@ impl AftermissionApp {
             return;
         };
         let log = &log;
-        let b = self.log_b.as_ref().map(|b| Arc::clone(&b.log));
-        let b = b.as_deref();
-        // B with its offset onto A's clock, for the map and the events
-        let b_moved = b.zip(self.log_b.as_ref().map(LogB::offset));
-        let pair_busy = self.pair_busy();
-        let axis = self.settings.time_axis;
+        let b = self
+            .others
+            .compared()
+            .map(|b| (Arc::clone(&b.log), b.offset()));
+        let letter = self.others.letter();
+        let b = b.as_ref().map(|(log, offset)| Compared {
+            log,
+            offset: *offset,
+            letter,
+        });
         let playing = self.playback.is_playing();
         // The map to the right and the events or parameters below share
         // the width and height with the plot, which takes what is left;
@@ -1781,7 +1899,7 @@ impl AftermissionApp {
             egui::Panel::right(pane_id(room, "map_panel", "map_panel_narrow"))
                 .default_size(MAP_WIDTH)
                 .max_size(pane_limit(room, ui.available_width()))
-                .show(ui, |ui| self.map_ui(ui, log, b_moved));
+                .show(ui, |ui| self.map_ui(ui, log, b));
             // A toolbar or a time too long for the column widens its panel,
             // whose edge, to see and to drag, would reach over the map.
             let mut clip = ui.clip_rect();
@@ -1805,7 +1923,7 @@ impl AftermissionApp {
                             let seek = self.events.show(
                                 ui,
                                 log,
-                                b_moved,
+                                b,
                                 &self.settings,
                                 cursor,
                                 follow,
@@ -1831,16 +1949,17 @@ impl AftermissionApp {
             .resizable(false)
             .show(ui, |ui| self.transport_ui(ui, log));
         if map_alone {
-            // without the pair's row: the plot takes in one swap a frame
-            // it is drawn in
+            // without the whole row: the plot takes in one swap a frame it
+            // is drawn in
             self.plot.out_of_sight();
-            self.map_ui(ui, log, b_moved);
+            let action = self.open_logs(log).menu_alone(ui);
+            self.map_ui(ui, log, b);
+            if let Some(action) = action {
+                self.apply(action, ui.ctx());
+            }
             return;
         }
-        let action = self
-            .log_b
-            .as_ref()
-            .and_then(|b| pair_row(ui, log, b, pair_busy, axis));
+        let action = self.open_logs(log).row(ui);
         let hint = pick_hint(self.pane_shown(Pane::Side, room), room);
         self.plot.show(ui, log, &self.settings, playing, hint);
         if let Some(action) = action {
@@ -1987,7 +2106,8 @@ impl AftermissionApp {
         if self.running().is_some() {
             self.csv_dialog = None;
         }
-        let b_open = self.log_b.is_some();
+        let b_open = !self.others.is_empty();
+        let letter = self.others.letter();
         let (Some(dialog), Some(log)) = (&mut self.csv_dialog, &self.log) else {
             return;
         };
@@ -2017,7 +2137,9 @@ impl AftermissionApp {
                     ui.monospace(name);
                 }
                 if b_open {
-                    ui.weak("B's lines are left out: the file holds A's series");
+                    ui.weak(format!(
+                        "{letter}'s lines are left out: the file holds A's series"
+                    ));
                 }
                 ui.add_enabled(
                     zoomed.is_some(),
@@ -2051,7 +2173,7 @@ impl AftermissionApp {
         if self.running().is_some() {
             self.param_dialog = None;
         }
-        let b_open = self.log_b.is_some();
+        let b_open = !self.others.is_empty();
         let (Some(dialog), Some(log)) = (&mut self.param_dialog, &self.log) else {
             return;
         };
@@ -2117,7 +2239,7 @@ impl AftermissionApp {
         if self.running().is_some() {
             self.parquet_dialog = None;
         }
-        let b_open = self.log_b.is_some();
+        let b_open = !self.others.is_empty();
         let (Some(dialog), Some(log)) = (&mut self.parquet_dialog, &self.log) else {
             return;
         };
@@ -2390,63 +2512,109 @@ fn csv_export(log: &LoadedLog, plot: &PlotPanel, range: Option<RangeInclusive<f6
     }
 }
 
-/// The row above the plot while B is open: the names of A and B, a
-/// button that closes B and one that swaps the two, which wait while
-/// `busy` says why, and how B
-/// lines up: the alignment, the offset, which a drag sets by hand and a
-/// reset takes back, the two times put together on each log's clock,
-/// what stood in for what was asked, and when the two share no time. What
-/// the user asks is returned, to apply once the panels have drawn.
-fn pair_row(
-    ui: &mut egui::Ui,
-    a: &LoadedLog,
-    b: &LogB,
+/// The logs open, for the row above the plot and the menu in it.
+struct OpenLogs<'a> {
+    a: &'a LoadedLog,
+    a_path: Option<&'a Path>,
+    others: &'a Others,
+    /// What to call each, A first and the others in order.
+    names: Vec<String>,
+    /// How the others were asked to line up with A.
+    align: Align,
+    /// Why nothing may close or swap now, while something is on its way.
     busy: Option<&'static str>,
     axis: TimeAxis,
-) -> Option<PairAction> {
-    let mut action = None;
-    // wrapped, so long names leave the controls on screen
-    ui.horizontal_wrapped(|ui| {
-        ui.strong("A");
-        ui.label(&a.name);
-        ui.add_space(12.0);
-        ui.strong("B");
-        ui.label(&b.log.name);
-        if ui
-            .add_enabled(busy.is_none(), egui::Button::new("\u{d7}").small())
-            .on_hover_text("Close B")
-            .on_disabled_hover_text(busy.unwrap_or_default())
-            .clicked()
-        {
-            action = Some(PairAction::CloseB);
-        }
-        if ui
-            .add_enabled(busy.is_none(), egui::Button::new("Swap").small())
-            .on_hover_text("Review B as A, and A as B")
-            .on_disabled_hover_text(busy.unwrap_or_default())
-            .clicked()
-        {
-            action = Some(PairAction::Swap);
-        }
-        ui.separator();
+}
+
+impl OpenLogs<'_> {
+    /// The row above the plot while a log is compared with A: the two
+    /// names, that log's a menu of the logs open when there are more, a
+    /// button that closes it and one that swaps the two, and how it lines
+    /// up: the alignment, which is for every log beside A, the offset,
+    /// which a drag sets by hand and a reset takes back, the two times put
+    /// together on each log's clock, what stood in for what was asked, and
+    /// when the two share no time. What the user asks is returned, to
+    /// apply once the panels have drawn.
+    fn row(&self, ui: &mut egui::Ui) -> Option<PairAction> {
+        let b = self.others.compared()?;
+        let letter = self.others.letter();
+        let several = self.others.len() > 1;
+        let mut action = None;
+        // wrapped, so long names leave the controls on screen
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("A");
+            let name = ui.label(self.name(0));
+            hover(name, about(self.a, self.a_path));
+            ui.add_space(12.0);
+            if several {
+                action = self.menu(ui);
+            } else {
+                ui.strong(letter.to_string());
+                let name = ui.label(self.name(self.others.compared_place() + 1));
+                hover(name, about(&b.log, b.path.as_deref()));
+            }
+            if ui
+                .add_enabled(self.busy.is_none(), egui::Button::new("\u{d7}").small())
+                .on_hover_text(format!("Close {letter}"))
+                .on_disabled_hover_text(self.busy.unwrap_or_default())
+                .clicked()
+            {
+                action = Some(PairAction::Close);
+            }
+            let (swap, swaps) = if several {
+                (
+                    "Make A",
+                    format!("Review {letter} as A, and A in its place"),
+                )
+            } else {
+                ("Swap", format!("Review {letter} as A, and A as {letter}"))
+            };
+            if ui
+                .add_enabled(self.busy.is_none(), egui::Button::new(swap).small())
+                .on_hover_text(swaps)
+                .on_disabled_hover_text(self.busy.unwrap_or_default())
+                .clicked()
+            {
+                action = Some(PairAction::Swap);
+            }
+            ui.separator();
+            if let Some(chosen) = self.lineup(ui, b, letter) {
+                action = Some(chosen);
+            }
+        });
+        action
+    }
+
+    /// The rest of the row: how `b`, called `letter`, lines up with A.
+    fn lineup(&self, ui: &mut egui::Ui, b: &Other, letter: Letter) -> Option<PairAction> {
+        let mut action = None;
         let by_hand = b.by_hand.is_some();
+        let several = self.others.len() > 1;
         let shown = if by_hand {
             "By hand"
         } else {
             b.lineup.took.label()
         };
+        let who = if several {
+            "How the logs beside A line up with it on the time axis".to_string()
+        } else {
+            format!("How {letter} lines up with A on the time axis")
+        };
         egui::ComboBox::from_id_salt("pair_align")
             .selected_text(shown)
             .show_ui(ui, |ui| {
                 for align in Align::ALL {
-                    let current = !by_hand && b.lineup.took == align;
+                    // the one asked for, which a log may have had to do
+                    // without: the text beside the box says so. With this
+                    // log set by hand, it still holds for the others.
+                    let current = self.align == align && (several || !by_hand);
                     if ui.selectable_label(current, align.label()).clicked() {
                         action = Some(PairAction::Align(align));
                     }
                 }
             })
             .response
-            .on_hover_text("How B lines up with A on the time axis");
+            .on_hover_text(who);
         let mut offset = b.offset();
         if ui
             .add(
@@ -2455,7 +2623,9 @@ fn pair_row(
                     .max_decimals(3)
                     .suffix(" s"),
             )
-            .on_hover_text("Seconds added to B's times; drag or type to set by hand")
+            .on_hover_text(format!(
+                "Seconds added to {letter}'s times; drag or type to set by hand"
+            ))
             .changed()
         {
             action = Some(PairAction::ByHand(offset));
@@ -2469,19 +2639,153 @@ fn pair_row(
         }
         if let Some((at_a, at_b)) = b.lineup.at.filter(|_| !by_hand) {
             ui.weak(format!(
-                "A {} with B {}",
-                timefmt::clock(a.wall_clock(axis), at_a, 0.01),
-                timefmt::clock(b.log.wall_clock(axis), at_b, 0.01)
+                "A {} with {letter} {}",
+                timefmt::clock(self.a.wall_clock(self.axis), at_a, 0.01),
+                timefmt::clock(b.log.wall_clock(self.axis), at_b, 0.01)
             ));
         }
-        if let Some(note) = b.lineup.note.as_deref().filter(|_| !by_hand) {
-            ui.weak(note);
+        if let Some(note) = b.lineup.note.filter(|_| !by_hand) {
+            ui.weak(note.text(letter));
         }
-        if let Some(apart) = align::apart(a.time_range(), b.log.time_range(), b.offset()) {
-            ui.colored_label(ui.visuals().warn_fg_color, apart);
+        if let Some(apart) = align::apart(self.a.time_range(), b.log.time_range(), b.offset()) {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!("{letter} {apart}; nothing overlaps"),
+            );
         }
-    });
-    action
+        action
+    }
+
+    /// The menu by itself, for a pane that has the window to itself: with
+    /// two or more logs beside A there is one to pick there too.
+    fn menu_alone(&self, ui: &mut egui::Ui) -> Option<PairAction> {
+        if self.others.len() > 1 {
+            self.menu(ui)
+        } else {
+            None
+        }
+    }
+
+    /// The name of the log compared, as a button that lists every log open
+    /// and compares the one clicked.
+    fn menu(&self, ui: &mut egui::Ui) -> Option<PairAction> {
+        let b = self.others.compared()?;
+        let mut action = None;
+        let title = format!(
+            "{} {} \u{23f7}",
+            self.others.letter(),
+            self.name(self.others.compared_place() + 1)
+        );
+        let window = ui.ctx().content_rect().size();
+        // a click on A's row, which picks nothing, leaves the menu open
+        let config = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        let (button, _) = egui::containers::menu::MenuButton::new(title)
+            .config(config)
+            .ui(ui, |ui| {
+                // as wide as the rows need where the window has the room
+                ui.set_max_width((window.x - 32.0).min(720.0));
+                ui.style_mut().override_text_style = Some(egui::TextStyle::Monospace);
+                egui::ScrollArea::vertical()
+                    .max_height(window.y * 0.7)
+                    .show(ui, |ui| {
+                        let rows = self.menu_rows();
+                        let compared = self.others.compared_place();
+                        let mut rows = rows.into_iter();
+                        if let Some(text) = rows.next() {
+                            // there is nothing to compare A with in A
+                            let row = egui::Button::selectable(false, text)
+                                .stroke(egui::Stroke::NONE)
+                                .wrap()
+                                .sense(egui::Sense::hover());
+                            hover(ui.add(row), about(self.a, self.a_path));
+                        }
+                        for (place, (text, other)) in rows.zip(self.others.iter()).enumerate() {
+                            let row = egui::Button::selectable(place == compared, text).wrap();
+                            let row = hover(ui.add(row), about(&other.log, other.path.as_deref()));
+                            if row.clicked() {
+                                action = Some(PairAction::Pick(place));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+        hover(button, about(&b.log, b.path.as_deref()));
+        action
+    }
+
+    /// The rows of the menu, A first: letter, ID, name, how the log lines
+    /// up, and where it lies when it shares no time with A. Padded into
+    /// columns, for a font whose characters are all as wide.
+    fn menu_rows(&self) -> Vec<String> {
+        let id = |log: &LoadedLog| log.sysid().map_or_default(|id| format!("ID {id}"));
+        let logs = std::iter::once(self.a).chain(self.others.iter().map(|other| &*other.log));
+        let ids: Vec<String> = logs.map(id).collect();
+        let widest = |texts: &[String]| texts.iter().map(|s| s.chars().count()).max();
+        let id_width = widest(&ids).unwrap_or_default();
+        let name_width = widest(&self.names).unwrap_or_default();
+        let hows = std::iter::once(String::new()).chain(self.others.iter().map(|other| {
+            let apart = align::apart(self.a.time_range(), other.log.time_range(), other.offset());
+            match apart {
+                Some(apart) => format!("{}   {apart}", placed(other)),
+                None => placed(other),
+            }
+        }));
+        let letters = std::iter::once(Letter::A).chain((0..).map(Letter::of_other));
+        letters
+            .zip(&ids)
+            .zip(&self.names)
+            .zip(hows)
+            .map(|(((letter, id), name), how)| {
+                // no column of IDs when no log has one
+                let id = if id_width == 0 {
+                    String::new()
+                } else {
+                    format!("{id:id_width$}   ")
+                };
+                format!("{letter}   {id}{name:name_width$}   {how}")
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// What the log at `place` is called, A at 0.
+    fn name(&self, place: usize) -> &str {
+        self.names.get(place).map_or("", String::as_str)
+    }
+}
+
+/// How a log beside A was placed, as the menu says it: `by UTC, +12.0 s`.
+fn placed(other: &Other) -> String {
+    let how = match other.by_hand {
+        Some(_) => "by hand",
+        // By UTC puts no two times together, and needs none
+        None if other.lineup.at.is_none() && other.lineup.took != Align::Utc => {
+            return "nothing to line up".to_string();
+        }
+        None => other.lineup.took.phrase(),
+    };
+    // to the tenth, and no minus on a zero
+    let tenths = (other.offset() * 10.0).round() / 10.0 + 0.0;
+    format!("{how}, {tenths:+.1} s")
+}
+
+/// What a hover on a log's name adds to it: the whole path, and the
+/// vehicle's ID. None when neither is known.
+fn about(log: &LoadedLog, path: Option<&Path>) -> Option<String> {
+    let path = path.map(|path| path.display().to_string());
+    let id = log.sysid().map(|id| format!("MAVLink system ID {id}"));
+    let lines: Vec<String> = path.into_iter().chain(id).collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// `response` with a hover that says `text`, if there is any.
+fn hover(response: egui::Response, text: Option<String>) -> egui::Response {
+    match text {
+        Some(text) => response.on_hover_text(text),
+        None => response,
+    }
 }
 
 /// The line an export's window starts with while B is open: the log it
@@ -2502,10 +2806,12 @@ fn drop_text(files: usize) -> &'static str {
     }
 }
 
-/// The window's title: `flight.bin - Aftermission`, and with B open
-/// `flight.bin vs baseline.bin - Aftermission`.
-fn window_title(a: &str, b: Option<&str>) -> String {
-    match b {
+/// The window's title: `flight.bin - Aftermission`, with another log
+/// `compared` `flight.bin vs baseline.bin - Aftermission`, and with `more`
+/// open besides `flight.bin vs baseline.bin and 2 more - Aftermission`.
+fn window_title(a: &str, compared: Option<&str>, more: usize) -> String {
+    match compared {
+        Some(b) if more > 0 => format!("{a} vs {b} and {more} more - Aftermission"),
         Some(b) => format!("{a} vs {b} - Aftermission"),
         None => format!("{a} - Aftermission"),
     }
@@ -2638,7 +2944,7 @@ const OPEN_SHORTCUT: egui::KeyboardShortcut =
 const CLOSE_SHORTCUT: egui::KeyboardShortcut =
     egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::W);
 /// The hover text of File > Close.
-const CLOSE_HINT: &str = "Close the log, and B with it, and go back to the start screen";
+const CLOSE_HINT: &str = "Close the log, and any beside it, and go back to the start screen";
 /// The widest the start screen's column of text gets, in points: about
 /// 70 characters a line at the body size, past which a centered
 /// paragraph is hard to read.
@@ -2700,12 +3006,17 @@ fn drop_hint(platform: Platform, shortcut: &str) -> String {
     }
 }
 
+/// Why no more logs open beside A.
+fn full_text() -> String {
+    format!("{MAX_LOGS} logs are open, as many as may be: close one first.")
+}
+
 /// What an item that waits for a job says while it waits.
 const WAIT_JOB: &str = "Wait for the running job";
 
 /// Why an export item is disabled: a running job comes first, then no log
 /// to export from, then what the item itself lacks.
-fn disabled_reason(idle: bool, has_log: bool, reason: &'static str) -> &'static str {
+fn disabled_reason(idle: bool, has_log: bool, reason: &str) -> &str {
     if !idle {
         WAIT_JOB
     } else if !has_log {
@@ -4086,7 +4397,7 @@ mod tests {
         app.job = Some(Job::open_bytes(
             "flight.bin".into(),
             crate::model::testlog::bytes(),
-            Slot::A,
+            Letter::A,
             ctx.clone(),
         ));
         assert_eq!(
@@ -4175,28 +4486,32 @@ mod tests {
         assert!(app.settings.recent.is_empty());
     }
 
-    /// Open `path` as B in `app` and wait until the job is done.
+    /// Open `path` beside A in `app` and wait until the job is done.
     fn compare(app: &mut AftermissionApp, path: &Path) {
         let ctx = Context::default();
         app.compare_path(path, &ctx);
-        assert!(app.job.is_some(), "B opens in the background");
+        assert!(app.job.is_some(), "it opens in the background");
         wait(app, &ctx);
     }
 
     #[test]
-    fn the_title_names_a_and_b() {
+    fn the_title_names_a_and_the_log_compared() {
         assert_eq!(
-            window_title("flight.bin", None),
+            window_title("flight.bin", None, 0),
             "flight.bin - Aftermission"
         );
         assert_eq!(
-            window_title("flight.bin", Some("baseline.bin")),
+            window_title("flight.bin", Some("baseline.bin"), 0),
             "flight.bin vs baseline.bin - Aftermission"
+        );
+        assert_eq!(
+            window_title("flight1.bin", Some("flight3.bin"), 2),
+            "flight1.bin vs flight3.bin and 2 more - Aftermission"
         );
     }
 
     #[test]
-    fn compare_with_opens_b_beside_a_and_a_new_a_closes_it() {
+    fn compare_with_adds_a_log_beside_a_and_a_new_a_closes_them_all() {
         use crate::model::SeriesKey;
 
         let dir = tempfile::tempdir().unwrap();
@@ -4236,21 +4551,31 @@ mod tests {
         });
         app.param_dialog = None;
 
-        // a second one replaces B, and A stays
+        // a second one opens as C and is the one compared; A and B stay
         let other = dir.path().join("other.bin");
         std::fs::write(&other, crate::model::testlog::bytes()).unwrap();
         compare(&mut app, &other);
         assert_eq!(app.log().unwrap().name, "flight.bin");
         assert_eq!(app.log_b().unwrap().name, "other.bin");
+        assert_eq!(app.others.len(), 2);
+        assert_eq!(
+            app.title(),
+            "flight.bin vs other.bin and 1 more - Aftermission"
+        );
         assert_eq!(app.plot().playhead(), Some(2.1));
+        assert_eq!(
+            app.settings.recent,
+            [other.clone(), baseline.clone(), a_path.clone()]
+        );
 
-        // a B that fails names B, and leaves A and the B before it
+        // one that fails is named by the letter it would have had, and
+        // leaves the logs open as they were
         let gone = dir.path().join("gone.bin");
         app.compare_path(&gone, &ctx);
         wait(&mut app, &ctx);
         let error = app.error.clone().unwrap();
         assert!(
-            error.starts_with(&format!("B: {}", gone.display())),
+            error.starts_with(&format!("D: {}", gone.display())),
             "{error}"
         );
         assert_eq!(app.log().unwrap().name, "flight.bin");
@@ -4259,7 +4584,7 @@ mod tests {
             harness.get_by_label(error.as_str());
         });
 
-        // an A that fails leaves both
+        // an A that fails leaves them all
         app.open_path(&gone, &ctx);
         wait(&mut app, &ctx);
         let error = app.error.clone().unwrap();
@@ -4267,11 +4592,12 @@ mod tests {
         assert_eq!(app.log().unwrap().name, "flight.bin");
         assert_eq!(app.log_b().unwrap().name, "other.bin");
 
-        // an A that lands closes B
+        // an A that lands closes the others
+        assert_eq!(app.others.len(), 2);
         reopen(&mut app, &a_path);
         assert!(app.log_b().is_none());
         with_ui(&mut app, |harness| {
-            assert!(harness.query_by_label("other.bin").is_none());
+            assert!(harness.query_by_label_contains("other.bin").is_none());
         });
     }
 
@@ -4316,11 +4642,11 @@ mod tests {
             instance: None,
         });
         compare(&mut app, &b_path);
-        let offset = |app: &AftermissionApp| app.log_b.as_ref().unwrap().offset();
+        let offset = |app: &AftermissionApp| app.others.compared().unwrap().offset();
 
         // at arming, the default: A armed at 2.03 s, and B, with no
         // arming, lines up at its start, 10 s, which the row names
-        let lineup = &app.log_b.as_ref().unwrap().lineup;
+        let lineup = &app.others.compared().unwrap().lineup;
         assert_eq!(lineup.took, Align::Arming);
         assert!((offset(&app) + 7.97).abs() < 1e-9, "{}", offset(&app));
         with_ui(&mut app, |harness| {
@@ -4376,10 +4702,10 @@ mod tests {
         // row says why, and the choice made stays for the next pair
         app.apply(PairAction::Align(Align::Utc), &ctx);
         assert_eq!(app.settings.align, Align::Utc);
-        let lineup = &app.log_b.as_ref().unwrap().lineup;
+        let lineup = &app.others.compared().unwrap().lineup;
         assert_eq!(lineup.took, Align::Arming);
         assert_eq!(
-            lineup.note.as_deref(),
+            lineup.note.map(|note| note.text(Letter::B)).as_deref(),
             Some(
                 "No GPS time in either log; lined up at arming. No arming in B; its start stands in"
             )
@@ -4392,11 +4718,14 @@ mod tests {
             assert_eq!(offset(&app).to_bits(), before.to_bits(), "{typed}");
         }
 
-        // a hand offset goes when B is replaced
+        // a hand offset is its log's own: a log opened after it has none,
+        // and closing that one comes back to it
         app.apply(PairAction::ByHand(3.0), &ctx);
         compare(&mut app, &b_path);
-        assert_eq!(app.log_b.as_ref().unwrap().by_hand, None);
+        assert_eq!(app.others.compared().unwrap().by_hand, None);
         assert!((offset(&app) + 7.97).abs() < 1e-9);
+        app.close_compared(&ctx);
+        assert_eq!(app.others.compared().unwrap().by_hand, Some(3.0));
 
         // the CSV window says B's lines stay out of the file
         app.csv_dialog = Some(CsvDialog::default());
@@ -4408,7 +4737,7 @@ mod tests {
         // closing B fits the map to A's track again
         with_ui(&mut app, |_| {});
         assert!(!app.map.fits());
-        app.close_b(&ctx);
+        app.close_compared(&ctx);
         assert!(app.map.fits());
     }
 
@@ -4432,17 +4761,19 @@ mod tests {
         compare(&mut app, &b_path);
         app.apply(PairAction::ByHand(-8.0), &ctx);
 
-        // not while a job runs: B could land in a slot that changed. The
-        // alignment and a hand offset apply meanwhile, and the B that
-        // lands takes the alignment chosen, with no hand offset
+        // not while a job runs: a log could land under a letter that
+        // changed. The alignment and a hand offset apply meanwhile, and the
+        // log that lands takes the alignment chosen, with no hand offset
         app.compare_path(&b_path, &ctx);
         app.apply(PairAction::Swap, &ctx);
         assert_eq!(app.log().unwrap().name, "flight.bin");
         app.apply(PairAction::Align(Align::Start), &ctx);
         app.apply(PairAction::ByHand(-3.0), &ctx);
         wait(&mut app, &ctx);
-        let b = app.log_b.as_ref().unwrap();
+        let b = app.others.compared().unwrap();
         assert_eq!((b.lineup.took, b.by_hand), (Align::Start, None));
+        app.close_compared(&ctx);
+        assert_eq!(app.others.compared().unwrap().by_hand, Some(-3.0));
         app.apply(PairAction::Align(Align::Arming), &ctx);
 
         app.apply(PairAction::ByHand(-8.0), &ctx);
@@ -4453,13 +4784,13 @@ mod tests {
         });
         assert_eq!(app.log().unwrap().name, "b.bin");
         assert_eq!(app.log_b().unwrap().name, "flight.bin");
-        let b = app.log_b.as_ref().unwrap();
+        let b = app.others.compared().unwrap();
         assert_eq!(b.by_hand, Some(8.0));
         // worked out afresh the other way round: A's start, 10 s, with
         // B's arming at 2.03 s
         assert!((b.lineup.offset - 7.97).abs() < 1e-9, "{}", b.lineup.offset);
         assert_eq!(
-            b.lineup.note.as_deref(),
+            b.lineup.note.map(|note| note.text(Letter::B)).as_deref(),
             Some("No arming in A; its start stands in")
         );
         // the plot keeps both series, pitch for B's side alone, and the
@@ -4473,7 +4804,7 @@ mod tests {
         // and back, as it was
         app.apply(PairAction::Swap, &ctx);
         assert_eq!(app.log().unwrap().name, "flight.bin");
-        assert_eq!(app.log_b.as_ref().unwrap().by_hand, Some(-8.0));
+        assert_eq!(app.others.compared().unwrap().by_hand, Some(-8.0));
         assert_eq!(app.plot().selected.len(), 2);
         assert!(!app.plot().selected[1].data.xs.is_empty());
         let playhead = app.plot().playhead().unwrap();
@@ -4481,7 +4812,7 @@ mod tests {
 
         // closing B takes the series only B had along
         app.apply(PairAction::Swap, &ctx);
-        app.close_b(&ctx);
+        app.close_compared(&ctx);
         assert_eq!(app.plot().selected.len(), 1);
     }
 
@@ -4559,26 +4890,420 @@ mod tests {
         });
         app.filter.clear();
 
-        // a new B, the same file opened again, is another log: only B's
-        // id changes, and the list, emptied by hand, is worked out anew
+        // the same file opened again is another log, C: only B's id
+        // changes, and the list, emptied by hand, is worked out anew
         app.only_in_b.as_mut().unwrap().types.clear();
         compare(&mut app, &b_path);
         with_ui(&mut app, |harness| {
-            harness.get_by_label("Only in B (3)");
+            harness.get_by_label("Only in C (3)");
+            harness.get_by_label("C VIBE.VibeX");
         });
         let new_b = app.log_b().unwrap().id;
         assert_ne!(new_b, ids.1);
         assert_eq!(app.only_in_b.as_ref().unwrap().pair, (ids.0, new_b));
         assert_eq!(types(&app), 3);
 
-        // Close B takes the section and B's series away
-        app.close_b(&ctx);
+        // closing them takes the section and B's series away
+        app.close_others(&ctx);
         with_ui(&mut app, |harness| {
             assert!(harness.query_by_label("Only in B (3)").is_none());
         });
         assert!(app.only_in_b.is_none());
         assert!(!app.plot().is_selected_b(&vibe));
         assert_eq!(app.plot().selected.len(), 1);
+    }
+
+    /// `flight.bin` as A with `named` files beside it, each of its bytes,
+    /// the last compared.
+    fn beside(dir: &Path, named: &[(&str, Vec<u8>)]) -> AftermissionApp {
+        let mut app = opened(dir);
+        for (name, bytes) in named {
+            let path = dir.join(name).components().collect::<PathBuf>();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            compare(&mut app, &path);
+            assert!(app.error.is_none(), "{:?}", app.error);
+        }
+        app
+    }
+
+    /// What the logs beside A are called, the one compared in brackets.
+    fn places(app: &AftermissionApp) -> Vec<String> {
+        let compared = app.others.compared_place();
+        app.others
+            .iter()
+            .enumerate()
+            .map(|(place, other)| {
+                let name = &other.log.name;
+                if place == compared {
+                    format!("[{name}]")
+                } else {
+                    name.clone()
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_menu_picks_the_log_compared_and_every_panel_says_its_letter() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = beside(
+            dir.path(),
+            &[
+                ("b.bin", testlog::b_bytes()),
+                ("c.bin", testlog::vehicle_bytes("MAV_SYSID", 3.0)),
+                ("d.bin", testlog::bytes()),
+            ],
+        );
+        app.toggle_series(crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        });
+        // set by hand, c.bin starts long after A ends
+        app.apply(PairAction::Pick(1), &Context::default());
+        app.apply(PairAction::ByHand(60.0), &Context::default());
+        app.apply(PairAction::Pick(2), &Context::default());
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("Make A");
+            harness.get_by_label("D's events");
+            assert!(harness.query_all_by_label("ATT.Roll (deg) (D)").count() > 0);
+            harness.get_by_label("D d.bin \u{23f7}").click();
+            harness.run();
+            // every log open, A first, in columns
+            harness.get_by_label("A          flight.bin");
+            harness.get_by_label("B          b.bin        at arming, -8.0 s");
+            harness.get_by_label("D          d.bin        at arming, +0.0 s");
+            // A's row is no choice
+            harness.get_by_label("A          flight.bin").click();
+            harness.run();
+            harness
+                .get_by_label("C   ID 3   c.bin        by hand, +60.0 s   starts 58 s after A ends")
+                .click();
+            harness.run();
+            assert!(harness.query_by_label("A          flight.bin").is_none());
+            harness.get_by_label("C c.bin \u{23f7}");
+            harness.get_by_label("C's events");
+            harness.get_by_label("C starts 58 s after A ends; nothing overlaps");
+            // the table's column
+            harness.get_by_label("Parameters").click();
+            harness.run();
+            harness.get_by_label("C");
+        });
+        assert_eq!(places(&app), ["b.bin", "[c.bin]", "d.bin"]);
+        assert_eq!(app.title(), "flight.bin vs c.bin and 2 more - Aftermission");
+    }
+
+    #[test]
+    fn a_log_picked_leaves_the_screen_as_it_is_and_one_that_lands_does_not() {
+        use crate::model::{SeriesKey, testlog};
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = beside(
+            dir.path(),
+            &[
+                ("b.bin", testlog::bytes()),
+                ("c.bin", testlog::b_extra_bytes()),
+            ],
+        );
+        let vibe = SeriesKey {
+            type_name: "VIBE".into(),
+            field: "VibeX".into(),
+            instance: None,
+        };
+        app.plot.toggle_b(vibe);
+        let filled = |app: &AftermissionApp| -> Vec<bool> {
+            app.plot()
+                .selected
+                .iter()
+                .map(|s| s.data_b.is_some())
+                .collect()
+        };
+        assert_eq!(filled(&app), [true]);
+        assert_eq!(app.unplotted(), "C's lines are not exported");
+        app.plot.seek(2.1);
+        with_ui(&mut app, |_| {});
+        assert!(!app.map.fits());
+        assert!(app.events.highlights());
+
+        // B logs no VIBE: the series stays, empty, and says so
+        app.pick(0, &ctx);
+        assert!(!app.map.fits(), "the map's view stays");
+        assert!(!app.events.highlights(), "it may name an event of C's");
+        assert_eq!(filled(&app), [false]);
+        assert_eq!(app.unplotted(), "Plot a series first", "B has no line");
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("VIBE.VibeX").hover();
+            harness.run();
+            harness.get_by_label("not in A or B");
+        });
+        // through Make A and back too, and C fills it again
+        app.apply(PairAction::Swap, &ctx);
+        assert_eq!(filled(&app), [false]);
+        app.apply(PairAction::Swap, &ctx);
+        app.pick(1, &ctx);
+        assert_eq!(filled(&app), [true]);
+
+        // a log that lands, or closes, sets the pair up afresh
+        app.pick(0, &ctx);
+        app.close_compared(&ctx);
+        assert_eq!(places(&app), ["[c.bin]"]);
+        assert_eq!(filled(&app), [true], "C, B now, has it");
+        assert!(app.map.fits());
+        compare(&mut app, &dir.path().join("b.bin"));
+        assert!(app.plot().selected.is_empty());
+        assert!(app.map.fits());
+    }
+
+    #[test]
+    fn the_alignment_is_for_every_log_and_clears_every_hand_offset() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = beside(
+            dir.path(),
+            &[("b.bin", testlog::b_bytes()), ("c.bin", testlog::bytes())],
+        );
+        app.apply(PairAction::ByHand(5.0), &ctx);
+        app.pick(0, &ctx);
+        app.apply(PairAction::ByHand(6.0), &ctx);
+        // set by hand, B still shows the choice that holds for the others
+        assert_eq!(marked(&mut app), ["At arming"]);
+        app.apply(PairAction::Align(Align::Start), &ctx);
+        let offsets: Vec<f64> = app.others.iter().map(Other::offset).collect();
+        assert!(app.others.iter().all(|other| other.by_hand.is_none()));
+        assert!((offsets[0] + 9.0).abs() < 1e-9 && offsets[1].abs() < 1e-9);
+        // picking is no choice of alignment, and waits for no job
+        let release = hold_job(&mut app, &ctx, dir.path().join("out.csv"));
+        app.apply(PairAction::Pick(1), &ctx);
+        assert_eq!(places(&app), ["b.bin", "[c.bin]"]);
+        // the rest does wait
+        app.apply(PairAction::Close, &ctx);
+        app.apply(PairAction::Swap, &ctx);
+        app.close_others(&ctx);
+        assert_eq!(places(&app), ["b.bin", "[c.bin]"]);
+        assert_eq!(app.log().unwrap().name, "flight.bin");
+        release.send(()).unwrap();
+        wait(&mut app, &ctx);
+
+        // a pair has no others for the choice to hold for
+        app.close_compared(&ctx);
+        app.apply(PairAction::ByHand(6.0), &ctx);
+        assert!(marked(&mut app).is_empty());
+    }
+
+    /// The choices marked in the alignment box, opened while the log
+    /// compared is set by hand.
+    fn marked(app: &mut AftermissionApp) -> Vec<&'static str> {
+        let mut marked = Vec::new();
+        with_ui(app, |harness| {
+            align_box(harness, "By hand").click();
+            harness.run();
+            let on = |align: &Align| {
+                harness
+                    .get_by_label(align.label())
+                    .accesskit_node()
+                    .toggled()
+                    == Some(egui::accesskit::Toggled::True)
+            };
+            marked = Align::ALL
+                .iter()
+                .filter(|a| on(a))
+                .map(|a| a.label())
+                .collect();
+        });
+        marked
+    }
+
+    #[test]
+    fn make_a_exchanges_the_two_and_lines_the_rest_up_again() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = beside(
+            dir.path(),
+            &[
+                ("b.bin", testlog::bytes()),
+                ("c.bin", testlog::b_bytes()),
+                ("d.bin", testlog::bytes()),
+            ],
+        );
+        app.pick(1, &Context::default());
+        let offsets = |app: &AftermissionApp| -> Vec<f64> {
+            let tenths = |other: &Other| (other.offset() * 100.0).round() / 100.0;
+            app.others.iter().map(tenths).collect()
+        };
+        assert_eq!(offsets(&app), [0.0, -7.97, 0.0]);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("Make A").click();
+            harness.run();
+        });
+        assert_eq!(app.log().unwrap().name, "c.bin");
+        assert_eq!(places(&app), ["b.bin", "[flight.bin]", "d.bin"]);
+        assert_eq!(offsets(&app), [7.97, 7.97, 7.97]);
+        // the paths went along: the file that is A now is C's
+        assert_eq!(app.log_path, Some(dir.path().join("c.bin")));
+        app.apply(PairAction::Swap, &Context::default());
+        assert_eq!(app.log().unwrap().name, "flight.bin");
+        assert_eq!(places(&app), ["b.bin", "[c.bin]", "d.bin"]);
+        assert_eq!(offsets(&app), [0.0, -7.97, 0.0]);
+    }
+
+    #[test]
+    fn the_file_menu_closes_the_log_compared_or_all_the_others() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let named = ["b.bin", "c.bin", "d.bin"].map(|name| (name, testlog::bytes()));
+        let mut app = beside(dir.path(), &named);
+        app.pick(1, &Context::default());
+        let item = |app: &mut AftermissionApp, label: &str| {
+            with_ui(app, |harness| {
+                harness.get_by_label("File").click();
+                harness.run();
+                harness.get_by_label(label).click();
+                harness.run();
+            });
+        };
+        item(&mut app, "Close C");
+        assert_eq!(places(&app), ["[b.bin]", "d.bin"]);
+        item(&mut app, "Close the others");
+        assert!(app.others.is_empty());
+        assert_eq!(app.title(), "flight.bin - Aftermission");
+        // with one beside A there are no others to close
+        compare(&mut app, &dir.path().join("b.bin"));
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("File").click();
+            harness.run();
+            harness.get_by_label("Close B");
+            assert!(harness.query_by_label("Close the others").is_none());
+        });
+    }
+
+    #[test]
+    fn logs_of_one_name_show_their_folders_and_a_hover_the_path_and_id() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = beside(
+            dir.path(),
+            &[
+                ("v1/12.BIN", testlog::vehicle_bytes("MAV_SYSID", 1.0)),
+                ("v2/12.BIN", testlog::vehicle_bytes("SYSID_THISMAV", 2.0)),
+            ],
+        );
+        let short = |folder: &str| Path::new(folder).join("12.BIN").display().to_string();
+        let (v1, v2) = (short("v1"), short("v2"));
+        assert_eq!(
+            app.title(),
+            format!("flight.bin vs {v2} and 1 more - Aftermission")
+        );
+        let about = |folder: &str, id: u8| {
+            let path = dir.path().join(folder).join("12.BIN");
+            format!("{}\nMAVLink system ID {id}", path.display())
+        };
+        with_ui(&mut app, |harness| {
+            let menu = format!("C {v2} \u{23f7}");
+            harness.get_by_label(&menu).hover();
+            harness.run();
+            harness.get_by_label(&about("v2", 2));
+            harness.get_by_label(&menu).click();
+            harness.run();
+            let row = format!("B   ID 1   {v1}    at arming, +1.0 s");
+            harness.get_by_label(&row).hover();
+            harness.run();
+            harness.get_by_label(&about("v1", 1));
+        });
+
+        // a pair, with no menu, shows them on its names
+        app.close_compared(&Context::default());
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("12.BIN").hover();
+            harness.run();
+            harness.get_by_label(&about("v1", 1));
+        });
+    }
+
+    #[test]
+    fn a_pane_with_the_window_to_itself_keeps_the_menu_of_the_logs() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let named = [("b.bin", testlog::bytes()), ("c.bin", testlog::bytes())];
+        let mut harness = in_browser(beside(dir.path(), &named));
+        window(&mut harness, 375.0, 700.0);
+        for pane in ["Map", FIELDS_LABEL] {
+            press(&mut harness, pane);
+            assert!(harness.query_by_label("Make A").is_none(), "{pane}");
+            press(&mut harness, "C c.bin \u{23f7}");
+            // the rows wrap inside the window
+            let row = harness.get_by_label_contains("B   b.bin").rect();
+            assert!(harness.ctx.content_rect().contains_rect(row), "{row:?}");
+            harness.get_by_label_contains("B   b.bin").click();
+            harness.run();
+            assert_eq!(places(harness.state()), ["[b.bin]", "c.bin"]);
+            // and back, for the pane after it
+            press(&mut harness, "B b.bin \u{23f7}");
+            harness.get_by_label_contains("C   c.bin").click();
+            harness.run();
+            press(&mut harness, pane);
+        }
+        // a pair has nothing to pick
+        harness.state_mut().close_compared(&Context::default());
+        press(&mut harness, "Map");
+        assert!(harness.query_by_label_contains("\u{23f7}").is_none());
+    }
+
+    #[test]
+    fn at_the_most_logs_no_other_opens_until_one_closes() {
+        use crate::picks::Picked;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let path = dir.path().join("flight.bin");
+        for _ in 1..MAX_LOGS {
+            compare(&mut app, &path);
+        }
+        assert_eq!(app.others.letter().to_string(), "L");
+        let ctx = Context::default();
+        app.compare_path(&path, &ctx);
+        assert!(app.job.is_none(), "no place for it");
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("File").click();
+            harness.run();
+            let item = harness.get_by_label("Compare with\u{2026}");
+            assert!(item.accesskit_node().is_disabled());
+            item.hover();
+            harness.run();
+            harness.get_by_label(&full_text());
+        });
+        // a browser's chooser opened while there was room still answers
+        let (pick, tx) = app.picks.start(Slot::Other);
+        tx.send(Picked::Chosen {
+            pick,
+            name: "late.bin".into(),
+        })
+        .unwrap();
+        pick_frame(
+            &mut app,
+            Picked::File {
+                pick,
+                name: "late.bin".into(),
+                bytes: crate::model::testlog::bytes(),
+            },
+        );
+        assert!(app.armed.is_none() && app.job.is_none());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("late.bin did not open. 12 logs are open, as many as may be: close one first.")
+        );
+        app.close_compared(&ctx);
+        compare(&mut app, &path);
+        assert!(app.others.is_full());
     }
 
     #[test]
@@ -4630,7 +5355,7 @@ mod tests {
         // 2.03 s, so B's times draw 7.97 s earlier; A's run 1 s to 2.33 s
         let seeks = [(10.1, 2.13), (20.0, 2.33), (0.0, 1.0)];
         for (b_time, a_time) in seeks {
-            app.seek_to(Slot::B, b_time);
+            app.seek_to(Slot::Other, b_time);
             let playhead = app.plot().playhead().unwrap();
             assert!((playhead - a_time).abs() < 1e-9, "{b_time}: {playhead}");
         }
@@ -4783,7 +5508,7 @@ mod tests {
             app.notice.as_ref().map(|n| n.text.as_str()),
             Some("Still busy: Writing held.csv\u{2026}")
         );
-        app.close_b(&ctx);
+        app.close_compared(&ctx);
         assert!(app.log_b().is_some());
         // and the menu's items that open a log, or close one, wait with it
         let close = close_item();
@@ -4861,7 +5586,7 @@ mod tests {
         .unwrap();
         frame(&mut app, &ctx);
         assert_eq!(app.pair_busy(), Some("Wait for the file being read"));
-        app.close_b(&ctx);
+        app.close_compared(&ctx);
         assert!(app.log_b().is_some());
         // and so does Swap
         let a_name = app.log().unwrap().name.clone();
@@ -5025,7 +5750,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
         let ctx = Context::default();
-        let (pick, tx) = app.picks.start(Slot::B);
+        let (pick, tx) = app.picks.start(Slot::Other);
         tx.send(Picked::Chosen {
             pick,
             name: "baseline.bin".into(),
@@ -5050,8 +5775,8 @@ mod tests {
         assert_eq!(app.log_b().unwrap().name, "baseline.bin");
         assert_eq!(app.settings.recent.len(), 1, "no path to offer again");
 
-        // a B that cannot be read, or a chooser refused, says it was B's
-        let (pick, tx) = app.picks.start(Slot::B);
+        // the next that cannot be read, or a chooser refused, is C's
+        let (pick, tx) = app.picks.start(Slot::Other);
         tx.send(Picked::Chosen {
             pick,
             name: "photos".into(),
@@ -5067,25 +5792,25 @@ mod tests {
         );
         assert_eq!(
             app.error.as_deref(),
-            Some("B: photos: the browser could not read it.")
+            Some("C: photos: the browser could not read it.")
         );
-        let (pick, _) = app.picks.start(Slot::B);
+        let (pick, _) = app.picks.start(Slot::Other);
         pick_frame(&mut app, Picked::Refused { pick });
         assert_eq!(
             app.error.as_deref(),
-            Some("The browser did not open the file chooser for B. Try again.")
+            Some("The browser did not open the file chooser for C. Try again.")
         );
         assert_eq!(app.log_b().unwrap().name, "baseline.bin");
 
         // an A armed while a B is read drops the read, which lands nowhere
-        let (pick, tx) = app.picks.start(Slot::B);
+        let (pick, tx) = app.picks.start(Slot::Other);
         tx.send(Picked::Chosen {
             pick,
             name: "other.bin".into(),
         })
         .unwrap();
         frame(&mut app, &ctx);
-        assert_eq!(app.picks.reading(), Some(("other.bin", Slot::B)));
+        assert_eq!(app.picks.reading(), Some(("other.bin", Slot::Other)));
         app.arm_demo(&ctx);
         assert!(app.picks.reading().is_none());
         tx.send(Picked::File {
@@ -5399,7 +6124,7 @@ mod tests {
             app.job = Some(Job::open_bytes(
                 "flight.bin".into(),
                 crate::model::testlog::bytes(),
-                Slot::A,
+                Letter::A,
                 ctx.clone(),
             ));
             wait(app, &ctx);
@@ -5461,7 +6186,7 @@ mod tests {
         app.apply(PairAction::Swap, &ctx);
         assert_eq!(app.log().unwrap().name, "own.bin");
         assert_eq!(picked(&app), DEMO_PICKS);
-        app.close_b(&ctx);
+        app.close_compared(&ctx);
         assert!(app.log_b().is_none());
         assert_eq!(picked(&app), DEMO_PICKS);
         reopen(&mut app, &own);
@@ -6327,7 +7052,7 @@ mod tests {
         std::fs::write(&wrong, b"not a log").unwrap();
         let says = "notes.txt holds no dataflash records. Aftermission opens ArduPilot \
                     dataflash logs (.bin).";
-        let b_says = format!("B: {says}");
+        let b_says = format!("C: {says}");
 
         // with nothing open, the start screen says so
         let mut app = AftermissionApp::default();
@@ -6356,7 +7081,8 @@ mod tests {
             assert_eq!(app.plot().playhead(), Some(1.0));
             assert_eq!(app.settings.recent, recent);
         };
-        // as A, as the A of a pair, whose good B stays closed too, and as B
+        // as A, as the A of a pair, whose good B stays closed too, and
+        // beside the two open, as C
         app.open_path(&wrong, &ctx);
         wait(&mut app, &ctx);
         unchanged(&app);
@@ -6403,7 +7129,7 @@ mod tests {
         wait(&mut app, &ctx);
         assert_eq!(app.log().unwrap().name, "flight.bin");
         assert!(app.log_b().is_none());
-        assert_eq!(app.error.as_deref(), Some(b_says.as_str()));
+        assert_eq!(app.error, Some(format!("B: {says}")));
     }
 
     /// The README's pictures, rendered from the demo log by the real UI.
@@ -6552,7 +7278,7 @@ mod tests {
         // a moment on a leg flown east by both, each leaning into the wind
         let (a, b) = (app.log().unwrap(), app.log_b().unwrap());
         let (a_pitch, b_pitch) = (a.series(&pitch).unwrap(), b.series(&pitch).unwrap());
-        let offset = app.log_b.as_ref().unwrap().offset();
+        let offset = app.others.compared().unwrap().offset();
         let moment = a_pitch
             .xs
             .iter()

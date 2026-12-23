@@ -146,25 +146,33 @@ The tool is early. What works today:
   value first; a click on a change seeks the plot and the map to it.
   Toggles narrow the table to parameters off their default or changed
   after boot, and a filter to a name.
-- **Comparing two logs**: File > Compare with… opens a second log, B,
+- **Comparing logs**: File > Compare with… opens a second log, B,
   beside the one under review, A, named in a row above the plot with a
   button that closes it and one that swaps the two; two files dropped
   on the window together open as A and B (desktop). Every series on the
   plot draws B's samples too, in its color but lighter, lined up with
   A's at arming, at the start, by UTC, or by an offset set by hand, and
-  the readout gives B's value and the difference from A's. Opening
-  another log as A closes B, so the two on screen are always a pair
-  chosen together.
-- **B in the other panels**: the parameter table shows B's values beside
-  A's, and Differences narrows it to the parameters both logs have whose
-  values differ at boot or at the end, with the values the autopilot
-  learns by itself from flight to flight, such as the hover throttle, and
-  the names only one log has, each added by a toggle of its own. What B
-  logs and A does not, such as a newer firmware's messages and fields or
-  those a logging setting adds, is listed under A's types as Only in B,
-  to plot from B alone. The map draws B's track beside A's in a lighter
-  orange with a marker of its own, the events list can take B's events
-  in at their places, and a second lane names B's flight modes.
+  the readout gives B's value and the difference from A's.
+- **More than two logs**: each further Compare with… adds one, C, D and
+  so on, up to 12 logs with A. One at a time is compared with A: the name
+  in the row above the plot becomes a menu of the logs open, with each
+  one's vehicle ID and how it lines up, and a click compares another. The
+  alignment chosen is for all of them, an offset set by hand for its log
+  alone. Make A reviews the compared log in A's place. Opening another
+  log as A closes the others, so the logs open are always chosen
+  together.
+- **The compared log in the other panels**, called B here; the app uses
+  its own letter, such as Only in C while C is compared. The parameter
+  table shows B's values beside A's, and Differences narrows it to the
+  parameters both logs have whose values differ at boot or at the end,
+  with the values the autopilot learns by itself from flight to flight,
+  such as the hover throttle, and the names only one log has, each added
+  by a toggle of its own. What B logs and A does not, such as a newer
+  firmware's messages and fields or those a logging setting adds, is
+  listed under A's types as Only in B, to plot from B alone. The map
+  draws B's track beside A's in a lighter orange with a marker of its
+  own, the events list can take B's events in at their places, and a
+  second lane names B's flight modes.
 - **Playback**: the bar under the plot plays the log back at 0.25 to 60
   times its pace, 5 at first, steps a second back or forward (ten with
   Shift), and scrubs with its slider; Space, Left, Right, `[` and `]` do
@@ -201,7 +209,7 @@ The tool is early. What works today:
   writes is held with a notice, and a second close quits anyway.
 - **Preferences** persist: theme, time axis, mode bands, which panels are
   open and which tab the bottom one shows, map tiles, the playback speed
-  and Follow, how a second log lines up with the first, the recent files
+  and Follow, how the other logs line up with the first, the recent files
   and the export folder.
 
 A plot set up on one log carries over when another opens: series the new
@@ -224,7 +232,7 @@ page. What differs there:
   large one, with the status line saying so first. There is no
   list of recent files, since the browser gives no path to open again.
   Of two files dropped together, the first opens; File > Compare with…
-  opens a second log beside it.
+  opens another log beside it.
 - **Exports download.** CSV and `.param` files go to the browser's
   downloads folder, or wherever it asks, and replace nothing: the browser
   names a second one of the same name itself. The export runs to its end
@@ -239,10 +247,10 @@ page. What differs there:
   the file it read and once in the app's memory, and the app's model on
   top; a wasm program's memory tops out at 4 GB. Logs of a few hundred
   megabytes are the practical ceiling in a page, for all the logs open
-  together: two while comparing, and three while one of them is being
-  replaced. The desktop app holds each open log once, with the same
-  model on top, so it is bounded by the machine's memory rather than by
-  wasm's 4 GB.
+  together: every log beside A is held until it is closed, and all of
+  them while a new A is read. The desktop app holds each open log once,
+  with the same model on top, so it is bounded by the machine's memory
+  rather than by wasm's 4 GB.
 - **`?webgl`** on the page's address makes the app draw through WebGL 2
   instead of WebGPU, for a browser whose WebGPU draws wrong.
 - **`?demo`** on the page's address opens the demo flight as the page

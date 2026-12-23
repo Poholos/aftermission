@@ -11,11 +11,12 @@
 //! read still running when a second chooser is canceled opens as it
 //! would have.
 //!
-//! A pick carries the slot its log opens into, A or B, to its outcome.
+//! A pick carries the slot its log opens into, A or beside it, to its
+//! outcome.
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
-use crate::worker::Slot;
+use crate::letter::Slot;
 
 /// A pick or a drop: its number, and the slot its log opens into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,8 +143,8 @@ impl Picks {
 
     /// Drop the read in progress: its outcome, when it lands, counts for
     /// nothing. A log that opens as A without a pick, the demo or the
-    /// pair, is a newer choice than any file still being read, and a B
-    /// being read would land beside it, which it does not belong with.
+    /// pair, is a newer choice than any file still being read, and one
+    /// read to compare would land beside it, which it does not belong with.
     pub fn drop_reading(&mut self) {
         self.chosen = None;
     }
@@ -415,17 +416,20 @@ mod tests {
     #[test]
     fn the_slot_reaches_the_outcome() {
         let mut picks = Picks::default();
-        let (pick, tx) = picks.start(Slot::B);
+        let (pick, tx) = picks.start(Slot::Other);
         tx.send(chosen(pick, "baseline.bin")).unwrap();
         assert!(picks.poll().is_none());
-        assert_eq!(picks.reading(), Some(("baseline.bin", Slot::B)));
+        assert_eq!(picks.reading(), Some(("baseline.bin", Slot::Other)));
         tx.send(file(pick, "baseline.bin")).unwrap();
         assert!(matches!(
             picks.poll(),
-            Some(Outcome::File { slot: Slot::B, .. })
+            Some(Outcome::File {
+                slot: Slot::Other,
+                ..
+            })
         ));
 
-        let (pick, tx) = picks.start(Slot::B);
+        let (pick, tx) = picks.start(Slot::Other);
         tx.send(chosen(pick, "photos")).unwrap();
         tx.send(Picked::Unreadable {
             pick,
@@ -435,13 +439,16 @@ mod tests {
         .unwrap();
         assert!(matches!(
             picks.poll(),
-            Some(Outcome::Unreadable { slot: Slot::B, .. })
+            Some(Outcome::Unreadable {
+                slot: Slot::Other,
+                ..
+            })
         ));
-        let (pick, tx) = picks.start(Slot::B);
+        let (pick, tx) = picks.start(Slot::Other);
         tx.send(Picked::Refused { pick }).unwrap();
         assert!(matches!(
             picks.poll(),
-            Some(Outcome::Refused { slot: Slot::B })
+            Some(Outcome::Refused { slot: Slot::Other })
         ));
     }
 
@@ -449,7 +456,7 @@ mod tests {
     fn a_new_a_drops_a_b_read_in_progress() {
         // a newer pick for A wins over B's read, as any newer choice does
         let mut picks = Picks::default();
-        let (b, tx) = picks.start(Slot::B);
+        let (b, tx) = picks.start(Slot::Other);
         let (a, _) = picks.start(Slot::A);
         tx.send(chosen(b, "baseline.bin")).unwrap();
         tx.send(chosen(a, "flight.bin")).unwrap();
@@ -459,7 +466,7 @@ mod tests {
 
         // an A that opens without a pick, as the demo does, drops it too
         let mut picks = Picks::default();
-        let (b, tx) = picks.start(Slot::B);
+        let (b, tx) = picks.start(Slot::Other);
         tx.send(chosen(b, "baseline.bin")).unwrap();
         assert!(picks.poll().is_none());
         picks.drop_reading();
