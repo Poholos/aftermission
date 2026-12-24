@@ -378,6 +378,30 @@ pub struct PlotPanel {
 /// The plot's id, fixed so its memory can be read back.
 const PLOT_ID: &str = "aftermission_plot";
 
+/// The least size the plot is laid out at, whatever room is left.
+const MIN_SIZE: egui::Vec2 = egui::vec2(64.0, 48.0);
+
+/// What the panel says while it has nothing better to say there.
+#[derive(Debug, Clone, Copy)]
+pub struct Hints<'a> {
+    /// Where to pick a field, while none is on the plot.
+    pub empty: &'a str,
+    /// Whether to say what a click and a drag do, until there is a cursor
+    /// to read the values at, and while the plot has the height to spare.
+    pub gestures: bool,
+}
+
+/// The least height, for the plot and the line under it, that has room for
+/// what [`Hints::gestures`] says: up to four lines beside a narrow plot.
+const GESTURES_HEIGHT: f32 = 200.0;
+
+/// The height the values at the cursor leave the plot and the mode names
+/// over it, where there is that much: past it they scroll.
+const VALUES_LEAVE: f32 = 150.0;
+/// The height the values take however little that leaves: a line of them
+/// and part of the next, which shows that there are more.
+const VALUES_LEAST: f32 = 26.0;
+
 /// What a series' line is hashed from into the id it carries. The plot
 /// hashes it itself, so the line takes this, not the id.
 fn line_source(key: &SeriesKey) -> impl Hash + '_ {
@@ -825,6 +849,13 @@ impl PlotPanel {
         memory.store(ctx, id);
     }
 
+    /// Where the plot last drew its lines, for tests.
+    #[cfg(test)]
+    pub(crate) fn frame(ctx: &egui::Context) -> Rect {
+        let memory = PlotMemory::load(ctx, Id::unique(PLOT_ID)).expect("the plot has drawn");
+        *memory.transform().frame()
+    }
+
     /// Thin every line afresh, hidden ones too, over the range and the
     /// width the plot's memory holds, and give the points' count: what a
     /// frame that has nothing kept pays to thin, for the frame-cost bench
@@ -873,18 +904,47 @@ impl PlotPanel {
         log: &LoadedLog,
         settings: &Settings,
         playing: bool,
-        empty_hint: &str,
+        hints: Hints<'_>,
     ) {
-        self.series_bar(ui, empty_hint);
-        egui::Panel::bottom("plot_readout")
-            .resizable(false)
-            .show_separator_line(false)
-            .show(ui, |ui| self.readout_bar(ui, log, settings));
+        // With no room for it all, what is left over is cut off, not drawn
+        // over the panels under this one, which would lose their clicks.
+        clip_to_room(ui);
+        self.series_bar(ui, hints.empty);
+        let room = ui.available_height();
+        let show_readout = if self.cursor.is_some() {
+            room >= VALUES_LEAST
+        } else {
+            hints.gestures && room >= GESTURES_HEIGHT
+        };
+        if show_readout {
+            egui::Panel::bottom("plot_readout")
+                .resizable(false)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    // what the hint says is only there with room for it
+                    let height = if self.cursor.is_some() {
+                        (room - VALUES_LEAVE).max(VALUES_LEAST)
+                    } else {
+                        room
+                    };
+                    // the panel is as high as last frame's values were, and
+                    // the scroll area would not grow past it by itself
+                    ui.set_max_height(height);
+                    egui::ScrollArea::vertical()
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| self.readout_bar(ui, log, settings));
+                });
+        }
+        // nor over the values: neither the mode names nor the legend shrink
+        // with the plot
+        clip_to_room(ui);
         // a second line for B's mode names while B is open, and has some
         let lanes = if self.b_modes().is_some() { 2 } else { 1 };
         let strip = settings.show_modes.then(|| mode_strip(ui, lanes));
-        let plot_height = ui.available_height().max(120.0);
-        self.plot(ui, log, settings, plot_height, playing, strip);
+        // with no room it is laid out all the same, for the state it keeps
+        let height = ui.available_height().max(MIN_SIZE.y);
+        self.plot(ui, log, settings, height, playing, strip);
     }
 
     /// One chip per series: its color, name, axis and a way off the plot.
@@ -1229,6 +1289,13 @@ impl PlotPanel {
             }
         });
     }
+}
+
+/// Keep what `ui` draws from here on above the bottom of the room it has.
+fn clip_to_room(ui: &mut egui::Ui) {
+    let mut clip = ui.clip_rect();
+    clip.max.y = clip.max.y.min(ui.available_rect_before_wrap().bottom());
+    ui.set_clip_rect(clip);
 }
 
 /// What the readout says for one series at `cursor`: `ATT.Roll (deg) =
@@ -2041,6 +2108,7 @@ fn new_plot(
     let mut plot = Plot::new(PLOT_ID)
         .id(Id::unique(PLOT_ID))
         .height(height)
+        .min_size(MIN_SIZE)
         .legend(Legend::default().position(Corner::LeftTop))
         .x_axis_formatter(x_formatter)
         .allow_boxed_zoom(true)
@@ -2263,6 +2331,11 @@ fn mode_labels(
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable as _;
+
+    const HINTS: Hints<'_> = Hints {
+        empty: "",
+        gestures: true,
+    };
 
     fn series(n: usize) -> Series {
         let xs: Vec<f64> = (0..n).map(|i| i as f64 * 0.01).collect();
@@ -2673,7 +2746,7 @@ mod tests {
             .with_step_dt(0.05)
             .build_ui_state(
                 |ui, (plot, playing): &mut (PlotPanel, bool)| {
-                    plot.show(ui, log, settings, *playing, "");
+                    plot.show(ui, log, settings, *playing, HINTS);
                 },
                 (plot, false),
             );
@@ -2973,7 +3046,7 @@ mod tests {
         let mut plot = PlotPanel::default();
         plot.toggle(roll.clone(), &log);
         let mut harness = egui_kittest::Harness::new_ui_state(
-            |ui, plot: &mut PlotPanel| plot.show(ui, &log, &settings, false, ""),
+            |ui, plot: &mut PlotPanel| plot.show(ui, &log, &settings, false, HINTS),
             plot,
         );
         harness.run();

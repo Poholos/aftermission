@@ -8,6 +8,7 @@
 
 use egui::{Rect, RichText};
 
+use crate::app::ToolbarRows;
 use crate::filter::Filter;
 use crate::letter::Slot;
 use crate::model::{Event, EventKind, LoadedLog};
@@ -36,14 +37,27 @@ pub struct EventsPanel {
     /// log's events, so a filter or a toggle that renumbers the rows is
     /// not playback reaching another.
     highlighted: Option<(Slot, usize)>,
-    /// The list was scrolled by hand, by the wheel, a swipe or a drag,
-    /// and the pointer has stayed over it since: playback leaves it where
-    /// it was put.
-    scrolled_by_hand: bool,
-    /// The hand was a finger: lifted, it leaves no pointer to stay over
-    /// the list or to leave it, so the hold lasts until a seek the list
-    /// follows, or a touch outside it.
-    by_touch: bool,
+    /// The scope the panel was last drawn in, which its scroll position
+    /// goes by, and the frame.
+    drawn: Option<(egui::Id, u64)>,
+    /// The list is back in sight, and has yet to scroll to the row the
+    /// cursor got to meanwhile.
+    catch_up: bool,
+    /// What the list was scrolled by, while playback leaves it where it
+    /// was put.
+    held_by: Option<Hand>,
+}
+
+/// What scrolled the list by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hand {
+    /// The wheel or a drag: the hold lasts while the pointer stays over
+    /// the list.
+    Pointer,
+    /// A finger: lifted, it leaves no pointer to stay over the list or to
+    /// leave it, so the hold lasts until a seek the list follows, the list
+    /// catching up with the cursor, or a touch outside it.
+    Finger,
 }
 
 impl Default for EventsPanel {
@@ -55,8 +69,9 @@ impl Default for EventsPanel {
             with_b: false,
             filter: String::new(),
             highlighted: None,
-            scrolled_by_hand: false,
-            by_touch: false,
+            drawn: None,
+            catch_up: false,
+            held_by: None,
         }
     }
 }
@@ -104,11 +119,13 @@ impl EventsPanel {
     /// hand: then it stays where it was put while the pointer stays over
     /// the panel, so it can be read at any speed, and follows again once
     /// the pointer leaves. The cursor's own moves, as the pointer sweeps the
-    /// plot, leave the list where it is. With `b` open, B's events join
-    /// the list when its toggle is on, each at its time moved onto A's
-    /// clock by the offset, tagged by its letter, lighter, and hovered with
-    /// its time on B's own clock; the kind toggles and the filter apply to
-    /// both.
+    /// plot, leave the list where it is. A list back in sight scrolls to
+    /// the highlighted row if that is another than before, or if the list
+    /// is in another place, as after a phone is turned. With `b` open, B's
+    /// events join the list when its toggle is on, each at its time moved
+    /// onto A's clock by the offset, tagged by its letter, lighter, and
+    /// hovered with its time on B's own clock; the kind toggles and the
+    /// filter apply to both. `toolbar` says how those are laid out.
     /// The time of a clicked row is returned, on its own log's clock, with
     /// whose event it is, to seek to.
     #[expect(
@@ -124,12 +141,17 @@ impl EventsPanel {
         cursor: Option<f64>,
         follow: &mut bool,
         playing: bool,
+        toolbar: ToolbarRows,
     ) -> Option<(Slot, f64)> {
         // the panel's whole room: nothing is laid out in it yet
         self.note_hand_scroll(ui, ui.max_rect());
+        let (place, frame) = (ui.scope_id(), ui.ctx().cumulative_frame_nr());
+        let before = self.drawn.replace((place, frame));
+        let moved = before.is_none_or(|(at, _)| at != place);
+        let hidden = before.is_none_or(|(_, last)| frame > last + 1);
         // before the toolbar, whose one row can reach past the panel
         let width = ui.available_width();
-        self.toolbar(ui, b);
+        self.toolbar(ui, b, toolbar);
         // B's events count only while its toggle is on screen
         let b = b.filter(|_| self.with_b);
         let rows = self.rows(log, b);
@@ -146,6 +168,7 @@ impl EventsPanel {
             // the panel keeps its height: it stores what its content used
             ui.take_available_space();
             self.highlighted = None;
+            self.catch_up |= moved || hidden;
             return None;
         }
         // the row the cursor has passed most recently
@@ -153,18 +176,23 @@ impl EventsPanel {
             .map(|c| rows.partition_point(|row| row.time <= c))
             .and_then(|next| next.checked_sub(1));
         let highlighted = current.map(|row| (rows[row].slot, rows[row].index));
-        let reached = playing && highlighted != self.highlighted && !self.scrolled_by_hand;
+        let reached = playing && highlighted != self.highlighted && self.held_by.is_none();
+        // no cursor yet, no place to go to
+        self.catch_up |=
+            current.is_some() && (moved || (hidden && highlighted != self.highlighted));
         self.highlighted = highlighted;
         // a cursor before every row has passed none: the top then. A list
         // dragged too short for a row keeps the follow for when it has room.
         let room = ui.available_height() >= ui.spacing().interact_size.y;
         let followed = room && std::mem::take(follow);
+        let caught_up = room && std::mem::take(&mut self.catch_up);
         // a seek followed is where the finger that swiped meant to go: the
-        // hold it left, which no pointer leaving ends, ends there
-        if followed && self.by_touch {
-            self.scrolled_by_hand = false;
+        // hold it left, which no pointer leaving ends, ends there; out of
+        // sight, the list has lost its place to the cursor's
+        if (followed || caught_up) && self.held_by == Some(Hand::Finger) {
+            self.held_by = None;
         }
-        let scroll_to = (room && (reached || followed)).then(|| current.unwrap_or(0));
+        let scroll_to = (room && (reached || followed || caught_up)).then(|| current.unwrap_or(0));
         let time_base = log.wall_clock(settings.time_axis);
         let time_base_b = b.and_then(|b| b.log.wall_clock(settings.time_axis));
         let prefix_b = b.map_or_default(|b| b.letter.prefix());
@@ -240,8 +268,8 @@ impl EventsPanel {
 
     /// The toggles of the kinds, that of B's events while it is open, and
     /// the filter.
-    fn toolbar(&mut self, ui: &mut egui::Ui, b: Option<Compared<'_>>) {
-        crate::app::toolbar(ui, |ui| {
+    fn toolbar(&mut self, ui: &mut egui::Ui, b: Option<Compared<'_>>, rows: ToolbarRows) {
+        crate::app::toolbar(ui, rows, |ui| {
             for (kind, shown) in KINDS.iter().zip(&mut self.shown) {
                 ui.toggle_value(shown, kind_name(*kind));
             }
@@ -279,10 +307,14 @@ impl EventsPanel {
             )
         });
         if scrolling {
-            self.by_touch = touching;
+            self.held_by = Some(if touching {
+                Hand::Finger
+            } else {
+                Hand::Pointer
+            });
+        } else if !(pointed_at || (gone && self.held_by == Some(Hand::Finger))) {
+            self.held_by = None;
         }
-        self.scrolled_by_hand =
-            scrolling || (self.scrolled_by_hand && (pointed_at || (gone && self.by_touch)));
     }
 
     /// The events the kind toggles and the filter let through, A's and,
@@ -508,6 +540,7 @@ mod tests {
                         bench.cursor,
                         &mut bench.follow,
                         bench.playing,
+                        ToolbarRows::One,
                     );
                     if let Some((_, time)) = seek {
                         bench.seek = Some(time);
@@ -630,6 +663,7 @@ mod tests {
                             bench.cursor,
                             &mut bench.follow,
                             bench.playing,
+                            ToolbarRows::One,
                         );
                     });
                 },
@@ -793,7 +827,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         });
         harness.run();
-        assert!(!harness.state().panel.scrolled_by_hand);
+        assert_eq!(harness.state().panel.held_by, None);
         harness.state_mut().cursor = Some(47.2);
         harness.run();
         assert!(in_view(&harness, 46));
@@ -810,7 +844,7 @@ mod tests {
         // no pointer to leave the list, and the hold stays through the
         // events reached
         swipe(&mut harness);
-        assert!(harness.state().panel.by_touch);
+        assert_eq!(harness.state().panel.held_by, Some(Hand::Finger));
         harness.state_mut().cursor = Some(48.2);
         harness.run();
         assert!(below(&harness, 47));
@@ -819,7 +853,27 @@ mod tests {
         harness.state_mut().follow = true;
         harness.run();
         assert!(in_view(&harness, 47));
-        assert!(!harness.state().panel.scrolled_by_hand);
+        assert_eq!(harness.state().panel.held_by, None);
+        harness.state_mut().cursor = Some(49.2);
+        harness.run();
+        assert!(in_view(&harness, 48));
+    }
+
+    #[test]
+    fn a_swipe_holds_the_list_until_it_catches_up_with_the_cursor() {
+        let mut harness = playing();
+        harness.state_mut().cursor = Some(45.2);
+        harness.run();
+        swipe(&mut harness);
+        assert_eq!(harness.state().panel.held_by, Some(Hand::Finger));
+
+        // some frames without the list, in which playback went on
+        let (_, frame) = harness.state_mut().panel.drawn.as_mut().unwrap();
+        *frame -= 2;
+        harness.state_mut().cursor = Some(48.2);
+        harness.run();
+        assert!(in_view(&harness, 47));
+        assert_eq!(harness.state().panel.held_by, None);
         harness.state_mut().cursor = Some(49.2);
         harness.run();
         assert!(in_view(&harness, 48));
@@ -851,6 +905,7 @@ mod tests {
                         bench.cursor,
                         &mut bench.follow,
                         bench.playing,
+                        ToolbarRows::One,
                     );
                 },
                 bench,
@@ -935,6 +990,7 @@ mod tests {
                     None,
                     &mut follow,
                     false,
+                    ToolbarRows::One,
                 ) {
                     seek = Some(asked);
                 }

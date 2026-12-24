@@ -38,7 +38,7 @@ use crate::parquetdir;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::picks::{Choices, Group, Outcome, Picks, ReadFile, Via};
 use crate::playback::{self, Playback, Speed, Step};
-use crate::plot::{PlotB, PlotPanel};
+use crate::plot::{Hints, PlotB, PlotPanel};
 use crate::settings::{BottomTab, Settings, TimeAxis};
 use crate::style;
 use crate::timefmt;
@@ -292,6 +292,36 @@ enum Beside {
     Asked(Option<Pane>),
 }
 
+/// Whether the window has the height for the events under the plot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Height {
+    #[default]
+    Tall,
+    /// Not even at the height their panel starts out with, as on a phone
+    /// held sideways.
+    Short,
+}
+
+impl Height {
+    /// On the desktop the person sizes the window and its panels, so no
+    /// window counts as short there.
+    fn of(platform: Platform, height: f32) -> Self {
+        if platform == Platform::Browser && height < SHORT_HEIGHT {
+            Self::Short
+        } else {
+            Self::Tall
+        }
+    }
+}
+
+/// What a window too short for both shows of the plot and the events.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    #[default]
+    Plot,
+    Events,
+}
+
 #[derive(Debug, Default)]
 pub struct AftermissionApp {
     settings: Settings,
@@ -301,6 +331,10 @@ pub struct AftermissionApp {
     /// none does. Apart from `beside`, so that a phone turned upright
     /// shows the plot and not the pane that was beside it.
     alone: Option<Pane>,
+    /// The window's height, as [`Self::measure_height`] last took it in.
+    height: Height,
+    /// Whose turn it is in a short window.
+    turn: Turn,
     /// A, the log under review. Shared with an export job that reads the
     /// whole log on a worker.
     log: Option<Arc<LoadedLog>>,
@@ -1426,17 +1460,58 @@ impl AftermissionApp {
                 Pane::Map => self.settings.show_map = shown,
             },
             Room::Two => self.beside = Beside::Asked(asked),
-            Room::One => self.alone = asked,
+            Room::One => {
+                self.alone = asked;
+                self.turn = Turn::Plot;
+            }
         }
     }
 
-    /// In a window too narrow for every panel, a button for each beside
-    /// the menus, in sight where the View menu's items are not.
+    /// Whether the events and parameters show, where there is `room`: under
+    /// the plot, or in a short window in its place.
+    fn events_shown(&self, room: Room) -> bool {
+        match self.height {
+            Height::Tall => self.settings.show_bottom,
+            Height::Short => {
+                self.turn == Turn::Events && (room != Room::One || self.alone.is_none())
+            }
+        }
+    }
+
+    /// Show the events and parameters or put them away, as the person asks.
+    /// In a short window they take turns with the plot, which the settings
+    /// do not keep, as in [`Self::set_pane`].
+    fn set_events(&mut self, shown: bool, room: Room) {
+        match self.height {
+            Height::Tall => self.settings.show_bottom = shown,
+            Height::Short => {
+                self.turn = if shown { Turn::Events } else { Turn::Plot };
+                if room == Room::One {
+                    self.alone = None;
+                }
+            }
+        }
+    }
+
+    /// Take in the window's height. While a text field has the focus the
+    /// last answer stands: some phones make the page shorter by the
+    /// keyboard they show for it, and the field would go with the events it
+    /// filters.
+    fn measure_height(&mut self, platform: Platform, ctx: &Context) {
+        if !ctx.text_edit_focused() {
+            self.height = Height::of(platform, ctx.content_rect().height());
+        }
+    }
+
+    /// In a window too narrow or too short for every panel, a button beside
+    /// the menus for each that takes turns, in sight where the View menu's
+    /// items are not.
     fn pane_buttons(&mut self, ui: &mut egui::Ui, room: Room) {
-        for (pane, name, hint) in [
+        let panes = [
             (Pane::Side, FIELDS_LABEL, "Show or hide the side panel"),
             (Pane::Map, "Map", "Show or hide the map"),
-        ] {
+        ];
+        for (pane, name, hint) in panes.into_iter().filter(|_| room != Room::All) {
             let shown = self.pane_shown(pane, room);
             if ui
                 .selectable_label(shown, name)
@@ -1444,6 +1519,16 @@ impl AftermissionApp {
                 .clicked()
             {
                 self.set_pane(pane, !shown, room);
+            }
+        }
+        if self.height == Height::Short {
+            let shown = self.events_shown(room);
+            if ui
+                .selectable_label(shown, EVENTS_LABEL)
+                .on_hover_text("Show the events and parameters or the plot")
+                .clicked()
+            {
+                self.set_events(!shown, room);
             }
         }
     }
@@ -1476,11 +1561,13 @@ impl AftermissionApp {
         self.shortcuts(&ctx);
         self.advance_playback(&ctx);
         let room = Room::of(platform, ctx.content_rect().width());
+        self.measure_height(platform, &ctx);
 
         egui::Panel::top("menu_bar").show(ui, |ui| {
-            let buttons = self.log.is_some() && room != Room::All;
-            // the buttons leave a phone's menu row no room for the status
-            let status_below = buttons && room == Room::One;
+            let buttons = self.log.is_some() && (room != Room::All || self.height == Height::Short);
+            // the buttons leave a phone's menu row no room for the status,
+            // and other narrow windows' not always enough
+            let mut status_below = buttons && room == Room::One;
             egui::MenuBar::new().ui(ui, |ui| {
                 self.file_menu(ui);
                 self.view_menu(ui, room);
@@ -1488,6 +1575,7 @@ impl AftermissionApp {
                 ui.separator();
                 if buttons {
                     self.pane_buttons(ui, room);
+                    status_below |= self.status_width(ui) > ui.available_width();
                 }
                 if !status_below {
                     self.status(ui);
@@ -1769,7 +1857,10 @@ impl AftermissionApp {
                     self.set_pane(pane, shown, room);
                 }
             }
-            item(ui, &mut self.settings.show_bottom, "Events and parameters");
+            let mut shown = self.events_shown(room);
+            if item(ui, &mut shown, "Events and parameters") {
+                self.set_events(shown, room);
+            }
             ui.checkbox(&mut self.settings.online_tiles, TILES_ITEM)
                 .on_hover_text(
                     "Off, the track draws on a plain background and nothing is downloaded",
@@ -1805,6 +1896,27 @@ impl AftermissionApp {
                 ui.label(&notice.text);
             }
         }
+    }
+
+    /// The width [`Self::status`] takes in one row.
+    fn status_width(&self, ui: &egui::Ui) -> f32 {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let spacing = ui.spacing();
+        let gap = spacing.item_spacing.x;
+        let width = |text: String| {
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(text, font.clone(), egui::Color32::PLACEHOLDER);
+            galley.size().x + gap
+        };
+        let spinner = spacing.interact_size.y + gap;
+        let work: f32 = self
+            .work()
+            .into_iter()
+            .map(|label| spinner + width(label))
+            .sum();
+        let notice = self.notice.as_ref();
+        work + notice.map_or(0.0, |notice| width(notice.text.clone()))
     }
 
     /// The work under way, as the status line and the start screen word
@@ -2105,7 +2217,7 @@ impl AftermissionApp {
         // The map to the right and the events or parameters below share
         // the width and height with the plot, which takes what is left;
         // the transport sits between the plot and the events. With no
-        // room for both, the map takes the plot's place.
+        // room for both, the map takes the plot's place, or the events do.
         let map = self.pane_shown(Pane::Map, room);
         let map_alone = map && room == Room::One;
         if map && !map_alone {
@@ -2119,64 +2231,87 @@ impl AftermissionApp {
             clip.max.x = clip.max.x.min(ui.available_rect_before_wrap().right());
             ui.set_clip_rect(clip);
         }
-        if self.settings.show_bottom {
+        let events = self.events_shown(room);
+        if events && self.height == Height::Tall {
             egui::Panel::bottom("bottom_panel")
                 .default_size(180.0)
                 .resizable(true)
                 .show(ui, |ui| {
-                    let tab = &mut self.settings.bottom_tab;
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(tab, BottomTab::Events, "Events");
-                        ui.selectable_value(tab, BottomTab::Parameters, "Parameters");
-                    });
-                    let seek = match *tab {
-                        BottomTab::Events => {
-                            let cursor = self.plot.cursor;
-                            let follow = self.plot.follow_mut();
-                            let seek = self.events.show(
-                                ui,
-                                log,
-                                b,
-                                &self.settings,
-                                cursor,
-                                follow,
-                                playing,
-                            );
-                            if let Some((slot, time)) = seek {
-                                // the clicked row is in view: the list does
-                                // not follow its own click, which would scroll
-                                // to the last of rows sharing its time
-                                self.seek_to(slot, time);
-                                *self.plot.follow_mut() = false;
-                            }
-                            None
-                        }
-                        BottomTab::Parameters => self.params.show(ui, log, b, &self.settings),
+                    let rows = if room == Room::One {
+                        ToolbarRows::Wrapped
+                    } else {
+                        ToolbarRows::One
                     };
-                    if let Some(time) = seek {
-                        self.plot.seek(time);
-                    }
+                    self.events_ui(ui, log, b, rows);
                 });
         }
         egui::Panel::bottom("transport")
             .resizable(false)
             .show(ui, |ui| self.transport_ui(ui, log));
-        if map_alone {
+        let events_instead = events && self.height == Height::Short;
+        if map_alone || events_instead {
             // without the whole row: the plot takes in one swap a frame it
             // is drawn in
             self.plot.out_of_sight();
             let action = self.open_logs(log).menu_alone(ui);
-            self.map_ui(ui, log, b);
+            if map_alone {
+                self.map_ui(ui, log, b);
+            } else {
+                self.events_ui(ui, log, b, ToolbarRows::Wrapped);
+            }
             if let Some(action) = action {
                 self.apply(action, ui.ctx());
             }
             return;
         }
         let action = self.open_logs(log).row(ui);
-        let hint = pick_hint(self.pane_shown(Pane::Side, room), room);
-        self.plot.show(ui, log, &self.settings, playing, hint);
+        let hints = Hints {
+            empty: pick_hint(self.pane_shown(Pane::Side, room), room),
+            // two or three lines, for a mouse mostly: a phone on its side
+            // has better use for them
+            gestures: self.height == Height::Tall
+                || ui.ctx().content_rect().height() >= HINT_HEIGHT,
+        };
+        self.plot.show(ui, log, &self.settings, playing, hints);
         if let Some(action) = action {
             self.apply(action, ui.ctx());
+        }
+    }
+
+    /// The events or the parameters of `log` and B, under their tabs.
+    fn events_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        log: &LoadedLog,
+        b: Option<Compared<'_>>,
+        rows: ToolbarRows,
+    ) {
+        let tab = &mut self.settings.bottom_tab;
+        ui.horizontal(|ui| {
+            ui.selectable_value(tab, BottomTab::Events, EVENTS_LABEL);
+            ui.selectable_value(tab, BottomTab::Parameters, "Parameters");
+        });
+        match *tab {
+            BottomTab::Events => {
+                let cursor = self.plot.cursor;
+                let playing = self.playback.is_playing();
+                let follow = self.plot.follow_mut();
+                let seek =
+                    self.events
+                        .show(ui, log, b, &self.settings, cursor, follow, playing, rows);
+                if let Some((slot, time)) = seek {
+                    // the clicked row is in view: the list does not follow
+                    // its own click, which would scroll to the last of rows
+                    // sharing its time
+                    self.seek_to(slot, time);
+                    *self.plot.follow_mut() = false;
+                }
+            }
+            BottomTab::Parameters => {
+                if let Some(time) = self.params.show(ui, log, b, &self.settings, rows) {
+                    self.plot.seek(time);
+                }
+            }
         }
     }
 
@@ -3138,6 +3273,14 @@ const MAP_WIDTH: f32 = 420.0;
 const PLOT_WIDTH: f32 = 240.0;
 /// The button that shows the side panel in a narrow window.
 const FIELDS_LABEL: &str = "Fields";
+/// The events' tab, and the button that shows them in a short window.
+const EVENTS_LABEL: &str = "Events";
+/// The height under which the events have no room below the plot, where
+/// their panel is as high as it starts out and two logs are compared.
+const SHORT_HEIGHT: f32 = 550.0;
+/// The height from which a short window still says what the mouse does on
+/// the plot, as a small laptop's browser is.
+const HINT_HEIGHT: f32 = 450.0;
 
 /// Whether a window `width` points wide has room for only one of the side
 /// panel, the plot and the map, as a phone's has.
@@ -3163,15 +3306,24 @@ fn pane_id(room: Room, wide: &'static str, narrow: &'static str) -> &'static str
 }
 
 /// The toggles and the filter above the events or the parameters. In one
-/// row, whose end a narrow panel cuts off, since more rows would take the
-/// list's height; but where one pane has the window, no panel can be made
-/// wider to reach that end, and the row wraps.
-pub(crate) fn toolbar(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    if one_pane(ui.ctx().content_rect().width()) {
-        ui.horizontal_wrapped(add);
-    } else {
-        ui.horizontal(add);
-    }
+/// row or wrapped, as `rows` says.
+pub(crate) fn toolbar(ui: &mut egui::Ui, rows: ToolbarRows, add: impl FnOnce(&mut egui::Ui)) {
+    match rows {
+        ToolbarRows::One => ui.horizontal(add),
+        ToolbarRows::Wrapped => ui.horizontal_wrapped(add),
+    };
+}
+
+/// How [`toolbar`] lays out what a narrow panel has no room for in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolbarRows {
+    /// In one row, whose end is cut off: under the plot, more rows would
+    /// take the list's height.
+    One,
+    /// In as many rows as it takes: where the list has the plot's place it
+    /// has the height for them, and where one pane has the window, no panel
+    /// can be made wider to reach the end of the row.
+    Wrapped,
 }
 
 /// Where to pick a field, for an empty plot.
@@ -6075,15 +6227,7 @@ mod tests {
         let start = top(&harness);
         harness.hover_at(panel_rect(&harness, "open_error").center());
         harness.run();
-        harness.event(egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            source: egui::MouseWheelSource::Wheel,
-            delta: egui::vec2(0.0, -10_000.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-        });
-        // the wheel's scroll is spread over some frames
-        harness.run_steps(12);
+        wheel(&mut harness, -10_000.0);
         assert!(top(&harness) < start - 100.0, "it scrolls");
         let app = harness.state_mut();
         app.open_paths(photos.clone(), &ctx);
@@ -7649,6 +7793,17 @@ mod tests {
         harness.run();
     }
 
+    /// Press the topmost of what is called `label`: of the events' button
+    /// and their tab, the button.
+    fn press_first(harness: &mut Harness<'_, AftermissionApp>, label: &str) {
+        let first = harness
+            .get_all_by_label(label)
+            .map(|node| node.rect().center())
+            .min_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap();
+        click_at(harness, first);
+    }
+
     /// Whether the fields, the map and the plot show. What is asserted on
     /// the way: no button is past the window's edge.
     fn panes(harness: &Harness<'_, AftermissionApp>) -> (bool, bool, bool) {
@@ -7686,6 +7841,512 @@ mod tests {
         }
         let settings = &harness.state().settings;
         assert!(settings.side_panel && !settings.show_map);
+    }
+
+    /// `opened` with two series on the plot.
+    fn plotted(dir: &Path) -> AftermissionApp {
+        let mut app = opened(dir);
+        for field in ["Roll", "Pitch"] {
+            app.toggle_series(crate::model::SeriesKey {
+                type_name: "ATT".into(),
+                field: field.into(),
+                instance: None,
+            });
+        }
+        app
+    }
+
+    #[test]
+    fn the_plot_stays_off_the_panels_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for (platform, width, height) in [
+            (Platform::Browser, 667.0, 331.0),
+            (Platform::Browser, 740.0, 340.0),
+            (Platform::Browser, 844.0, 390.0),
+            (Platform::Browser, 1280.0, 400.0),
+            (Platform::Browser, 375.0, 553.0),
+            (Platform::Desktop, 1280.0, 480.0),
+            (Platform::Desktop, 1280.0, 800.0),
+        ] {
+            let mut harness = Harness::builder().build_ui_state(
+                move |ui, app: &mut AftermissionApp| app.show_on(platform, ui),
+                plotted(dir.path()),
+            );
+            // before a seek and after, whose values take a line or two, and
+            // with an error over it
+            for (seek, error) in [(None, false), (Some(2.1), false), (Some(2.1), true)] {
+                let app = harness.state_mut();
+                if let Some(time) = seek {
+                    app.plot.seek(time);
+                }
+                app.error = error.then(|| "notes.txt holds no dataflash records.".into());
+                window(&mut harness, width, height);
+                let plot = PlotPanel::frame(&harness.ctx);
+                // the values' line is over the transport, once there is one
+                let mut under = panel_rect(&harness, "transport").top();
+                if seek.is_some() || harness.query_by_label_contains("right-drag").is_some() {
+                    under = under.min(panel_rect(&harness, "plot_readout").top());
+                }
+                let what = format!("{platform:?} {width}x{height} {seek:?} {error}: {plot:?}");
+                assert!(plot.bottom() <= under, "{what} over {under}");
+                assert!(plot.height() > 20.0, "{what}");
+            }
+        }
+    }
+
+    /// The demo, or the demo pair, as a browser shows it, with nothing on
+    /// the plot.
+    fn demo_in_browser<'a>(pair: bool) -> Harness<'a, AftermissionApp> {
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        if pair {
+            app.open_demo_pair(&ctx);
+        } else {
+            app.open_demo(&ctx);
+        }
+        wait(&mut app, &ctx);
+        app.plot.clear();
+        in_browser(app)
+    }
+
+    /// How far down the texts drawn that `wanted` picks reach.
+    fn lowest_text(
+        harness: &Harness<'_, AftermissionApp>,
+        wanted: impl Fn(&str) -> bool,
+    ) -> Option<f32> {
+        let shapes = &harness.output().shapes;
+        shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if wanted(text.galley.text()) => {
+                    let seen = clipped.clip_rect.intersect(text.visual_bounding_rect());
+                    seen.is_positive().then_some(seen.bottom())
+                }
+                _ => None,
+            })
+            .max_by(f32::total_cmp)
+    }
+
+    #[test]
+    fn many_series_of_two_logs_leave_the_playback_bar_and_the_plot_their_room() {
+        // the least height with the events under the plot, and one less:
+        // the app reads the height with kittest's frame
+        let cutoff = SHORT_HEIGHT - 2.0 * KITTEST_MARGIN;
+        let mut harness = demo_in_browser(true);
+        let start = *harness.state().log().unwrap().time_range().unwrap().start();
+        let fields = [
+            ("ATT", "Roll"),
+            ("ATT", "DesRoll"),
+            ("ATT", "Pitch"),
+            ("ATT", "DesPitch"),
+            ("ATT", "Yaw"),
+            ("ATT", "DesYaw"),
+            ("RATE", "R"),
+            ("RATE", "RDes"),
+        ];
+        for (type_name, field) in fields {
+            harness.state_mut().toggle_series(crate::model::SeriesKey {
+                type_name: type_name.into(),
+                field: field.into(),
+                instance: None,
+            });
+            harness.state_mut().plot.seek(start + 100.0);
+            let series = harness.state().plot.selected.len();
+            for (width, height, taken) in [
+                (667.0, 331.0, Height::Short),
+                (740.0, 340.0, Height::Short),
+                // with no room for the mode names, and none for the series
+                (568.0, 300.0, Height::Short),
+                (568.0, 180.0, Height::Short),
+                (740.0, cutoff - 1.0, Height::Short),
+                (740.0, cutoff, Height::Tall),
+                (375.0, 553.0, Height::Tall),
+            ] {
+                window(&mut harness, width, height);
+                // the values' panel takes a frame to fit what it holds
+                harness.run_steps(2);
+                let what = format!("{series} series at {width}x{height}");
+                assert_eq!(harness.state().height, taken, "{what}");
+                let bar = panel_rect(&harness, "transport").top();
+                // the chips over the plot, its legend and the values
+                let named = |text: &str| text.contains("ATT.") || text.contains("RATE.");
+                let lowest = lowest_text(&harness, named).expect(&what);
+                assert!(lowest <= bar + 0.5, "{what}: {lowest} {bar}");
+                if lowest_text(&harness, |text| text.contains(" = ")).is_none() {
+                    assert!(width < 600.0 && height <= 300.0, "{what}: no values");
+                    continue;
+                }
+                let readout = panel_rect(&harness, "plot_readout");
+                assert!(readout.bottom() <= bar + 0.5, "{what}: {readout:?} {bar}");
+                let is_mode = |text: &str| ["Stabilize", "Auto", "RTL"].contains(&text);
+                let modes = lowest_text(&harness, is_mode);
+                assert!(
+                    modes.is_none_or(|y| y <= readout.top() + 0.5),
+                    "{what}: {modes:?} {readout:?}"
+                );
+                let legend = lowest_text(&harness, |text| text.ends_with(" (B)"));
+                assert!(
+                    legend.is_none_or(|y| y <= readout.top() + 0.5),
+                    "{what}: {legend:?} {readout:?}"
+                );
+                if series <= 4 && width > 700.0 {
+                    let plot = PlotPanel::frame(&harness.ctx);
+                    let seen = plot.bottom().min(readout.top()) - plot.top();
+                    assert!(seen >= 75.0, "{what}: {seen}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn values_past_their_room_scroll() {
+        let mut harness = demo_in_browser(true);
+        for field in ["Roll", "DesRoll", "Pitch", "DesPitch"] {
+            harness.state_mut().toggle_series(crate::model::SeriesKey {
+                type_name: "ATT".into(),
+                field: field.into(),
+                instance: None,
+            });
+        }
+        harness.state_mut().plot.seek(100.0);
+        window(&mut harness, 740.0, 340.0);
+        harness.run_steps(2);
+        let last = |text: &str| text.starts_with("ATT.DesPitch") && text.contains(" = ");
+        assert!(lowest_text(&harness, last).is_none(), "out of sight");
+        let over = panel_rect(&harness, "plot_readout").center();
+        harness.hover_at(over);
+        harness.run();
+        wheel(&mut harness, -400.0);
+        assert!(lowest_text(&harness, last).is_some(), "scrolled to");
+        wheel(&mut harness, 400.0);
+        assert!(lowest_text(&harness, last).is_none(), "and back");
+
+        // a finger's swipe, begun on a value, as there is little else
+        let touch = |phase, pos| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(0),
+            id: egui::TouchId(0),
+            phase,
+            pos,
+            force: None,
+        };
+        harness.event(touch(egui::TouchPhase::Start, over));
+        harness.drag_at(over);
+        harness.run();
+        let to = over - egui::vec2(0.0, 200.0);
+        for step in 1..=5u8 {
+            let at = over.lerp(to, f32::from(step) / 5.0);
+            harness.event(touch(egui::TouchPhase::Move, at));
+            harness.hover_at(at);
+            harness.run();
+        }
+        harness.event(touch(egui::TouchPhase::End, to));
+        harness.drop_at(to);
+        harness.event(egui::Event::PointerGone);
+        harness.run();
+        assert!(lowest_text(&harness, last).is_some(), "swiped to");
+    }
+
+    #[test]
+    fn the_events_back_in_sight_show_where_playback_got_to() {
+        let mut harness = demo_in_browser(false);
+        window(&mut harness, 740.0, 340.0);
+        let range = harness.state().log().unwrap().time_range().unwrap();
+        let (start, end) = (*range.start(), *range.end());
+        // the row the playhead has passed last, among those on screen
+        let current = |harness: &Harness<'_, AftermissionApp>| {
+            let app = harness.state();
+            let time = app.plot.playhead().unwrap();
+            let shown = |e: &&crate::model::Event| {
+                e.time <= time && e.kind != crate::model::EventKind::Param
+            };
+            let event = app.log().unwrap().events.iter().rfind(shown).unwrap();
+            let bar = panel_rect(harness, "transport");
+            let is_tall = app.height == Height::Tall;
+            lowest_text(harness, |text| text.ends_with(event.text.as_str()))
+                .is_some_and(|y| (y > bar.bottom()) == is_tall)
+        };
+        let first = "ArduCopter V4.7.0";
+
+        // played while the plot had the window, and paused
+        harness.state_mut().plot.play_to(end - 60.0);
+        harness.run();
+        press(&mut harness, EVENTS_LABEL);
+        assert!(current(&harness));
+        assert!(harness.query_by_label_contains(first).is_none());
+
+        // turned upright, and back after more of the log
+        window(&mut harness, 740.0, 700.0);
+        assert!(current(&harness));
+        harness.state_mut().plot.play_to(start + 1.0);
+        harness.run();
+        window(&mut harness, 740.0, 340.0);
+        assert!(current(&harness));
+
+        // scrolled by hand, the list keeps its place while the plot has a
+        // turn in which nothing moves
+        press_first(&mut harness, EVENTS_LABEL);
+        harness.state_mut().plot.play_to(end - 60.0);
+        harness.run();
+        press(&mut harness, EVENTS_LABEL);
+        assert!(current(&harness));
+        let list = harness.get_by_label("Follow").rect().center() - egui::vec2(0.0, 100.0);
+        harness.hover_at(list);
+        harness.run();
+        wheel(&mut harness, 4000.0);
+        assert!(harness.query_by_label_contains(first).is_some());
+        press_first(&mut harness, EVENTS_LABEL);
+        press(&mut harness, EVENTS_LABEL);
+        assert!(harness.query_by_label_contains(first).is_some());
+    }
+
+    #[test]
+    fn a_button_with_the_focus_does_not_hold_the_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(plotted(dir.path()));
+        window(&mut harness, 740.0, 700.0);
+        harness.key_press(egui::Key::Tab);
+        harness.run();
+        assert!(harness.ctx.egui_wants_keyboard_input(), "on a button");
+        window(&mut harness, 740.0, 340.0);
+        assert_eq!(harness.state().height, Height::Short);
+    }
+
+    #[test]
+    fn a_status_the_menu_row_has_no_room_for_goes_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(plotted(dir.path()));
+        window(&mut harness, 560.0, 360.0);
+        for (text, below) in [
+            ("Still busy", false),
+            ("Wrote 12,345 rows to flight-2026-12-23-ATT.csv", true),
+        ] {
+            harness.state_mut().notice = Some(Notice {
+                text: text.into(),
+                error: false,
+            });
+            harness.run();
+            let menu = harness.get_by_label("File").rect();
+            let notice = harness.get_by_label(text).rect();
+            assert_eq!(notice.top() >= menu.bottom(), below, "{text}");
+            assert!(notice.right() <= KITTEST_MARGIN + 560.0, "{notice:?}");
+        }
+    }
+
+    #[test]
+    fn the_mouse_hint_gives_a_short_plot_its_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = plotted(dir.path());
+        let mut harness =
+            Harness::builder().build_ui_state(|ui, app: &mut AftermissionApp| app.show(ui), app);
+        for (height, hint) in [(385.0, false), (400.0, false), (800.0, true)] {
+            window(&mut harness, 1000.0, height);
+            let shown = harness.query_by_label_contains("right-drag").is_some();
+            assert_eq!(shown, hint, "{height}");
+            let plot = PlotPanel::frame(&harness.ctx);
+            let under = panel_rect(&harness, "transport").top();
+            assert!(plot.bottom() <= under, "{height}: {plot:?} over {under}");
+            assert!(plot.height() > 20.0, "{height}: {plot:?}");
+        }
+    }
+
+    #[test]
+    fn the_mouse_hint_shows_whole_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        for (platform, width) in [
+            (Platform::Desktop, 1000.0),
+            (Platform::Desktop, 1280.0),
+            (Platform::Browser, 560.0),
+            (Platform::Browser, 1280.0),
+        ] {
+            let mut harness = Harness::builder().build_ui_state(
+                move |ui, app: &mut AftermissionApp| app.show_on(platform, ui),
+                plotted(dir.path()),
+            );
+            let mut shown = 0;
+            for height in (400..=600u16).step_by(10).map(f32::from) {
+                window(&mut harness, width, height);
+                harness.run_steps(2);
+                let hint = harness.output().shapes.iter().find_map(|clipped| {
+                    let egui::Shape::Text(text) = &clipped.shape else {
+                        return None;
+                    };
+                    let is_hint = text.galley.text().contains("right-drag");
+                    is_hint.then(|| (text.visual_bounding_rect(), clipped.clip_rect))
+                });
+                // the app reads the height with kittest's frame
+                let read = height + 2.0 * KITTEST_MARGIN;
+                let what = format!("{platform:?} {width}x{height}");
+                if platform == Platform::Browser {
+                    assert_eq!(hint.is_some(), read >= HINT_HEIGHT, "{what}");
+                }
+                if let Some((text, clip)) = hint {
+                    shown += 1;
+                    assert!(
+                        text.bottom() <= clip.bottom() + 0.5,
+                        "{what}: {text:?} {clip:?}"
+                    );
+                }
+            }
+            assert!(shown > 0, "{platform:?} {width}");
+        }
+    }
+
+    #[test]
+    fn a_plot_with_no_room_left_is_cut_off_at_the_panels_under_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = plotted(dir.path());
+        let mut harness =
+            Harness::builder().build_ui_state(|ui, app: &mut AftermissionApp| app.show(ui), app);
+        window(&mut harness, 1280.0, 480.0);
+        drag_bottom_panel(&mut harness, -400.0);
+        let plot = PlotPanel::frame(&harness.ctx);
+        let under = panel_rect(&harness, "transport").top();
+        assert!(plot.bottom() > under, "no room for it: {plot:?} {under}");
+        harness.ctx.viewport(|v| {
+            for (_, widgets) in v.prev_pass.widgets.layers() {
+                for w in widgets.iter().filter(|w| w.rect.contains_rect(plot)) {
+                    if w.sense.senses_click() {
+                        assert!(w.interact_rect.bottom() <= under, "{w:?}");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn in_a_short_window_the_events_take_turns_with_the_plot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = plotted(dir.path());
+        // events the person keeps off are shown for a look, and stay off
+        app.settings.show_bottom = false;
+        let mut harness = in_browser(app);
+        // the fields, the map, the plot's series and the events
+        let shows = |harness: &Harness<'_, AftermissionApp>| {
+            let has = |label: &str| harness.query_all_by_label_contains(label).count() > 0;
+            let plot = has("Remove") || has("ATT.Roll");
+            (has("ATT ("), has("Track from"), plot, has("Vehicle events"))
+        };
+        for width in [740.0, 1280.0] {
+            window(&mut harness, width, 360.0);
+            let map = width > 1000.0;
+            assert_eq!(shows(&harness), (true, map, true, false), "{width}");
+            assert!(harness.query_by_label_contains("right-drag").is_none());
+            // with room for the others only this one has a button
+            let fields = harness.query_by_label(FIELDS_LABEL).is_some();
+            assert_eq!(fields, !map, "{width}");
+            press(&mut harness, EVENTS_LABEL);
+            assert_eq!(shows(&harness), (true, map, false, true), "{width}");
+            press_first(&mut harness, EVENTS_LABEL);
+            assert_eq!(shows(&harness), (true, map, true, false), "{width}");
+        }
+        assert!(!harness.state().settings.show_bottom);
+
+        // in the narrowest the events are one more that has the window
+        window(&mut harness, 540.0, 360.0);
+        for (label, shown) in [
+            (EVENTS_LABEL, (false, false, false, true)),
+            ("Map", (false, true, false, false)),
+            (EVENTS_LABEL, (false, false, false, true)),
+            (FIELDS_LABEL, (true, false, false, false)),
+            (FIELDS_LABEL, (false, false, true, false)),
+        ] {
+            press(&mut harness, label);
+            assert_eq!(shows(&harness), shown, "{label}");
+        }
+
+        // in a taller one the settings have their say, with no button
+        harness.state_mut().settings.show_bottom = true;
+        window(&mut harness, 740.0, 700.0);
+        assert_eq!(shows(&harness), (true, false, true, true));
+        assert_eq!(harness.get_all_by_label(EVENTS_LABEL).count(), 1, "the tab");
+        harness.get_by_label_contains("right-drag");
+    }
+
+    #[test]
+    fn beside_the_fields_the_events_in_the_plots_place_keep_their_filter() {
+        let mut harness = demo_in_browser(true);
+        for tab in [BottomTab::Events, BottomTab::Parameters] {
+            harness.state_mut().settings.bottom_tab = tab;
+            harness.state_mut().turn = Turn::Events;
+            for width in [568.0, 667.0, 740.0, 844.0] {
+                window(&mut harness, width, 340.0);
+                let bar = panel_rect(&harness, "transport");
+                // the fields' own filter is to the left of these
+                let filter = harness
+                    .get_all_by_role(egui::accesskit::Role::TextInput)
+                    .map(|node| node.rect())
+                    .max_by(|a, b| a.left().total_cmp(&b.left()))
+                    .unwrap();
+                let what = format!("{tab:?} {width}: {filter:?} {bar:?}");
+                assert!(filter.left() >= bar.left(), "{what}");
+                assert!(filter.right() <= KITTEST_MARGIN + width, "{what}");
+                assert!(
+                    bar.top() - filter.bottom() > 40.0,
+                    "a list under it, {what}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_seek_from_the_events_in_a_short_window_shows_on_the_plot_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(plotted(dir.path()));
+        window(&mut harness, 740.0, 360.0);
+        press(&mut harness, EVENTS_LABEL);
+        let log = harness.state().log().unwrap();
+        let start = *log.time_range().unwrap().start();
+        let late = |e: &&crate::model::Event| {
+            e.time > start + 0.1 && e.kind != crate::model::EventKind::Param
+        };
+        let event = log.events.iter().rfind(late).unwrap().clone();
+        // the plot shows less than the way there
+        press_first(&mut harness, EVENTS_LABEL);
+        PlotPanel::zoom_to(&harness.ctx, start..=start + 0.05);
+        harness.run();
+        press(&mut harness, EVENTS_LABEL);
+        let row = harness.get_by_label_contains(&event.text).rect().center();
+        click_at(&mut harness, row);
+        assert_eq!(harness.state().plot.playhead(), Some(event.time));
+        press_first(&mut harness, EVENTS_LABEL);
+        let view = harness.state().plot.zoomed_range(&harness.ctx).unwrap();
+        assert!(view.contains(&event.time), "{view:?} {}", event.time);
+    }
+
+    #[test]
+    fn a_phones_keyboard_leaves_the_field_it_is_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = in_browser(plotted(dir.path()));
+        window(&mut harness, 375.0, 700.0);
+        let filter = harness
+            .get_all_by_role(egui::accesskit::Role::TextInput)
+            .next()
+            .unwrap()
+            .rect()
+            .center();
+        click_at(&mut harness, filter);
+        // the page made shorter by the keyboard, and no longer
+        window(&mut harness, 375.0, 400.0);
+        assert_eq!(harness.state().height, Height::Tall);
+        assert!(harness.ctx.text_edit_focused(), "still typing");
+        window(&mut harness, 375.0, 700.0);
+        harness.ctx.memory_mut(egui::Memory::stop_text_input);
+        harness.run();
+        window(&mut harness, 375.0, 400.0);
+        assert_eq!(harness.state().height, Height::Short, "for good");
+    }
+
+    #[test]
+    fn only_a_browsers_window_is_a_short_one() {
+        for (height, browser) in [
+            (360.0, Height::Short),
+            (SHORT_HEIGHT - 1.0, Height::Short),
+            (SHORT_HEIGHT, Height::Tall),
+        ] {
+            assert_eq!(Height::of(Platform::Browser, height), browser, "{height}");
+            assert_eq!(Height::of(Platform::Desktop, height), Height::Tall);
+        }
     }
 
     #[test]
@@ -8424,6 +9085,28 @@ mod tests {
 
     /// Press at `from`, move by `by` in five steps and let go, as a hand
     /// drags.
+    /// Turn the wheel by `dy` points where the pointer is, up when
+    /// positive.
+    fn wheel(harness: &mut Harness<'_, AftermissionApp>, dy: f32) {
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, dy),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        // the wheel's scroll is spread over some frames
+        harness.run_steps(12);
+    }
+
+    fn click_at(harness: &mut Harness<'_, AftermissionApp>, pos: egui::Pos2) {
+        harness.hover_at(pos);
+        harness.run();
+        harness.drag_at(pos);
+        harness.drop_at(pos);
+        harness.run();
+    }
+
     fn drag(harness: &mut Harness<'_, AftermissionApp>, from: egui::Pos2, by: egui::Vec2) {
         harness.hover_at(from);
         harness.run();

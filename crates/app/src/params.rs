@@ -12,6 +12,7 @@ use dflog::Log;
 use dflog::time::TimeBase;
 use egui_extras::{Column, TableBuilder};
 
+use crate::app::ToolbarRows;
 use crate::filter::Filter;
 use crate::letter::Letter;
 use crate::model::{LoadedLog, time_of};
@@ -360,20 +361,22 @@ impl ParamsPanel {
     }
 
     /// The table of `log`'s parameters, and those of `compared` beside
-    /// them while B is open, with the toggles and the filter above it. A
-    /// click on a parameter of A with changes unfolds its history; the time
-    /// of a clicked change is returned, to seek to.
+    /// them while B is open, with the toggles and the filter above it, laid
+    /// out as `toolbar` says. A click on a parameter of A with changes
+    /// unfolds its history; the time of a clicked change is returned, to
+    /// seek to.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         log: &LoadedLog,
         compared: Option<Compared<'_>>,
         settings: &Settings,
+        toolbar: ToolbarRows,
     ) -> Option<f64> {
         let b = compared.map(|b| b.log);
         let before = self.narrowing();
         let (mut rows, counts) = self.rows(log, b);
-        crate::app::toolbar(ui, |ui| {
+        crate::app::toolbar(ui, toolbar, |ui| {
             if has_defaults(log, b) {
                 ui.toggle_value(&mut self.off_default, "Not default");
             }
