@@ -21,6 +21,7 @@ use crate::letter::Letter;
 use crate::model::{
     LoadedLog, ModeChange, Series, SeriesKey, extent, key_in, nearest_index, nearest_within,
 };
+use crate::pointer::clicked_at;
 use crate::settings::Settings;
 use crate::style::line_color;
 use crate::timefmt;
@@ -1049,8 +1050,9 @@ impl PlotPanel {
             // the data reach past it: not the second click of a
             // double-click. A drag, a box zoom and the legend's entries
             // are no click on the plot.
-            let click = pointer
-                .filter(|_| response.clicked() && !resetting)
+            let click = clicked_at(response)
+                .filter(|_| !resetting)
+                .map(|pos| plot_ui.plot_from_screen(pos).x)
                 .map(|x| range.as_ref().map_or(x, |r| x.clamp(*r.start(), *r.end())));
             let playhead = click.or(playhead);
             let cursor = if click.is_some() {
@@ -2330,6 +2332,7 @@ fn mode_labels(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pointer::finger;
     use egui_kittest::kittest::Queryable as _;
 
     const HINTS: Hints<'_> = Hints {
@@ -2858,6 +2861,86 @@ mod tests {
         let (t70, p70) = at(&harness, 0.7);
         click_at(&mut harness, p70);
         assert_eq!(state(&harness), (Some(t70), Some(t70)));
+    }
+
+    #[test]
+    fn a_finger_moves_the_cursor_while_down_and_a_tap_seeks() {
+        let log = LoadedLog::build(
+            dflog::Log::from_bytes(&crate::model::testlog::bytes()),
+            "test.bin".into(),
+        );
+        let settings = Settings::default();
+        let mut harness = roll_plot(&log, &settings);
+        let state = |h: &egui_kittest::Harness<'_, (PlotPanel, bool)>| {
+            (h.state().0.playhead, h.state().0.cursor)
+        };
+        let (t60, p60) = at(&harness, 0.6);
+        finger::tap(&mut harness, p60);
+        assert_eq!(state(&harness), (Some(t60), Some(t60)));
+        assert!(harness.state().0.follow, "the events list follows");
+        // the frame after has no finger to move the cursor back
+        harness.run_steps(12);
+        assert_eq!(state(&harness), (Some(t60), Some(t60)));
+
+        // held down, it reads the values there; that long is no tap, and
+        // lifted it leaves the playhead where it was
+        let (t30, p30) = at(&harness, 0.3);
+        finger::down(&mut harness, p30);
+        assert_eq!(state(&harness), (Some(t60), Some(t30)));
+        harness.run_steps(30);
+        finger::up(&mut harness, p30);
+        harness.step();
+        assert_eq!(state(&harness), (Some(t60), Some(t60)));
+
+        // a swipe moves the view, and is no tap
+        finger::swipe(&mut harness, p30, p60);
+        assert_eq!(state(&harness), (Some(t60), Some(t60)));
+        harness.state_mut().0.reset_view = true;
+        harness.run_steps(12);
+
+        // the first of a double tap seeks, and the second shows it all
+        PlotPanel::zoom_to(&harness.ctx, 2.0..=2.2);
+        harness.run_steps(12);
+        let whole = |h: &_| transform(h).bounds().range_x().contains(&2.25);
+        assert!(!whole(&harness));
+        let (t40, p40) = at(&harness, 0.4);
+        finger::tap(&mut harness, p40);
+        assert!(!whole(&harness));
+        // a little beside the first, as a finger's is
+        finger::tap(&mut harness, p40 + egui::vec2(3.0, 0.0));
+        harness.run_steps(12);
+        assert_eq!(state(&harness), (Some(t40), Some(t40)));
+        assert!(whole(&harness));
+
+        // playing, a tap seeks too
+        harness.state_mut().1 = true;
+        let (t70, p70) = at(&harness, 0.7);
+        finger::tap(&mut harness, p70);
+        assert_eq!(state(&harness), (Some(t70), Some(t70)));
+    }
+
+    #[test]
+    fn a_pinch_zooms_and_leaves_the_playhead() {
+        let log = LoadedLog::build(
+            dflog::Log::from_bytes(&crate::model::testlog::bytes()),
+            "test.bin".into(),
+        );
+        let settings = Settings::default();
+        for lift in finger::Lift::ALL {
+            let mut harness = roll_plot(&log, &settings);
+            harness.state_mut().0.seek(2.05);
+            harness.run();
+            let width = |h: &_| transform(h).bounds().width();
+            let before = width(&harness);
+            let (_, p60) = at(&harness, 0.6);
+            finger::pinch(&mut harness, p60, egui::Vec2::splat(80.0), lift);
+            assert!(width(&harness) < before * 0.8, "{lift:?}");
+            assert_eq!(harness.state().0.playhead, Some(2.05), "{lift:?}");
+            // and the next tap is one again
+            let (t30, p30) = at(&harness, 0.3);
+            finger::tap(&mut harness, p30);
+            assert_eq!(harness.state().0.playhead, Some(t30), "{lift:?}");
+        }
     }
 
     #[test]

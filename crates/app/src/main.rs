@@ -31,6 +31,7 @@ mod parquetdir;
 mod picks;
 mod playback;
 mod plot;
+mod pointer;
 mod settings;
 mod style;
 mod timefmt;

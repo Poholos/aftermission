@@ -19,6 +19,7 @@ use walkers::{
 use crate::legend;
 use crate::letter::Letter;
 use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_within};
+use crate::pointer::clicked_at;
 use crate::settings::TimeAxis;
 use crate::timefmt;
 use crate::tracks::{OnScreen, Tracks, View};
@@ -777,7 +778,8 @@ fn hover(
     painter: &Painter,
     tracks: &[(&Shown<'_>, &OnScreen)],
 ) -> Option<(LogId, f64)> {
-    let (shown, i, at) = pointed_at(tracks, response.hover_pos()?)?;
+    let clicked = clicked_at(response);
+    let (shown, i, at) = pointed_at(tracks, response.hover_pos().or(clicked)?)?;
     let track = shown.track();
     painter.circle_stroke(at, 5.0, HALO);
     painter.circle_stroke(at, 5.0, Stroke::new(1.5, Color32::WHITE));
@@ -791,7 +793,7 @@ fn hover(
         ui.visuals().window_fill.gamma_multiply(0.9),
     );
     painter.galley(pos, galley, ui.visuals().text_color());
-    response.clicked().then(|| (shown.id(), track.times[i]))
+    clicked.map(|_| (shown.id(), track.times[i]))
 }
 
 /// What a hovered point of `shown`'s track says: its time on its own
@@ -835,6 +837,7 @@ fn arrow(at: Pos2, heading: f64) -> [Pos2; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pointer::finger;
     use egui_kittest::kittest::Queryable as _;
 
     #[test]
@@ -959,6 +962,8 @@ mod tests {
     fn harness(bench: Bench) -> OnBench {
         let mut harness = egui_kittest::Harness::builder()
             .with_size(egui::vec2(600.0, 400.0))
+            // short enough for a pinch to be as quick as a click
+            .with_step_dt(0.05)
             .build_ui_state(
                 |ui, bench: &mut Bench| {
                     let logs = on_map(&bench.logs);
@@ -1180,6 +1185,86 @@ mod tests {
         click_point(&mut harness, 2, 1);
         let c = id(&harness, 2);
         assert_eq!(harness.state().asked, Some(Asked::Seek(c, 21.0)));
+    }
+
+    #[test]
+    fn a_finger_seeks_by_a_tap_and_moves_the_map_by_a_swipe() {
+        let view = |harness: &OnBench| {
+            let memory = &harness.state().map.memory;
+            (memory.zoom(), memory.detached().unwrap())
+        };
+        for count in 1..=3 {
+            let mut bench = three();
+            bench.logs.truncate(count);
+            let mut harness = harness(bench);
+            let last = count - 1;
+            let (id, time) = (harness.state().id(last), [3.0, 12.0, 22.0][last]);
+            let at = drawn_at(&harness, last, 2);
+            finger::tap(&mut harness, at);
+            assert_eq!(
+                harness.state_mut().asked.take(),
+                Some(Asked::Seek(id, time))
+            );
+            // away from every track it asks for nothing
+            let off = Pos2::new(560.0, 200.0);
+            finger::tap(&mut harness, off);
+            assert_eq!(harness.state().asked, None);
+            // a swipe from the track moves the map, and is no tap
+            let before = view(&harness);
+            finger::swipe(&mut harness, at, off);
+            assert_eq!(harness.state().asked, None);
+            assert!(!same_view(view(&harness), before));
+        }
+    }
+
+    #[test]
+    fn a_pinch_from_a_track_is_no_tap() {
+        for lift in finger::Lift::ALL {
+            let mut harness = harness(three());
+            let b = harness.state().id(1);
+            let zoom = |harness: &OnBench| harness.state().map.memory.zoom();
+            let before = zoom(&harness);
+            // so little that the track stays under the first finger
+            let at = drawn_at(&harness, 1, 2);
+            finger::pinch(&mut harness, at, egui::Vec2::splat(4.0), lift);
+            assert!(zoom(&harness) > before, "{lift:?}");
+            let now = drawn_at(&harness, 1, 2);
+            assert!(now.distance(at) < HIT_DISTANCE, "{lift:?}: {now:?}");
+            assert_eq!(harness.state().asked, None, "{lift:?}");
+            // and the next tap is one again
+            finger::tap(&mut harness, now);
+            let asked = harness.state().asked;
+            assert_eq!(asked, Some(Asked::Seek(b, 12.0)), "{lift:?}");
+        }
+    }
+
+    #[test]
+    fn a_finger_picks_from_the_legend_folds_it_and_scrolls_it() {
+        let mut bench = three();
+        for _ in 3..12 {
+            bench.logs.push((c_log(), 0.0));
+        }
+        let mut harness = harness(bench);
+        harness.set_size(egui::vec2(436.0, 200.0));
+        harness.run();
+        let view = harness.state().map.memory.detached();
+        let row = harness.get_by_label("B t.bin").rect();
+        finger::tap(&mut harness, row.center());
+        let b = harness.state().id(1);
+        assert_eq!(
+            harness.state_mut().asked.take(),
+            Some(Asked::Compare(b)),
+            "the row, not a track under it"
+        );
+        let from = harness.state().map.legend.unwrap().center();
+        finger::swipe(&mut harness, from, from - egui::vec2(0.0, 60.0));
+        let scrolled = row.top() - harness.get_by_label("B t.bin").rect().top();
+        assert!(scrolled > 20.0, "{scrolled}");
+        let fold = harness.get_by_label("Fold the legend").rect().center();
+        finger::tap(&mut harness, fold);
+        harness.get_by_label("Open the legend");
+        assert_eq!(harness.state().asked, None);
+        assert_eq!(harness.state().map.memory.detached(), view);
     }
 
     #[test]
