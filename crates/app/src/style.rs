@@ -35,6 +35,13 @@ const LIGHT: TextColors = TextColors {
     link: Color32::from_rgb(0, 100, 190),
 };
 
+/// A link that opens in a new tab in the browser: in the same one the page
+/// would go, and the logs open on it.
+#[expect(clippy::disallowed_methods, reason = "the one place that sets the tab")]
+pub fn link(text: impl Into<egui::WidgetText>, url: &str) -> egui::Hyperlink {
+    egui::Hyperlink::from_label_and_url(text, url).open_in_new_tab(true)
+}
+
 /// Set the sizes and colors in both themes' styles, so a switch of theme
 /// keeps them. A `Ui` made before the call keeps its own copy of the
 /// style.

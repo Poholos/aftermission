@@ -8,3 +8,12 @@ allow-panic-in-tests = true
 
 # Names that are not code and need no backticks in docs.
 doc-valid-idents = ["ArduPilot", "MAVProxy", ".."]
+
+# In the browser these open a link in the page's own tab, which closes
+# every open log. `style::link` opens a new one.
+disallowed-methods = [
+    { path = "egui::Hyperlink::new", replacement = "crate::style::link" },
+    { path = "egui::Hyperlink::from_label_and_url", replacement = "crate::style::link" },
+    { path = "egui::Ui::hyperlink", replacement = "crate::style::link" },
+    { path = "egui::Ui::hyperlink_to", replacement = "crate::style::link" },
+]

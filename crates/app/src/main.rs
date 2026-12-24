@@ -15,6 +15,7 @@ mod demo;
 mod download;
 mod events;
 mod filter;
+mod formats;
 mod letter;
 mod map;
 mod model;

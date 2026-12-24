@@ -16,6 +16,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use dflog::{FMT_TYPE, Log};
 
 use crate::demo::{self, Flight};
+use crate::formats::Wanted;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::letter::Letter;
 use crate::letter::Slot;
@@ -71,7 +72,37 @@ pub struct NotOpened {
     /// opened with it.
     pub name: String,
     /// The reason, which names the file too.
-    pub why: String,
+    pub why: Failure,
+}
+
+/// Why a job failed, or an open did not start.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Failure {
+    pub text: String,
+    /// The formats of the files turned away that people may ask for, each
+    /// once.
+    pub wanted: Vec<Wanted>,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            wanted: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl From<Opened> for OpenedSet {
@@ -88,7 +119,7 @@ impl OpenedSet {
     /// Not opened: notes.zip is a zip archive. ...`. Every file is named,
     /// and the first few say why.
     #[must_use]
-    pub fn trouble(&self) -> Option<String> {
+    pub fn trouble(&self) -> Option<Failure> {
         trouble(self.logs.len(), &self.failed)
     }
 }
@@ -96,7 +127,7 @@ impl OpenedSet {
 /// What to say of the files that `failed` where `opened` others did not;
 /// see [`OpenedSet::trouble`].
 #[must_use]
-pub fn trouble(opened: usize, failed: &[NotOpened]) -> Option<String> {
+pub fn trouble(opened: usize, failed: &[NotOpened]) -> Option<Failure> {
     if failed.is_empty() {
         return None;
     }
@@ -109,9 +140,9 @@ pub fn trouble(opened: usize, failed: &[NotOpened]) -> Option<String> {
     let (explained, rest) = failed.split_at(failed.len().min(MOST_REASONS));
     for NotOpened { why, .. } in explained {
         text += " ";
-        text += why;
+        text += &why.text;
         // the system's reasons end without one
-        if !why.ends_with('.') {
+        if !why.text.ends_with('.') {
             text.push('.');
         }
     }
@@ -121,7 +152,14 @@ pub fn trouble(opened: usize, failed: &[NotOpened]) -> Option<String> {
         text += &names.join(", ");
         text.push('.');
     }
-    Some(text)
+    // of every file, the ones named alone too
+    let mut wanted = Vec::new();
+    for &format in failed.iter().flat_map(|file| &file.why.wanted) {
+        if !wanted.contains(&format) {
+            wanted.push(format);
+        }
+    }
+    Some(Failure { text, wanted })
 }
 
 /// The most files whose reasons an error gives, a line each, about. The
@@ -149,7 +187,7 @@ pub struct Job {
     /// (412.3 MB)`, in the browser `Indexing c.bin (8.1 MB) as C, 3 of 5`,
     /// `Writing flight.csv`.
     pub label: String,
-    rx: Receiver<Result<Done, String>>,
+    rx: Receiver<Result<Done, Failure>>,
 }
 
 impl std::fmt::Debug for Job {
@@ -294,7 +332,7 @@ impl Job {
         subject: String,
         label: String,
         ctx: egui::Context,
-        work: impl FnOnce() -> Result<Done, String> + Send + 'static,
+        work: impl FnOnce() -> Result<Done, Failure> + Send + 'static,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let name = match kind {
@@ -315,14 +353,14 @@ impl Job {
     }
 
     /// The outcome, once the work is done.
-    pub fn poll(&mut self) -> Option<Result<Done, String>> {
+    pub fn poll(&mut self) -> Option<Result<Done, Failure>> {
         match self.rx.try_recv() {
             Ok(result) => Some(result),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Err(format!(
-                "{}: the worker ended without a result",
-                self.subject
-            ))),
+            Err(TryRecvError::Disconnected) => {
+                let text = format!("{}: the worker ended without a result", self.subject);
+                Some(Err(text.into()))
+            }
         }
     }
 }
@@ -330,7 +368,7 @@ impl Job {
 /// Open and model the log at `path`; an error names the path, or says
 /// `called` when the file is not a log.
 #[cfg(not(target_arch = "wasm32"))]
-fn open_file(path: PathBuf, called: &str) -> Result<Opened, String> {
+fn open_file(path: PathBuf, called: &str) -> Result<Opened, Failure> {
     let failed = |e: io::Error| format!("{}: {e}", path.display());
     let file = File::open(&path).map_err(failed)?;
     if let Some(err) = refusal(called, file).map_err(failed)? {
@@ -349,9 +387,10 @@ fn open_file(path: PathBuf, called: &str) -> Result<Opened, String> {
 /// None when they do not tell. Asked before the file is read into memory,
 /// which a large archive could fill.
 #[cfg(not(target_arch = "wasm32"))]
-fn refusal(name: &str, file: impl Read) -> io::Result<Option<String>> {
+fn refusal(name: &str, file: impl Read) -> io::Result<Option<Failure>> {
     let mut start = Vec::new();
-    file.take(START_LEN).read_to_end(&mut start)?;
+    file.take(Wanted::START_LEN as u64)
+        .read_to_end(&mut start)?;
     Ok(starts_as_another(&start).then(|| not_a_log(name, &start)))
 }
 
@@ -363,12 +402,12 @@ fn refusal(name: &str, file: impl Read) -> io::Result<Option<String>> {
 /// `FMT` from the start and counts each run of its three header bytes,
 /// which a large archive holds by chance.
 ///
-/// An archive and a telemetry log are turned away whatever the scan
-/// found. A zip that stores its files uncompressed shows the scan their
+/// An archive, a telemetry log and a PX4 log are turned away whatever the
+/// scan found. A zip that stores its files uncompressed shows the scan their
 /// formats, and two logs in it would open as one. A telemetry log recorded
 /// while a log was downloaded or streamed over the link holds that log in
 /// pieces, and would open garbled.
-fn model(log: Log, name: String, called: &str) -> Result<Box<LoadedLog>, String> {
+fn model(log: Log, name: String, called: &str) -> Result<Box<LoadedLog>, Failure> {
     let data = log.data();
     if starts_as_another(data) || log.fmts.keys().all(|&id| id == FMT_TYPE) {
         return Err(not_a_log(called, data));
@@ -376,14 +415,11 @@ fn model(log: Log, name: String, called: &str) -> Result<Box<LoadedLog>, String>
     Ok(Box::new(LoadedLog::build(log, name)))
 }
 
-/// Whether `data` starts as a zip or gzip archive or a telemetry log does.
+/// Whether `data` starts as a zip or gzip archive or a log of another
+/// format does. The longest start is a log's, [`Wanted::START_LEN`].
 fn starts_as_another(data: &[u8]) -> bool {
-    data.starts_with(ZIP_START) || data.starts_with(GZIP_START) || starts_as_tlog(data)
+    data.starts_with(ZIP_START) || data.starts_with(GZIP_START) || Wanted::by_start(data).is_some()
 }
-
-/// The bytes [`starts_as_another`] looks at.
-#[cfg(not(target_arch = "wasm32"))]
-const START_LEN: u64 = 9;
 
 /// How a zip archive starts; a log starts with a record.
 const ZIP_START: &[u8] = b"PK\x03\x04";
@@ -394,22 +430,29 @@ const GZIP_START: &[u8] = b"\x1f\x8b";
 /// What the file called `name` is, when it is not a log, and what to open
 /// instead. A guess from the name and the first bytes, for the wording
 /// alone: the caller has already turned the file away. `data` may be no
-/// more than the file's first `START_LEN` bytes.
-fn not_a_log(name: &str, data: &[u8]) -> String {
-    let named_tlog = Path::new(name)
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("tlog"));
+/// more than the file's first [`Wanted::START_LEN`] bytes.
+fn not_a_log(name: &str, data: &[u8]) -> Failure {
     if data.is_empty() {
         format!("{name} is empty.")
     } else if data.starts_with(ZIP_START) {
         format!("{name} is a zip archive. Unpack it and open the .bin inside.")
     } else if data.starts_with(GZIP_START) {
         format!("{name} is a gzip archive. Unpack it and open the .bin inside.")
-    } else if named_tlog || starts_as_tlog(data) {
-        format!(
-            "{name} is a telemetry log. Aftermission opens dataflash logs: the .bin from the \
-             autopilot's SD card."
-        )
+    } else if let Some(format) = Wanted::by_start(data).or_else(|| Wanted::by_name(name)) {
+        let text = match format {
+            Wanted::Telemetry => format!(
+                "{name} is a telemetry log, which Aftermission does not open. It opens \
+                 dataflash logs: the .bin from the autopilot's SD card."
+            ),
+            Wanted::Px4 => format!(
+                "{name} is a PX4 log, which Aftermission does not open. It opens ArduPilot \
+                 dataflash logs (.bin)."
+            ),
+        };
+        return Failure {
+            text,
+            wanted: vec![format],
+        };
     } else if data.starts_with(b"FMT,") {
         format!("{name} is a text log. Open the .bin it was converted from.")
     } else {
@@ -417,14 +460,7 @@ fn not_a_log(name: &str, data: &[u8]) -> String {
             "{name} holds no dataflash records. Aftermission opens ArduPilot dataflash logs (.bin)."
         )
     }
-}
-
-/// Whether `data` starts as a telemetry log does: the time as eight bytes,
-/// microseconds since 1970 with the high byte first, which is zero for any
-/// date that can be meant, then a `MAVLink` 1 or 2 frame. A dataflash log
-/// starts with a record, whose first byte is not zero.
-fn starts_as_tlog(data: &[u8]) -> bool {
-    data.first() == Some(&0) && matches!(data.get(8), Some(0xfe | 0xfd))
+    .into()
 }
 
 /// Generate one of the demo's flights and model it.
@@ -492,7 +528,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// Poll until the job reports, for tests.
-    pub(crate) fn wait(job: &mut Job) -> Result<Done, String> {
+    pub(crate) fn wait(job: &mut Job) -> Result<Done, Failure> {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(result) = job.poll() {
@@ -606,7 +642,7 @@ mod tests {
         assert_eq!((set.failed.len(), set.unread), (2, 0));
         assert_eq!(set.failed[0].name, "gone.bin");
         assert_eq!(set.failed[1].name, "notes.zip");
-        let trouble = set.trouble().unwrap();
+        let trouble = set.trouble().unwrap().text;
         let start = format!("3 of 5 opened. Not opened: {}: ", gone.display());
         assert!(trouble.starts_with(&start), "{trouble}");
         let end = "). notes.zip is a zip archive. Unpack it and open the .bin inside.";
@@ -651,7 +687,7 @@ mod tests {
             let path = Path::new(&format!("v{vehicle}")).join("00000012.BIN");
             path.display().to_string()
         };
-        let trouble = set.trouble().unwrap();
+        let trouble = set.trouble().unwrap().text;
         for vehicle in 2..=6 {
             let why = format!(" {} holds no dataflash records.", called(vehicle));
             assert!(trouble.contains(&why), "{trouble}");
@@ -667,22 +703,22 @@ mod tests {
             failed: (1..=failed)
                 .map(|i| NotOpened {
                     name: format!("{i}.txt"),
-                    why: format!("{i}.txt: no log"),
+                    why: format!("{i}.txt: no log").into(),
                 })
                 .collect(),
             unread: 0,
         };
         assert_eq!(set(2, 0).trouble(), None);
         assert_eq!(
-            set(1, 1).trouble().as_deref(),
-            Some("1 of 2 opened. Not opened: 1.txt: no log.")
+            set(1, 1).trouble(),
+            Some("1 of 2 opened. Not opened: 1.txt: no log.".into())
         );
         assert_eq!(
-            set(0, 2).trouble().as_deref(),
-            Some("None of 2 opened. 1.txt: no log. 2.txt: no log.")
+            set(0, 2).trouble(),
+            Some("None of 2 opened. 1.txt: no log. 2.txt: no log.".into())
         );
         let ends = |failed: usize| {
-            let trouble = set(0, failed).trouble().unwrap();
+            let trouble = set(0, failed).trouble().unwrap().text;
             trouble.split_once("4.txt: no log. ").unwrap().1.to_string()
         };
         assert_eq!(ends(5), "5.txt: no log.");
@@ -691,7 +727,7 @@ mod tests {
             ends(8),
             "5.txt: no log. Also not opened: 6.txt, 7.txt, 8.txt."
         );
-        let many = set(1, 200).trouble().unwrap();
+        let many = set(1, 200).trouble().unwrap().text;
         assert!((1..=200).all(|i| many.contains(&format!(" {i}.txt"))));
     }
 
@@ -712,12 +748,12 @@ mod tests {
         let path = PathBuf::from("no-such-folder/no-such-log.bin");
         let mut job = Job::open(path.clone(), Letter::A, egui::Context::default());
         assert_eq!(job.label, "Indexing no-such-log.bin", "no size to show");
-        let err = wait(&mut job).unwrap_err();
+        let err = wait(&mut job).unwrap_err().text;
         assert!(err.starts_with(&path.display().to_string()), "{err}");
     }
 
     /// Open `bytes` as the file `name`, as the browser does.
-    fn open_bytes(name: &str, bytes: &[u8]) -> Result<Done, String> {
+    fn open_bytes(name: &str, bytes: &[u8]) -> Result<Done, Failure> {
         wait(&mut Job::open_bytes(
             name.into(),
             bytes.to_vec(),
@@ -731,8 +767,10 @@ mod tests {
     fn a_file_that_is_not_a_log_is_told_what_it_is() {
         let zip = "is a zip archive. Unpack it and open the .bin inside.";
         let gzip = "is a gzip archive. Unpack it and open the .bin inside.";
-        let telemetry = "is a telemetry log. Aftermission opens dataflash logs: the .bin from \
-                         the autopilot's SD card.";
+        let telemetry = "is a telemetry log, which Aftermission does not open. It opens \
+                         dataflash logs: the .bin from the autopilot's SD card.";
+        let px4 = "is a PX4 log, which Aftermission does not open. It opens ArduPilot \
+                   dataflash logs (.bin).";
         let text = "is a text log. Open the .bin it was converted from.";
         let other = "holds no dataflash records. Aftermission opens ArduPilot dataflash logs \
                      (.bin).";
@@ -747,6 +785,12 @@ mod tests {
             // a telemetry log by its bytes alone, MAVLink 1 and 2
             ("flight.bin", b"\0\x05\xd0\0\0\0\0\0\xfe\x09", telemetry),
             ("flight.bin", b"\0\x05\xd0\0\0\0\0\0\xfd\x09", telemetry),
+            ("flight.ulg", b"short", px4),
+            ("FLIGHT.ULG", b"short", px4),
+            ("flight.bin", b"ULog\x01\x12\x35\x01", px4),
+            // the bytes go before the name here too
+            ("flight.tlog", b"ULog\x01\x12\x35\x01", px4),
+            ("flight.ulg", b"\0\x05\xd0\0\0\0\0\0\xfe\x09", telemetry),
             // a frame's first byte in the ninth place, with no time before it
             ("flight.bin", b"\x7f\x05\xd0\0\0\0\0\0\xfe\x09", other),
             ("flight.log", b"FMT, 128, 89, FMT, BBnNZ", text),
@@ -754,7 +798,15 @@ mod tests {
             ("flight.tlog", b"", "is empty."),
             ("notes.txt", b"not a log", other),
         ] {
-            let says = format!("{name} {says}");
+            let wanted = if says == telemetry {
+                vec![Wanted::Telemetry]
+            } else if says == px4 {
+                vec![Wanted::Px4]
+            } else {
+                Vec::new()
+            };
+            let text = format!("{name} {says}");
+            let says = Failure { text, wanted };
             assert_eq!(open_bytes(name, bytes).unwrap_err(), says);
             // a file on disk, the same, with no folder in the way
             let path = dir.path().join(name);
@@ -778,9 +830,10 @@ mod tests {
         for (start, says) in [
             (&b"PK\x03\x04\x14\0\0\0\x08"[..], "f is a zip archive."),
             (b"\x1f\x8b\x08\0\0\0\0\0\0", "f is a gzip archive."),
-            (b"\0\x05\xd0\0\0\0\0\0\xfe", "f is a telemetry log."),
+            (b"\0\x05\xd0\0\0\0\0\0\xfe", "f is a telemetry log,"),
+            (b"ULog\x01\x12\x35\x01\0", "f is a PX4 log,"),
         ] {
-            let err = refusal("f", start.chain(Unread)).unwrap().unwrap();
+            let err = refusal("f", start.chain(Unread)).unwrap().unwrap().text;
             assert!(err.starts_with(says), "{err}");
         }
         // a log, or a file too short to tell, goes on to be read
@@ -797,7 +850,7 @@ mod tests {
         bytes.extend([0x5a; 200]);
         let log = Log::from_bytes(&bytes);
         assert_eq!(log.index.len(), 1, "the scan counts the header as a record");
-        let err = open_bytes("flight.7z", &bytes).unwrap_err();
+        let err = open_bytes("flight.7z", &bytes).unwrap_err().text;
         assert!(
             err.starts_with("flight.7z holds no dataflash records"),
             "{err}"
@@ -818,7 +871,7 @@ mod tests {
             Log::from_bytes(&bytes).fmts.len() > 1,
             "the scan reads them"
         );
-        let err = open_bytes("flights.zip", &bytes).unwrap_err();
+        let err = open_bytes("flights.zip", &bytes).unwrap_err().text;
         assert!(err.starts_with("flights.zip is a zip archive"), "{err}");
     }
 
@@ -861,11 +914,44 @@ mod tests {
             );
             // whatever the file is called
             for name in ["flight.tlog", "flight.bin"] {
-                let err = open_bytes(name, &bytes).unwrap_err();
-                let says = format!("{name} is a telemetry log.");
+                let err = open_bytes(name, &bytes).unwrap_err().text;
+                let says = format!("{name} is a telemetry log,");
                 assert!(err.starts_with(&says), "{what}: {err}");
             }
         }
+    }
+
+    #[test]
+    fn a_log_with_another_formats_name_still_opens() {
+        for name in ["flight.ulg", "flight.tlog"] {
+            let done = open_bytes(name, &crate::model::testlog::bytes()).unwrap();
+            let Done::Opened(set) = done else {
+                panic!("an open job opens one log");
+            };
+            assert_eq!(set.logs[0].log.name, name);
+        }
+    }
+
+    #[test]
+    fn a_set_asks_for_each_format_once_whichever_file_has_it() {
+        let failed = |names: &[&str]| -> Vec<NotOpened> {
+            names
+                .iter()
+                .map(|name| NotOpened {
+                    name: (*name).to_string(),
+                    why: not_a_log(name, b"short"),
+                })
+                .collect()
+        };
+        let wanted = |names: &[&str]| trouble(1, &failed(names)).unwrap().wanted;
+        assert_eq!(wanted(&["a.txt"]), []);
+        assert_eq!(
+            wanted(&["a.ulg", "b.tlog", "c.ulg", "d.txt"]),
+            [Wanted::Px4, Wanted::Telemetry]
+        );
+        // the sixth is named without its reason
+        let six = ["1.txt", "2.txt", "3.txt", "4.txt", "5.txt", "6.ulg"];
+        assert_eq!(wanted(&six), [Wanted::Px4]);
     }
 
     #[test]
@@ -908,7 +994,7 @@ mod tests {
             egui::Context::default(),
             || Err("disk full".into()),
         );
-        assert_eq!(wait(&mut failed).unwrap_err(), "disk full");
+        assert_eq!(wait(&mut failed).unwrap_err().text, "disk full");
     }
 
     #[test]
@@ -922,7 +1008,7 @@ mod tests {
             || panic!("a worker that dies before it sends"),
         );
         assert_eq!(
-            wait(&mut job).unwrap_err(),
+            wait(&mut job).unwrap_err().text,
             format!("{}: the worker ended without a result", path.display())
         );
     }

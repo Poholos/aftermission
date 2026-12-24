@@ -91,7 +91,11 @@ The tool is early. What works today:
   and indexed on a worker thread, so the window stays live; the last
   eight logs are kept under File > Open recent. A file that is not a
   dataflash log does not open: the log on screen stays, and the error
-  says what the file is, such as a zip archive or a telemetry log.
+  says what the file is, such as a zip archive. Telemetry logs (`.tlog`)
+  and PX4 logs (`.ulg`) do not open; support for them is being
+  considered, and you can ask for it on GitHub:
+  [`.tlog`](https://github.com/Poholos/aftermission/issues/2),
+  [`.ulg`](https://github.com/Poholos/aftermission/issues/3).
   File > Open demo log opens the demo flight above, to try the tool
   without a log at hand. File > Close closes the log, and any others
   open beside it, and goes back to the start screen, as Ctrl+W does in

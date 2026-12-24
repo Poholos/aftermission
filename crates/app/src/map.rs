@@ -378,7 +378,7 @@ fn credit(ui: &mut egui::Ui, rect: Rect, attribution: &walkers::sources::Attribu
         .rect_filled(rect, 3.0, ui.visuals().window_fill.gamma_multiply(0.85));
     ui.put(
         rect,
-        egui::Hyperlink::from_label_and_url(egui::RichText::new(text).small(), attribution.url),
+        crate::style::link(egui::RichText::new(text).small(), attribution.url),
     );
 }
 

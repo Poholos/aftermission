@@ -24,6 +24,7 @@ use crate::csv::{self, Column, Digits, Export};
 use crate::demo;
 use crate::events::EventsPanel;
 use crate::filter::Filter;
+use crate::formats::Wanted;
 use crate::letter::{Letter, Slot};
 use crate::map::MapPanel;
 use crate::model::{LoadedLog, Scale};
@@ -39,11 +40,12 @@ use crate::picks::{Choices, Group, Outcome, Picks, ReadFile, Via};
 use crate::playback::{self, Playback, Speed, Step};
 use crate::plot::{PlotB, PlotPanel};
 use crate::settings::{BottomTab, Settings, TimeAxis};
+use crate::style;
 use crate::timefmt;
 use crate::tree;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::worker::NotOpened;
-use crate::worker::{self, Done, Job, Kind, Opened, OpenedSet, Origin};
+use crate::worker::{self, Done, Failure, Job, Kind, Opened, OpenedSet, Origin};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -313,7 +315,7 @@ pub struct AftermissionApp {
     job: Option<Job>,
     /// Why the last open failed, until the next one starts, the log on
     /// screen is closed or the line above the plot is dismissed.
-    error: Option<String>,
+    error: Option<Failure>,
     /// Where the error scrolls to when next drawn: a new one to its start.
     error_scroll: Option<f32>,
     /// Until the next job starts.
@@ -756,9 +758,9 @@ impl AftermissionApp {
                     Slot::A => String::new(),
                     Slot::Other => format!(" for {}", self.others.next_letter()),
                 };
-                self.fail(format!(
-                    "The browser did not open the file chooser{what}. Try again."
-                ));
+                self.fail(
+                    format!("The browser did not open the file chooser{what}. Try again.").into(),
+                );
             }
         }
     }
@@ -784,7 +786,7 @@ impl AftermissionApp {
                 [file] if alone => file.name.clone(),
                 _ => format!("{} files", files.len() + left),
             };
-            self.fail(format!("{what} did not open. {}", full_text()));
+            self.fail(format!("{what} did not open. {}", full_text()).into());
             return;
         }
         if alone && let Some(ReadFile { name, bytes }) = files.pop() {
@@ -799,7 +801,7 @@ impl AftermissionApp {
                     },
                     ctx,
                 ),
-                None => self.fail(letter.error(&unreadable(&name, via))),
+                None => self.fail(letter.error(&unreadable(&name, via)).into()),
             }
             return;
         }
@@ -844,7 +846,7 @@ impl AftermissionApp {
                 return;
             };
             let Some(bytes) = bytes else {
-                let why = unreadable(&name, queue.via);
+                let why = unreadable(&name, queue.via).into();
                 queue.failed.push(NotOpened { name, why });
                 continue;
             };
@@ -866,7 +868,7 @@ impl AftermissionApp {
     /// they land together; those after it leave the compared log, which the
     /// person may have picked meanwhile, and the screen as they are.
     #[cfg(any(target_arch = "wasm32", test))]
-    fn land_queued(&mut self, name: String, result: Result<Done, String>, ctx: &Context) {
+    fn land_queued(&mut self, name: String, result: Result<Done, Failure>, ctx: &Context) {
         let Some(queue) = &mut self.queue else {
             return;
         };
@@ -955,6 +957,12 @@ impl AftermissionApp {
         true
     }
 
+    /// Why the last open failed, for tests.
+    #[cfg(test)]
+    fn error_text(&self) -> Option<&str> {
+        self.error.as_ref().map(|failure| failure.text.as_str())
+    }
+
     /// The loaded log, for tests.
     #[cfg(test)]
     pub(crate) fn log(&self) -> Option<&LoadedLog> {
@@ -1037,16 +1045,17 @@ impl AftermissionApp {
                     error: false,
                 });
             }
-            Err(message) => match kind {
+            Err(failure) => match kind {
                 // the logs on screen stay as they were
                 Kind::Open(slot) => {
-                    tracing::warn!(%message, ?slot, "cannot open the log");
-                    self.fail(self.letter_for(slot).error(&message));
+                    tracing::warn!(%failure, ?slot, "cannot open the log");
+                    let text = self.letter_for(slot).error(&failure.text);
+                    self.fail(Failure { text, ..failure });
                 }
                 Kind::Export => {
-                    tracing::warn!(%message, "the export failed");
+                    tracing::warn!(%failure, "the export failed");
                     self.notice = Some(Notice {
-                        text: message,
+                        text: failure.text,
                         error: true,
                     });
                 }
@@ -1054,9 +1063,9 @@ impl AftermissionApp {
         }
     }
 
-    /// Show `message` as why the last open failed.
-    fn fail(&mut self, message: String) {
-        self.error = Some(message);
+    /// Show `failure` as why the last open failed.
+    fn fail(&mut self, failure: Failure) {
+        self.error = Some(failure);
         self.error_scroll = Some(0.0);
     }
 
@@ -1082,10 +1091,10 @@ impl AftermissionApp {
 
     /// Say which of the files opened together did not open, as `trouble`
     /// has it, and which were left unread, as `unread` does.
-    fn report(&mut self, trouble: Option<String>, unread: Option<String>) {
-        if let Some(message) = trouble {
-            tracing::warn!(%message, "not every file opened");
-            self.fail(message);
+    fn report(&mut self, trouble: Option<Failure>, unread: Option<String>) {
+        if let Some(failure) = trouble {
+            tracing::warn!(%failure, "not every file opened");
+            self.fail(failure);
         }
         if let Some(text) = unread {
             self.notice = Some(Notice { text, error: false });
@@ -1833,18 +1842,21 @@ impl AftermissionApp {
         }
     }
 
-    /// Why the last open failed, in red, on the start screen. Whether
-    /// there was anything to say.
+    /// Why the last open failed, in red, on the start screen, and where to
+    /// ask for a format that does not open. Whether there was anything to
+    /// say.
     fn error_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let Some(error) = &self.error else {
             return false;
         };
-        error_text(ui, error, self.error_scroll.take());
+        error_text(ui, &error.text, self.error_scroll.take());
+        ask(ui, &error.wanted);
         true
     }
 
     /// Why the last open failed, in red, above the plot of the log that
-    /// stayed, with a button that dismisses it.
+    /// stayed, with a button that dismisses it, and where to ask for a
+    /// format that does not open.
     fn error_line(&mut self, ui: &mut egui::Ui) {
         let Some(error) = &self.error else {
             return;
@@ -1853,7 +1865,12 @@ impl AftermissionApp {
         let dismissed = ui
             .horizontal_top(|ui| {
                 let button = ui.small_button("\u{d7}").on_hover_text("Dismiss");
-                error_text(ui, error, scroll_to);
+                ui.vertical(|ui| {
+                    error_text(ui, &error.text, scroll_to);
+                    if !error.wanted.is_empty() {
+                        ui.horizontal_wrapped(|ui| ask(ui, &error.wanted));
+                    }
+                });
                 button.clicked()
             })
             .inner;
@@ -2024,8 +2041,15 @@ impl AftermissionApp {
             &ui.ctx().format_shortcut(&OPEN_SHORTCUT),
         ));
         ui.add_space(4.0);
-        ui.label(FORMATS_HINT);
-        ui.add_space(4.0);
+        // not twice, when the error above asks already
+        if self.error.as_ref().is_none_or(|e| e.wanted.is_empty()) {
+            ui.label(FORMATS_HINT);
+            for format in Wanted::ALL {
+                ui.add(style::link(ask_label(format), format.url()))
+                    .on_hover_text(format.url());
+            }
+            ui.add_space(4.0);
+        }
     }
 
     /// The map, for `log` and B moved onto its clock.
@@ -2285,7 +2309,7 @@ impl AftermissionApp {
                 ui.label(version_line(COMMIT));
                 ui.label("Post-mission review of ArduPilot dataflash logs.");
                 ui.label("Copyright 2026 Poholos. Licensed under the AGPL-3.0-only; commercial licenses available.");
-                ui.hyperlink("https://github.com/Poholos/aftermission");
+                ui.add(style::link(REPOSITORY, REPOSITORY));
             });
     }
 
@@ -2504,7 +2528,7 @@ impl AftermissionApp {
             parent.display().to_string(),
             label,
             ctx.clone(),
-            move || parquetdir::export(&log, &parent, split),
+            move || Ok(parquetdir::export(&log, &parent, split)?),
         ));
     }
 
@@ -3004,6 +3028,44 @@ fn error_text(ui: &mut egui::Ui, error: &str, scroll_to: Option<f32>) {
     area.show(ui, |ui| ui.add(egui::Label::new(text).wrap()));
 }
 
+/// That the formats `wanted`, which files that did not open have, may open
+/// one day, and a link to where to ask for each. Under the error, and not
+/// in what scrolls there, so that a long list of files does not hide it;
+/// and in one line above the plot, whose room it takes.
+fn ask(ui: &mut egui::Ui, wanted: &[Wanted]) {
+    let Some(considered) = considered(wanted) else {
+        return;
+    };
+    ui.label(considered);
+    for &format in wanted {
+        let label = match wanted {
+            [_] => ASK_LABEL.to_string(),
+            _ => ask_label(format),
+        };
+        ui.add(style::link(label, format.url()))
+            .on_hover_text(format.url());
+    }
+}
+
+/// What an error says of the formats that may open one day, None without
+/// one: `Support for .tlog and .ulg is being considered.`.
+fn considered(wanted: &[Wanted]) -> Option<String> {
+    let names: Vec<String> = wanted
+        .iter()
+        .map(|format| format!(".{}", format.extension()))
+        .collect();
+    (!names.is_empty()).then(|| format!("Support for {} is being considered.", names.join(" and ")))
+}
+
+/// The link after [`considered`] for a format alone.
+const ASK_LABEL: &str = "Ask for it on GitHub";
+
+/// The link for a format beside others, and on the start screen under
+/// [`FORMATS_HINT`].
+fn ask_label(format: Wanted) -> String {
+    format!("Ask for .{} on GitHub", format.extension())
+}
+
 /// Ask `dialog` for one or more logs, in the order of their names. None
 /// chosen when it is canceled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -3165,7 +3227,10 @@ const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to 
 const AUTOMATIC_HINT: &str = "Automatic: by UTC a log that shares time with A, at arming any other";
 /// What does not open, said where the open button is, for whoever has
 /// both kinds of log from a flight.
-const FORMATS_HINT: &str = "Telemetry logs (.tlog) are a different format and do not open here.";
+const FORMATS_HINT: &str = "Telemetry logs (.tlog) and PX4 logs (.ulg) do not open here. \
+                            Support for them is being considered.";
+/// The app's page, which About links to.
+const REPOSITORY: &str = "https://github.com/Poholos/aftermission";
 /// The app's name, on the start screen and as the title of a window with
 /// no log.
 const APP_NAME: &str = "Aftermission";
@@ -3407,6 +3472,88 @@ mod tests {
             for line in lines.iter().chain(&[FORMATS_HINT]) {
                 harness.get_by_label(line);
             }
+            for (label, format) in [
+                ("Ask for .tlog on GitHub", Wanted::Telemetry),
+                ("Ask for .ulg on GitHub", Wanted::Px4),
+            ] {
+                assert_eq!(opens(harness, label), format.url());
+            }
+        });
+    }
+
+    /// The page that a click on the link `label` opens, in a new tab.
+    fn opens(harness: &mut Harness<'_>, label: &str) -> String {
+        harness.get_by_label(label).click();
+        // one frame a step, since the next one's output replaces it
+        for _ in 0..4 {
+            harness.step();
+            for command in &harness.output().platform_output.commands {
+                if let egui::OutputCommand::OpenUrl(open) = command {
+                    assert!(open.new_tab, "{label} leaves the page");
+                    return open.url.clone();
+                }
+            }
+        }
+        panic!("{label} opens nothing");
+    }
+
+    #[test]
+    fn a_format_that_does_not_open_comes_with_where_to_ask_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let [tlog, ulg, ulg2, notes] = ["a.tlog", "b.ulg", "c.ulg", "d.txt"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"no log").unwrap();
+            path
+        });
+        let considered = "Support for .ulg is being considered.";
+        // on the start screen, and above the plot of the log that stayed
+        for mut app in [AftermissionApp::default(), opened(dir.path())] {
+            app.settings.online_tiles = false;
+            app.open_paths(vec![ulg.clone()], &ctx);
+            wait(&mut app, &ctx);
+            with_ui(&mut app, |harness| {
+                harness.get_by_label_contains("b.ulg is a PX4 log");
+                harness.get_by_label(considered);
+                assert!(harness.query_by_label(FORMATS_HINT).is_none());
+                assert_eq!(opens(harness, ASK_LABEL), Wanted::Px4.url());
+            });
+
+            // of several files each format once, in their order
+            app.open_paths(vec![tlog.clone(), ulg.clone(), ulg2.clone()], &ctx);
+            wait(&mut app, &ctx);
+            with_ui(&mut app, |harness| {
+                harness.get_by_label("Support for .tlog and .ulg is being considered.");
+                assert!(harness.query_by_label(ASK_LABEL).is_none());
+                for format in Wanted::ALL {
+                    assert_eq!(opens(harness, &ask_label(format)), format.url());
+                }
+            });
+
+            // and none for a file of another kind
+            app.open_paths(vec![notes.clone()], &ctx);
+            wait(&mut app, &ctx);
+            with_ui(&mut app, |harness| {
+                assert!(harness.query_by_label(ASK_LABEL).is_none());
+            });
+        }
+
+        // beside A the error names the letter, and asks as well
+        let mut app = opened(dir.path());
+        app.compare_paths(vec![tlog.clone()], &ctx);
+        wait(&mut app, &ctx);
+        assert!(app.error_text().unwrap().starts_with("B: a.tlog is a "));
+        assert_eq!(app.error.unwrap().wanted, [Wanted::Telemetry]);
+    }
+
+    #[test]
+    fn about_links_to_the_app_without_leaving_the_page() {
+        let mut app = AftermissionApp {
+            about_open: true,
+            ..AftermissionApp::default()
+        };
+        with_ui(&mut app, |harness| {
+            assert_eq!(opens(harness, REPOSITORY), REPOSITORY);
         });
     }
 
@@ -4827,7 +4974,7 @@ mod tests {
         let gone = dir.path().join("gone.bin");
         app.compare_paths(vec![gone.clone()], &ctx);
         wait(&mut app, &ctx);
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert!(
             error.starts_with(&format!("D: {}", gone.display())),
             "{error}"
@@ -4841,7 +4988,7 @@ mod tests {
         // an A that fails leaves them all
         app.open_paths(vec![gone.clone()], &ctx);
         wait(&mut app, &ctx);
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert!(error.starts_with(&gone.display().to_string()), "{error}");
         assert_eq!(app.log().unwrap().name, "flight.bin");
         assert_eq!(app.log_b().unwrap().name, "other.bin");
@@ -5622,7 +5769,7 @@ mod tests {
         );
         assert!(app.armed.is_none() && app.job.is_none());
         assert_eq!(
-            app.error.as_deref(),
+            app.error_text(),
             Some("late.bin did not open. 12 logs are open, as many as may be: close one first.")
         );
         app.close_compared(&ctx);
@@ -5756,7 +5903,7 @@ mod tests {
         let gone = dir.path().join("0.bin");
         drop_files(&mut app, &[&one, &gone]);
         assert_eq!(open_names(&app), ["1.bin"]);
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         let start = format!("1 of 2 opened. Not opened: {}: ", gone.display());
         assert!(error.starts_with(&start), "{error}");
         drop_files(&mut app, &[&two, &gone, &ten]);
@@ -5769,7 +5916,7 @@ mod tests {
         drop_files(&mut app, &[&gone, &dir.path().join("3.bin")]);
         assert_eq!(open_names(&app), ["2.bin", "[10.bin]"]);
         assert_eq!(app.settings.recent, recent);
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert!(error.starts_with("None of 2 opened. "), "{error}");
 
         // the shade says what a drop of several will do
@@ -5813,7 +5960,7 @@ mod tests {
         assert_eq!(app.plot().playhead(), Some(2.1));
         assert_eq!(app.others.letter().to_string(), "C");
         // several are counted: no letter says which one failed
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert!(error.starts_with("2 of 3 opened. Not opened: "), "{error}");
         // those that opened are offered again, the first on top
         assert_eq!(app.settings.recent[..3], [c, d, b]);
@@ -5845,7 +5992,7 @@ mod tests {
         assert_eq!(names.len(), MAX_LOGS);
         assert_eq!(names[0], "2.bin");
         assert_eq!(names[MAX_LOGS - 1], "14.bin");
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert!(
             error.starts_with("12 of 14 opened. Not opened: 1.bin "),
             "{error}"
@@ -5902,7 +6049,7 @@ mod tests {
             app.open_paths(photos[..files].to_vec(), &ctx);
             wait(app, &ctx);
             let last = format!("photo{files}.jpg");
-            assert!(app.error.as_ref().unwrap().contains(&last));
+            assert!(app.error_text().unwrap().contains(&last));
             harness.run();
             harness.get_by_label("\u{d7}");
             panel_rect(&harness, "open_error").height()
@@ -5961,7 +6108,7 @@ mod tests {
         let mut app = AftermissionApp::default();
         app.open_paths(gone, &ctx);
         wait(&mut app, &ctx);
-        assert!(app.error.as_ref().unwrap().contains("photo400.jpg"));
+        assert!(app.error_text().unwrap().contains("photo400.jpg"));
         with_ui(&mut app, |harness| {
             let button = harness.get_by_label("Open log\u{2026}").rect();
             assert!(button.bottom() < 900.0, "{button}");
@@ -6262,13 +6409,13 @@ mod tests {
         tx.send(chosen(pick, &["photos"])).unwrap();
         pick_frame(&mut app, files(pick, vec![("photos", None)]));
         assert_eq!(
-            app.error.as_deref(),
+            app.error_text(),
             Some("C: photos: the browser could not read it.")
         );
         let (pick, _) = app.picks.start(Slot::Other, MAX_LOGS - 1);
         pick_frame(&mut app, Picked::Refused { pick });
         assert_eq!(
-            app.error.as_deref(),
+            app.error_text(),
             Some("The browser did not open the file chooser for C. Try again.")
         );
         assert_eq!(app.log_b().unwrap().name, "baseline.bin");
@@ -6413,7 +6560,7 @@ mod tests {
         );
         assert_eq!(open_names(&app), ["2.bin", "[3.bin]"]);
         assert_eq!(
-            app.error.as_deref(),
+            app.error_text(),
             Some(
                 "2 of 4 opened. Not opened: 1.txt holds no dataflash records. Aftermission opens \
                  ArduPilot dataflash logs (.bin). photos: the browser could not read it. A \
@@ -6431,7 +6578,7 @@ mod tests {
             hand_over(&mut app, Slot::A, read);
             labels_until_idle(&mut app, &ctx, |_| ());
             assert_eq!(open_names(&app), ["2.bin", "[3.bin]"]);
-            let error = app.error.clone().unwrap();
+            let error = app.error_text().unwrap().to_string();
             assert!(error.starts_with("None of 2 opened. "), "{error}");
         }
         // the next choice takes the error with it
@@ -6523,7 +6670,7 @@ mod tests {
         frame(&mut app, &ctx);
         assert!(app.running().is_none());
         assert_eq!(
-            app.error.as_deref(),
+            app.error_text(),
             Some("2 files did not open. 12 logs are open, as many as may be: close one first.")
         );
     }
@@ -7023,7 +7170,7 @@ mod tests {
         let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
         tx.send(chosen(pick, &["photos"])).unwrap();
         pick_frame(&mut app, dropped(files(pick, vec![("photos", None)])));
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert_eq!(
             error,
             "photos: the browser could not read it. A folder cannot be opened; drop the log file itself."
@@ -7037,7 +7184,7 @@ mod tests {
         tx.send(chosen(pick, &["flight.bin"])).unwrap();
         pick_frame(&mut app, files(pick, vec![("flight.bin", None)]));
         assert_eq!(
-            app.error.as_deref(),
+            app.error_text(),
             Some("flight.bin: the browser could not read it.")
         );
 
@@ -7055,8 +7202,7 @@ mod tests {
         .unwrap();
         frame(&mut app, &ctx);
         assert!(
-            app.error
-                .as_deref()
+            app.error_text()
                 .unwrap()
                 .starts_with("The browser did not open")
         );
@@ -7426,7 +7572,7 @@ mod tests {
             app.poll(&ctx);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        let error = app.error.clone().unwrap();
+        let error = app.error_text().unwrap().to_string();
         assert!(error.starts_with("no-such-folder"), "{error}");
         assert!(
             app.settings.recent.is_empty(),
@@ -7777,21 +7923,24 @@ mod tests {
         app.open_paths(vec![wrong.clone()], &ctx);
         wait(&mut app, &ctx);
         unchanged(&app);
-        assert_eq!(app.error.as_deref(), Some(says));
+        assert_eq!(app.error_text(), Some(says));
         app.open_paths(vec![wrong.clone(), wrong.clone()], &ctx);
         wait(&mut app, &ctx);
         unchanged(&app);
-        assert_eq!(app.error, Some(format!("None of 2 opened. {says} {says}")));
+        assert_eq!(
+            app.error,
+            Some(format!("None of 2 opened. {says} {says}").into())
+        );
         compare(&mut app, &wrong);
         unchanged(&app);
-        assert_eq!(app.error.as_deref(), Some(b_says.as_str()));
+        assert_eq!(app.error_text(), Some(b_says.as_str()));
 
         // said once, right of the side panel or with that hidden, so a
         // scrolled panel does not take it out of sight; a long line wraps
         let long = format!("{b_says} ").repeat(6);
         for (side_panel, error) in [(true, &b_says), (false, &b_says), (true, &long)] {
             app.settings.side_panel = side_panel;
-            app.error = Some(error.clone());
+            app.error = Some(error.clone().into());
             with_ui(&mut app, |harness| {
                 let line = harness.get_by_label(error.as_str()).rect();
                 assert!(harness.ctx.content_rect().contains_rect(line), "{line:?}");
@@ -7824,7 +7973,7 @@ mod tests {
             assert!(app.log_b().is_none());
             assert_eq!(
                 app.error,
-                Some(format!("1 of 2 opened. Not opened: {says}"))
+                Some(format!("1 of 2 opened. Not opened: {says}").into())
             );
         }
     }
