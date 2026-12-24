@@ -19,7 +19,6 @@ mod letter;
 mod map;
 mod model;
 mod modes;
-#[cfg(not(target_arch = "wasm32"))]
 mod order;
 mod others;
 mod paramfile;

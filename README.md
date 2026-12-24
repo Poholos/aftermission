@@ -87,19 +87,19 @@ own way:
 The tool is early. What works today:
 
 - **Opening a log** by drag and drop, the file dialog (Ctrl+O) or a path
-  on the command line, or several at once (desktop). The file is read
-  into memory and indexed on a worker thread, so the window stays live;
-  the last eight logs are kept under File > Open recent. A file that is
-  not a dataflash log does not open: the log on screen stays, and the
-  error says what the file is, such as a zip archive or a telemetry log.
+  on the command line, or several at once. The file is read into memory
+  and indexed on a worker thread, so the window stays live; the last
+  eight logs are kept under File > Open recent. A file that is not a
+  dataflash log does not open: the log on screen stays, and the error
+  says what the file is, such as a zip archive or a telemetry log.
   File > Open demo log opens the demo flight above, to try the tool
-  without a log at hand. File > Close closes the log, and any others open
-  beside it, and goes back to the start screen, as Ctrl+W does in the
-  desktop app while no text field has the keyboard and neither an export
-  window nor About is open; the series on the plot stay picked for the
-  next log, except the two the demo opens with, if you left them as they
-  were. The items that open a log or close one wait while another is
-  being indexed or an export written.
+  without a log at hand. File > Close closes the log, and any others
+  open beside it, and goes back to the start screen, as Ctrl+W does in
+  the desktop app while no text field has the keyboard and neither an
+  export window nor About is open; the series on the plot stay picked
+  for the next log, except the two the demo opens with, if you left them
+  as they were. The items that open a log or close one wait while
+  another is being indexed or an export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,
@@ -155,8 +155,8 @@ The tool is early. What works today:
   lines two logs that share time up by UTC, through their GPS time, and
   any others at arming; or choose at arming, at the start, by UTC, or an
   offset set by hand.
-- **Several logs at once** (desktop): files dropped on the window together,
-  or chosen together in the file dialog, open in the order of their names,
+- **Several logs at once**: files dropped on the window together, or
+  chosen together in the file dialog, open in the order of their names,
   2.bin before 10.bin, the first as A and the rest beside it. The command
   line takes several paths too, `aftermission a.bin b.bin c.bin`, and keeps
   the order typed. Compare with… adds several to those open. Files that
@@ -241,8 +241,10 @@ page. What differs there:
   uploaded anywhere. The page holds while a log is indexed, longer for a
   large one, with the status line saying so first. There is no
   list of recent files, since the browser gives no path to open again.
-  Of two files dropped together, the first opens; File > Compare with…
-  opens another log beside it.
+  Files chosen or dropped together are read first and then indexed one
+  by one, with the status line counting them. No more are read than there
+  is room for, the first by name, and when one of those does not open, no
+  other is read in its stead.
 - **Exports download.** CSV and `.param` files go to the browser's
   downloads folder, or wherever it asks, and replace nothing: the browser
   names a second one of the same name itself. The export runs to its end
@@ -258,9 +260,11 @@ page. What differs there:
   top; a wasm program's memory tops out at 4 GB. Logs of a few hundred
   megabytes are the practical ceiling in a page, for all the logs open
   together: every log beside A is held until it is closed, and all of
-  them while a new A is read. The desktop app holds each open log once,
-  with the same model on top, so it is bounded by the machine's memory
-  rather than by wasm's 4 GB.
+  them while a new A is read. Files opened together are all read before
+  the first of them opens, so for a moment the page holds them beside the
+  logs they replace. The desktop app holds each open log once, with the
+  same model on top, so it is bounded by the machine's memory rather than
+  by wasm's 4 GB.
 - **`?webgl`** on the page's address makes the app draw through WebGL 2
   instead of WebGPU, for a browser whose WebGPU draws wrong.
 - **`?demo`** on the page's address opens the demo flight as the page

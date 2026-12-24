@@ -16,7 +16,9 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use dflog::{FMT_TYPE, Log};
 
 use crate::demo::{self, Flight};
-use crate::letter::{Letter, Slot};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::letter::Letter;
+use crate::letter::Slot;
 use crate::model::LoadedLog;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::others;
@@ -87,32 +89,39 @@ impl OpenedSet {
     /// and the first few say why.
     #[must_use]
     pub fn trouble(&self) -> Option<String> {
-        if self.failed.is_empty() {
-            return None;
-        }
-        let (opened, read) = (self.logs.len(), self.logs.len() + self.failed.len());
-        let mut text = if opened == 0 {
-            format!("None of {read} opened.")
-        } else {
-            format!("{opened} of {read} opened. Not opened:")
-        };
-        let (explained, rest) = self.failed.split_at(self.failed.len().min(MOST_REASONS));
-        for NotOpened { why, .. } in explained {
-            text += " ";
-            text += why;
-            // the system's reasons end without one
-            if !why.ends_with('.') {
-                text.push('.');
-            }
-        }
-        if !rest.is_empty() {
-            let names: Vec<&str> = rest.iter().map(|file| file.name.as_str()).collect();
-            text += " Also not opened: ";
-            text += &names.join(", ");
+        trouble(self.logs.len(), &self.failed)
+    }
+}
+
+/// What to say of the files that `failed` where `opened` others did not;
+/// see [`OpenedSet::trouble`].
+#[must_use]
+pub fn trouble(opened: usize, failed: &[NotOpened]) -> Option<String> {
+    if failed.is_empty() {
+        return None;
+    }
+    let read = opened + failed.len();
+    let mut text = if opened == 0 {
+        format!("None of {read} opened.")
+    } else {
+        format!("{opened} of {read} opened. Not opened:")
+    };
+    let (explained, rest) = failed.split_at(failed.len().min(MOST_REASONS));
+    for NotOpened { why, .. } in explained {
+        text += " ";
+        text += why;
+        // the system's reasons end without one
+        if !why.ends_with('.') {
             text.push('.');
         }
-        Some(text)
     }
+    if !rest.is_empty() {
+        let names: Vec<&str> = rest.iter().map(|file| file.name.as_str()).collect();
+        text += " Also not opened: ";
+        text += &names.join(", ");
+        text.push('.');
+    }
+    Some(text)
 }
 
 /// The most files whose reasons an error gives, a line each, about. The
@@ -137,7 +146,8 @@ pub struct Job {
     pub subject: String,
     /// What the status line says while it runs: `Indexing flight.bin
     /// (12.3 MB)`, `Indexing baseline.bin (8.1 MB) as B`, `Indexing 5 logs
-    /// (412.3 MB)`, `Writing flight.csv`.
+    /// (412.3 MB)`, in the browser `Indexing c.bin (8.1 MB) as C, 3 of 5`,
+    /// `Writing flight.csv`.
     pub label: String,
     rx: Receiver<Result<Done, String>>,
 }
@@ -217,29 +227,30 @@ impl Job {
         })
     }
 
-    /// Model a log read into memory as `name`, as `letter`: one the browser
+    /// Model a log read into memory as `name`, for `slot`: one the browser
     /// read, or a test's. It comes back with no path, since the browser
     /// has none to open again; the name stands for one in an error.
+    /// `label` is the one the app painted before the job, which holds the
+    /// page.
     #[cfg(any(target_arch = "wasm32", test))]
     #[must_use]
-    pub fn open_bytes(name: String, bytes: Vec<u8>, letter: Letter, ctx: egui::Context) -> Self {
-        let label = indexing_label(&name, Some(bytes.len() as u64)) + &letter.suffix();
-        Self::run(
-            Kind::Open(letter.slot()),
-            name.clone(),
-            label,
-            ctx,
-            move || {
-                let called = name.clone();
-                let log = model(Log::from_source(bytes.into()), name, &called)?;
-                let opened = Opened {
-                    origin: Origin::Person,
-                    path: None,
-                    log,
-                };
-                Ok(Done::Opened(opened.into()))
-            },
-        )
+    pub fn open_bytes(
+        name: String,
+        bytes: Vec<u8>,
+        slot: Slot,
+        label: String,
+        ctx: egui::Context,
+    ) -> Self {
+        Self::run(Kind::Open(slot), name.clone(), label, ctx, move || {
+            let called = name.clone();
+            let log = model(Log::from_source(bytes.into()), name, &called)?;
+            let opened = Opened {
+                origin: Origin::Person,
+                path: None,
+                log,
+            };
+            Ok(Done::Opened(opened.into()))
+        })
     }
 
     /// Generate the demo flight and model it, both under the one label,
@@ -710,7 +721,8 @@ mod tests {
         wait(&mut Job::open_bytes(
             name.into(),
             bytes.to_vec(),
-            Letter::A,
+            Slot::A,
+            "Indexing".into(),
             egui::Context::default(),
         ))
     }

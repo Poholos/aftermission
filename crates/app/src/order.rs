@@ -3,10 +3,12 @@
 //! logs get follow the folder.
 
 use std::cmp::Ordering;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 
 /// `paths` in the order their logs open. The system hands over files
 /// dropped or chosen together in an order of its own.
+#[cfg(not(target_arch = "wasm32"))]
 #[must_use]
 pub fn by_name(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.sort_by(|a, b| compare(a, b));
@@ -14,6 +16,7 @@ pub fn by_name(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 /// How `a` and `b` sort: folder by folder, then by name.
+#[cfg(not(target_arch = "wasm32"))]
 fn compare(a: &Path, b: &Path) -> Ordering {
     let parts = |path: &Path| -> Vec<String> {
         path.components()
@@ -31,8 +34,9 @@ fn compare(a: &Path, b: &Path) -> Ordering {
 /// How two names sort: `2.bin` before `10.bin`, and a capital as its small
 /// letter. Names that differ in nothing else, such as `7.bin` and
 /// `007.bin`, go by their characters, so the order never depends on the
-/// one they came in.
-fn names(a: &str, b: &str) -> Ordering {
+/// one they came in. The browser gives a file's name and no folder.
+#[must_use]
+pub fn names(a: &str, b: &str) -> Ordering {
     let (mut rest_a, mut rest_b) = (a, b);
     loop {
         let (Some(char_a), Some(char_b)) = (rest_a.chars().next(), rest_b.chars().next()) else {

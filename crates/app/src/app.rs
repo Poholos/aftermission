@@ -8,6 +8,8 @@
 //! together. The panels compare one of them with A at a time; within a
 //! panel that one is B, whichever letter it goes by on screen.
 
+#[cfg(any(target_arch = "wasm32", test))]
+use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::BufWriter;
 use std::io::Write;
@@ -33,12 +35,14 @@ use crate::params::ParamsPanel;
 #[cfg(feature = "parquet")]
 use crate::parquetdir;
 #[cfg(any(target_arch = "wasm32", test))]
-use crate::picks::{Outcome, Picks};
+use crate::picks::{Choices, Group, Outcome, Picks, ReadFile, Via};
 use crate::playback::{self, Playback, Speed, Step};
 use crate::plot::{PlotB, PlotPanel};
 use crate::settings::{BottomTab, Settings, TimeAxis};
 use crate::timefmt;
 use crate::tree;
+#[cfg(any(target_arch = "wasm32", test))]
+use crate::worker::NotOpened;
 use crate::worker::{self, Done, Job, Kind, Opened, OpenedSet, Origin};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -97,6 +101,9 @@ enum Pending {
         name: String,
         bytes: Vec<u8>,
         letter: Letter,
+        /// Its place among the files opening together, and how many they
+        /// are; None for one alone.
+        place: Option<(usize, usize)>,
     },
     /// The demo flight, generated once the scan starts, so that too runs
     /// under the label rather than in the frame that asked for it.
@@ -114,7 +121,11 @@ impl Pending {
                 name,
                 bytes,
                 letter,
-            } => worker::indexing_label(name, Some(bytes.len() as u64)) + &letter.suffix(),
+                place,
+            } => {
+                let place = place.map_or_default(|(place, of)| format!(", {place} of {of}"));
+                worker::indexing_label(name, Some(bytes.len() as u64)) + &letter.suffix() + &place
+            }
             Self::Demo => demo::LABEL.to_string(),
             Self::Pair => demo::PAIR_LABEL.to_string(),
         }
@@ -127,6 +138,30 @@ impl Pending {
             Self::Demo | Self::Pair => Slot::A,
         }
     }
+}
+
+/// The files the browser read together, opening one after another. The
+/// page holds while a log is indexed, so each is armed by itself, with its
+/// label painted first, and a log lands as soon as it is modeled: the logs
+/// it replaces are freed before the next one's model is built.
+///
+/// While there is a queue a scan is armed or a job runs, so nothing else
+/// opens or closes a log until it ends.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Debug)]
+struct Queue {
+    /// The files still to open, in order.
+    files: VecDeque<ReadFile>,
+    /// How many there were.
+    total: usize,
+    /// What the next one opens into: for a group that opens anew, A until
+    /// one has opened.
+    slot: Slot,
+    opened: usize,
+    failed: Vec<NotOpened>,
+    /// How many more were chosen than there was room for.
+    left: usize,
+    via: Via,
 }
 
 /// What the page opens as it starts, as its address asks.
@@ -310,6 +345,9 @@ pub struct AftermissionApp {
     /// A log about to be indexed: one the browser read, or the demo.
     #[cfg(any(target_arch = "wasm32", test))]
     armed: Option<Armed>,
+    /// The files read together that wait for their turn to be indexed.
+    #[cfg(any(target_arch = "wasm32", test))]
+    queue: Option<Queue>,
     /// The scopes of the window's `Ui` and the central panel's, as last
     /// drawn: a panel stores its state under the scope it is shown in.
     #[cfg(test)]
@@ -571,15 +609,16 @@ impl AftermissionApp {
     /// letter that changed meaning under it. None when one may.
     fn pair_busy(&self) -> Option<&'static str> {
         #[cfg(any(target_arch = "wasm32", test))]
-        let reading = self.picks.reading().is_some();
+        let reading = self.picks.reading().map_or(0, |(names, _)| names.len());
         #[cfg(not(any(target_arch = "wasm32", test)))]
-        let reading = false;
+        let reading = 0;
         if self.running().is_some() {
-            Some(WAIT_JOB)
-        } else if reading {
-            Some("Wait for the file being read")
-        } else {
-            None
+            return Some(WAIT_JOB);
+        }
+        match reading {
+            0 => None,
+            1 => Some("Wait for the file being read"),
+            _ => Some("Wait for the files being read"),
         }
     }
 
@@ -630,6 +669,13 @@ impl AftermissionApp {
         if pending.slot() == Slot::A {
             self.picks.drop_reading();
         }
+        self.arm_now(pending, ctx);
+    }
+
+    /// Arm a scan that may start: what [`Self::arm`] does once it has
+    /// looked, and the queue for each of its files.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn arm_now(&mut self, pending: Pending, ctx: &Context) {
         self.armed = Some(Armed {
             frames_left: 2,
             counted_frame: ctx.cumulative_frame_nr(),
@@ -649,6 +695,12 @@ impl AftermissionApp {
     /// does. A job that may start clears the last notice.
     fn busy(&mut self) -> bool {
         if let Some(label) = self.running() {
+            // the files of a queue go by while the notice stays
+            #[cfg(any(target_arch = "wasm32", test))]
+            let label = match &self.queue {
+                Some(queue) if queue.total > 1 => format!("Indexing {} logs", queue.total),
+                _ => label,
+            };
             // a held close keeps its warning, which the refusal would hide
             if !self.close_held {
                 self.notice = Some(Notice {
@@ -675,11 +727,18 @@ impl AftermissionApp {
         None
     }
 
-    /// Act on what a pick or a drop came to: arm the scan of a file
-    /// read, or say why there is none.
+    /// Act on what a pick or a drop came to: open the files read, or say
+    /// why there are none.
     #[cfg(any(target_arch = "wasm32", test))]
     fn poll_picks(&mut self, ctx: &Context) {
-        let Some(outcome) = self.picks.poll() else {
+        // a choice made while a job runs is refused as a drop is, before
+        // any of it is read
+        let choices = if self.running().is_some() {
+            Choices::Refused
+        } else {
+            Choices::Taken
+        };
+        let Some(outcome) = self.picks.poll(choices) else {
             return;
         };
         // one outcome a frame: another message may wait behind this one,
@@ -688,39 +747,9 @@ impl AftermissionApp {
         // rely on the screen changing.
         ctx.request_repaint();
         match outcome {
-            // a chooser opened when there was still room
-            Outcome::File {
-                name,
-                slot: Slot::Other,
-                ..
-            } if self.others.is_full() => {
-                self.fail(format!("{name} did not open. {}", full_text()));
-            }
-            Outcome::File { name, bytes, slot } => {
-                let letter = self.letter_for(slot);
-                self.arm(
-                    Pending::Bytes {
-                        name,
-                        bytes,
-                        letter,
-                    },
-                    ctx,
-                );
-            }
-            Outcome::Unreadable {
-                name,
-                dropped,
-                slot,
-            } => {
-                // a dropped folder arrives as an entry with no file behind
-                // it; the chooser takes files only
-                let hint = if dropped {
-                    " A folder cannot be opened; drop the log file itself."
-                } else {
-                    ""
-                };
-                let message = format!("{name}: the browser could not read it.{hint}");
-                self.fail(self.letter_for(slot).error(&message));
+            Outcome::Files { group, slot } => self.open_group(group, slot, ctx),
+            Outcome::Late => {
+                self.busy();
             }
             Outcome::Refused { slot } => {
                 let what = match slot {
@@ -732,6 +761,142 @@ impl AftermissionApp {
                 ));
             }
         }
+    }
+
+    /// Open the files the browser read together, the first that opens into
+    /// `slot`. One alone is called by its name and its letter while it
+    /// opens and when it fails; several are counted, as on the desktop.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn open_group(&mut self, group: Group, slot: Slot, ctx: &Context) {
+        let Group {
+            mut files,
+            mut left,
+            via,
+        } = group;
+        // there may be less room than when the chooser opened
+        let room = match slot {
+            Slot::A => MAX_LOGS,
+            Slot::Other => self.others.room(),
+        };
+        let alone = files.len() == 1 && left == 0;
+        if room == 0 {
+            let what = match files.as_slice() {
+                [file] if alone => file.name.clone(),
+                _ => format!("{} files", files.len() + left),
+            };
+            self.fail(format!("{what} did not open. {}", full_text()));
+            return;
+        }
+        if alone && let Some(ReadFile { name, bytes }) = files.pop() {
+            let letter = self.letter_for(slot);
+            match bytes {
+                Some(bytes) => self.arm(
+                    Pending::Bytes {
+                        name,
+                        bytes,
+                        letter,
+                        place: None,
+                    },
+                    ctx,
+                ),
+                None => self.fail(letter.error(&unreadable(&name, via))),
+            }
+            return;
+        }
+        if !self.may_start() {
+            return;
+        }
+        left += files.len().saturating_sub(room);
+        files.truncate(room);
+        self.queue = Some(Queue {
+            total: files.len(),
+            files: files.into(),
+            slot,
+            opened: 0,
+            failed: Vec::new(),
+            left,
+            via,
+        });
+        self.open_next(ctx);
+    }
+
+    /// Arm the next of the files opening one after another, or end the
+    /// queue and say what did not open. The one before has landed in this
+    /// same step, so nothing else can start in between.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn open_next(&mut self, ctx: &Context) {
+        while let Some(queue) = &mut self.queue {
+            let Some(ReadFile { name, bytes }) = queue.files.pop_front() else {
+                let trouble = worker::trouble(queue.opened, &queue.failed);
+                // some that were read may have failed, and the logs open
+                // be fewer than the most
+                let unread = (queue.left > 0).then(|| {
+                    if self.others.is_full() {
+                        unread_text(queue.left)
+                    } else {
+                        cut_text(queue.left, queue.total)
+                    }
+                });
+                self.queue = None;
+                // a refusal made while they opened is over with them
+                self.notice = None;
+                self.report(trouble, unread);
+                return;
+            };
+            let Some(bytes) = bytes else {
+                let why = unreadable(&name, queue.via);
+                queue.failed.push(NotOpened { name, why });
+                continue;
+            };
+            let place = (queue.total - queue.files.len(), queue.total);
+            let slot = queue.slot;
+            let pending = Pending::Bytes {
+                name,
+                bytes,
+                letter: self.letter_for(slot),
+                place: (place.1 > 1).then_some(place),
+            };
+            self.arm_now(pending, ctx);
+            return;
+        }
+    }
+
+    /// Take in what came of the queue's file `name`, and go on to the next.
+    /// The first log of the group beside A is the one compared, as when
+    /// they land together; those after it leave the compared log, which the
+    /// person may have picked meanwhile, and the screen as they are.
+    #[cfg(any(target_arch = "wasm32", test))]
+    fn land_queued(&mut self, name: String, result: Result<Done, String>, ctx: &Context) {
+        let Some(queue) = &mut self.queue else {
+            return;
+        };
+        match result {
+            Ok(Done::Opened(mut set)) => {
+                // each job reads one file
+                if let Some(opened) = set.logs.pop() {
+                    let slot = std::mem::replace(&mut queue.slot, Slot::Other);
+                    let first = queue.opened == 0 || self.others.is_empty();
+                    queue.opened += 1;
+                    if slot == Slot::A {
+                        self.land_a(opened);
+                    } else if first {
+                        self.land_beside(std::iter::once(opened));
+                    } else {
+                        let compared = self.others.compared_place();
+                        self.add_beside(opened);
+                        self.others.pick(compared);
+                    }
+                }
+            }
+            // an open exports nothing
+            Ok(Done::Exported { .. }) => {}
+            Err(why) => {
+                tracing::warn!(%why, "cannot open one of the logs");
+                queue.failed.push(NotOpened { name, why });
+            }
+        }
+        self.retitle(ctx);
+        self.open_next(ctx);
     }
 
     /// Count the armed scan down and start it once its label has been
@@ -756,12 +921,14 @@ impl AftermissionApp {
         let Some(Armed { pending, .. }) = self.armed.take() else {
             return;
         };
+        let label = pending.label();
         self.job = Some(match pending {
             Pending::Bytes {
                 name,
                 bytes,
                 letter,
-            } => Job::open_bytes(name, bytes, letter, ctx.clone()),
+                ..
+            } => Job::open_bytes(name, bytes, letter.slot(), label, ctx.clone()),
             Pending::Demo => Job::open_demo(ctx.clone()),
             Pending::Pair => Job::open_demo_pair(ctx.clone()),
         });
@@ -836,6 +1003,13 @@ impl AftermissionApp {
         let Some(result) = job.poll() else {
             return;
         };
+        #[cfg(any(target_arch = "wasm32", test))]
+        if self.queue.is_some() {
+            let name = std::mem::take(&mut job.subject);
+            self.job = None;
+            self.land_queued(name, result, ctx);
+            return;
+        }
         let kind = job.kind;
         self.job = None;
         // the next close during another export is held again
@@ -890,16 +1064,9 @@ impl AftermissionApp {
     /// beside A, and say which files did not open and how many were left.
     /// When none opened, the logs on screen stay as they were.
     fn land(&mut self, set: OpenedSet, slot: Slot) {
-        if let Some(message) = set.trouble() {
-            tracing::warn!(%message, ?slot, "not every file opened");
-            self.fail(message);
-        }
-        if set.unread > 0 {
-            self.notice = Some(Notice {
-                text: unread_text(set.unread),
-                error: false,
-            });
-        }
+        // a job reads on until as many logs are open as may be
+        let unread = (set.unread > 0).then(|| unread_text(set.unread));
+        self.report(set.trouble(), unread);
         // only a log that opened from a file is worth offering again: the
         // browser's have no path, and the demo needs none
         let paths: Vec<PathBuf> = set.logs.iter().filter_map(|o| o.path.clone()).collect();
@@ -911,6 +1078,18 @@ impl AftermissionApp {
         }
         self.land_beside(logs);
         self.settings.remember_together(&paths);
+    }
+
+    /// Say which of the files opened together did not open, as `trouble`
+    /// has it, and which were left unread, as `unread` does.
+    fn report(&mut self, trouble: Option<String>, unread: Option<String>) {
+        if let Some(message) = trouble {
+            tracing::warn!(%message, "not every file opened");
+            self.fail(message);
+        }
+        if let Some(text) = unread {
+            self.notice = Some(Notice { text, error: false });
+        }
     }
 
     /// A new A, opened: every panel starts over on it, and the others
@@ -949,33 +1128,38 @@ impl AftermissionApp {
         self.parquet_dialog.take();
     }
 
-    /// Logs opened beside A, each lined up with it the way the settings
-    /// keep: the first of them is the one compared from here on, and the
-    /// others stay open. Nothing else moves: the playhead, the view and the
-    /// series stay as they were, and each series takes the compared log's
-    /// side.
+    /// Logs opened beside A: the first of them is the one compared from
+    /// here on, and the others stay open. Nothing else moves: the playhead,
+    /// the view and the series stay as they were, and each series takes the
+    /// compared log's side.
     fn land_beside(&mut self, logs: impl Iterator<Item = Opened>) {
         let first = self.others.len();
-        for Opened { path, log, .. } in logs {
-            let Some(a) = self.log.as_ref().filter(|_| !self.others.is_full()) else {
-                // nothing opens one without an A to compare it with, nor
-                // past the most there may be
-                tracing::warn!(name = %log.name, "no place beside A for a log; dropped");
-                continue;
-            };
-            let lineup = align::line_up(a, &log, self.settings.align);
-            tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
-            self.others.add(Other {
-                log: Arc::from(log),
-                path,
-                lineup,
-                by_hand: None,
-            });
+        for opened in logs {
+            self.add_beside(opened);
         }
         if self.others.len() > first {
             self.others.pick(first);
             self.b_changed();
         }
+    }
+
+    /// Put a log at the end of those beside A, lined up with it the way the
+    /// settings keep.
+    fn add_beside(&mut self, Opened { path, log, .. }: Opened) {
+        let Some(a) = self.log.as_ref().filter(|_| !self.others.is_full()) else {
+            // nothing opens one without an A to compare it with, nor past
+            // the most there may be
+            tracing::warn!(name = %log.name, "no place beside A for a log; dropped");
+            return;
+        };
+        let lineup = align::line_up(a, &log, self.settings.align);
+        tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
+        self.others.add(Other {
+            log: Arc::from(log),
+            path,
+            lineup,
+            by_hand: None,
+        });
     }
 
     /// Review the log compared as A, and A in its place, as the row's Swap
@@ -1014,14 +1198,15 @@ impl AftermissionApp {
         self.open_paths(order::by_name(dropped), ctx);
     }
 
-    /// A drop in the browser is a file to read, not a path: the first
-    /// dropped file becomes a numbered pick for A, read in the background.
+    /// A drop in the browser is files to read, not paths: together they
+    /// become a numbered pick for A, read in the background. Refused while
+    /// a job runs, before any is read.
     #[cfg(target_arch = "wasm32")]
     fn handle_drop(&mut self, ctx: &Context) {
-        let first = ctx.input(|i| i.raw.dropped_files.first().cloned());
-        if let Some(handle) = first {
-            let (pick, tx) = self.picks.start(Slot::A);
-            crate::picks::read_dropped(pick, handle, tx, ctx.clone());
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() && !self.busy() {
+            let (pick, tx) = self.picks.start(Slot::A, MAX_LOGS);
+            crate::picks::read_dropped(pick, dropped, &tx, ctx);
         }
     }
 
@@ -1183,8 +1368,8 @@ impl AftermissionApp {
     /// arrives through [`Self::poll_picks`].
     #[cfg(target_arch = "wasm32")]
     fn open_dialog(&mut self, ctx: &Context) {
-        let (pick, tx) = self.picks.start(Slot::A);
-        crate::picks::pick_file(pick, &tx, ctx);
+        let (pick, tx) = self.picks.start(Slot::A, MAX_LOGS);
+        crate::picks::pick_files(pick, &tx, ctx);
     }
 
     /// Ask for the logs to open beside A.
@@ -1194,11 +1379,11 @@ impl AftermissionApp {
         self.compare_paths(paths, ctx);
     }
 
-    /// The browser's file chooser for one, as a numbered pick.
+    /// The browser's file chooser for them, as a numbered pick.
     #[cfg(target_arch = "wasm32")]
     fn compare_dialog(&mut self, ctx: &Context) {
-        let (pick, tx) = self.picks.start(Slot::Other);
-        crate::picks::pick_file(pick, &tx, ctx);
+        let (pick, tx) = self.picks.start(Slot::Other, self.others.room());
+        crate::picks::pick_files(pick, &tx, ctx);
     }
 
     /// Whether `pane` shows, where there is `room`.
@@ -1376,7 +1561,7 @@ impl AftermissionApp {
                     has_log && !full && pair_busy.is_none(),
                     egui::Button::new("Compare with\u{2026}"),
                 )
-                .on_hover_text(compare_hint(Platform::HERE, self.others.next_letter()))
+                .on_hover_text(compare_hint(self.others.next_letter()))
                 .on_disabled_hover_text(match pair_busy {
                     Some(why) => why.to_string(),
                     None if full => full_text(),
@@ -1614,16 +1799,19 @@ impl AftermissionApp {
     }
 
     /// The work under way, as the status line and the start screen word
-    /// it: the job running or armed, and the file the browser reads.
+    /// it: the job running or armed, and the files the browser reads.
     fn work(&self) -> Vec<String> {
         let mut work = Vec::new();
         if let Some(label) = self.running() {
             work.push(format!("{label}\u{2026}"));
         }
         #[cfg(any(target_arch = "wasm32", test))]
-        if let Some((name, slot)) = self.picks.reading() {
-            let suffix = self.letter_for(slot).suffix();
-            work.push(format!("Reading {name}{suffix}\u{2026}"));
+        if let Some((names, slot)) = self.picks.reading() {
+            let what = match names {
+                [name] => format!("{name}{}", self.letter_for(slot).suffix()),
+                _ => format!("{} files", names.len()),
+            };
+            work.push(format!("Reading {what}\u{2026}"));
         }
         work
     }
@@ -1836,10 +2024,8 @@ impl AftermissionApp {
             &ui.ctx().format_shortcut(&OPEN_SHORTCUT),
         ));
         ui.add_space(4.0);
-        for line in start_lines(Platform::HERE) {
-            ui.label(*line);
-            ui.add_space(4.0);
-        }
+        ui.label(FORMATS_HINT);
+        ui.add_space(4.0);
     }
 
     /// The map, for `log` and B moved onto its clock.
@@ -2828,10 +3014,22 @@ fn choose_logs(dialog: rfd::FileDialog) -> Vec<PathBuf> {
     order::by_name(chosen.unwrap_or_default())
 }
 
+/// Why a file the browser handed over did not open: a dropped folder
+/// arrives as an entry with no file behind it, where the chooser takes
+/// files only.
+#[cfg(any(target_arch = "wasm32", test))]
+fn unreadable(name: &str, via: Via) -> String {
+    let hint = match via {
+        Via::Drop => " A folder cannot be opened; drop the log file itself.",
+        Via::Chooser => "",
+    };
+    format!("{name}: the browser could not read it.{hint}")
+}
+
 /// What the shade over the window says while `files` are dragged over
-/// it: natively several open together; the browser opens the first.
+/// it.
 fn drop_text(files: usize) -> &'static str {
-    if files > 1 && cfg!(not(target_arch = "wasm32")) {
+    if files > 1 {
         "Drop the logs to compare them: the first by name as A"
     } else {
         "Drop the log to open it"
@@ -2839,13 +3037,8 @@ fn drop_text(files: usize) -> &'static str {
 }
 
 /// The hover text of File > Compare with…, whose next log is `letter`.
-/// The browser's chooser takes one file.
-fn compare_hint(platform: Platform, letter: Letter) -> String {
-    let several = match platform {
-        Platform::Desktop => ", or several at once",
-        Platform::Browser => "",
-    };
-    format!("Open another log as {letter}, beside this one{several}")
+fn compare_hint(letter: Letter) -> String {
+    format!("Open another log as {letter}, beside this one, or several at once")
 }
 
 /// The window's title: `flight.bin - Aftermission`, with another log
@@ -2970,10 +3163,6 @@ const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to 
 /// What Automatic does, in the hover text of the alignment's box: on the
 /// choice itself it would cover the one under it.
 const AUTOMATIC_HINT: &str = "Automatic: by UTC a log that shares time with A, at arming any other";
-/// How a second log opens in the browser, where nothing on the start
-/// screen opens one. On the desktop [`drop_hint`] says that several open
-/// together.
-const COMPARE_HINT: &str = "To compare two flights, open one, then File > Compare with\u{2026}";
 /// What does not open, said where the open button is, for whoever has
 /// both kinds of log from a flight.
 const FORMATS_HINT: &str = "Telemetry logs (.tlog) are a different format and do not open here.";
@@ -3038,36 +3227,41 @@ fn open_lines(platform: Platform, settings: &Settings) -> Vec<&'static str> {
     lines
 }
 
-/// The start screen's text under [`drop_hint`], top to bottom.
-fn start_lines(platform: Platform) -> &'static [&'static str] {
-    match platform {
-        Platform::Desktop => &[FORMATS_HINT],
-        Platform::Browser => &[COMPARE_HINT, FORMATS_HINT],
-    }
-}
-
 /// The line that opens the start screen's text, under its buttons, with
-/// the open dialog's key as `shortcut` names it. The browser opens only
-/// the first of two files dropped together.
+/// the open dialog's key as `shortcut` names it.
 fn drop_hint(platform: Platform, shortcut: &str) -> String {
-    match platform {
-        Platform::Browser => format!("Or drop a log onto the page, or press {shortcut}."),
-        Platform::Desktop => format!(
-            "Or drop a log onto the window, or press {shortcut}. Several dropped or chosen \
-             together open to compare."
-        ),
-    }
+    let onto = match platform {
+        Platform::Browser => "page",
+        Platform::Desktop => "window",
+    };
+    format!(
+        "Or drop a log onto the {onto}, or press {shortcut}. Several dropped or chosen \
+         together open to compare."
+    )
 }
 
 /// What is said of `files` left unread because as many logs opened as may.
 /// It outlasts them: the notice stays when logs close.
 fn unread_text(files: usize) -> String {
-    let left = if files == 1 {
-        "1 file".to_string()
+    let left = left_unread(files);
+    format!("{left}: no more than {MAX_LOGS} logs open at once")
+}
+
+/// What is said of `files` left unread where the browser read `read`, as
+/// many as there was room for, and too few of them opened to fill it.
+#[cfg(any(target_arch = "wasm32", test))]
+fn cut_text(files: usize, read: usize) -> String {
+    let left = left_unread(files);
+    let are = if read == 1 { "is" } else { "are" };
+    format!("{left}: no more than {read} {are} read at once")
+}
+
+fn left_unread(files: usize) -> String {
+    if files == 1 {
+        "1 file left unread".to_string()
     } else {
-        format!("{files} files")
-    };
-    format!("{left} left unread: no more than {MAX_LOGS} logs open at once")
+        format!("{files} files left unread")
+    }
 }
 
 /// Why no more logs open beside A.
@@ -3105,6 +3299,8 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::picks::Picked;
+    use crate::picks::testpicks::{chosen, dropped, files};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -3208,11 +3404,9 @@ mod tests {
             harness.get_by_label(OPEN_LABEL);
             harness.get_by_label_contains("Or drop a log onto the window, or press ");
             let lines = open_lines(Platform::Desktop, &Settings::default());
-            for line in lines.iter().chain(start_lines(Platform::Desktop)) {
+            for line in lines.iter().chain(&[FORMATS_HINT]) {
                 harness.get_by_label(line);
             }
-            // the line on several files says how to compare
-            assert!(harness.query_by_label(COMPARE_HINT).is_none());
         });
     }
 
@@ -3236,17 +3430,16 @@ mod tests {
         for settings in [&tiles_on, &tiles_off] {
             assert_eq!(open_lines(Platform::Desktop, settings), [OPEN_FOR]);
         }
-        // the page opens one dropped file, the window several
         assert_eq!(
             drop_hint(Platform::Browser, "Ctrl+O"),
-            "Or drop a log onto the page, or press Ctrl+O."
+            "Or drop a log onto the page, or press Ctrl+O. Several dropped or chosen \
+             together open to compare."
         );
         assert_eq!(
             drop_hint(Platform::Desktop, "Ctrl+O"),
             "Or drop a log onto the window, or press Ctrl+O. Several dropped or chosen \
              together open to compare."
         );
-        assert_eq!(start_lines(Platform::Browser), [COMPARE_HINT, FORMATS_HINT]);
         assert!(
             TILES_NOTE.contains(TILES_ITEM),
             "the note names the menu's item"
@@ -4463,16 +4656,11 @@ mod tests {
         app.job = Some(Job::open_bytes(
             "flight.bin".into(),
             crate::model::testlog::bytes(),
-            Letter::A,
+            Slot::A,
+            "Indexing flight.bin".into(),
             ctx.clone(),
         ));
-        assert_eq!(
-            app.running().unwrap(),
-            worker::indexing_label(
-                "flight.bin",
-                Some(crate::model::testlog::bytes().len() as u64)
-            )
-        );
+        assert_eq!(app.running().as_deref(), Some("Indexing flight.bin"));
         wait(&mut app, &ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
         let log = app.log().unwrap();
@@ -5403,8 +5591,6 @@ mod tests {
 
     #[test]
     fn at_the_most_logs_no_other_opens_until_one_closes() {
-        use crate::picks::Picked;
-
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
         let path = dir.path().join("flight.bin");
@@ -5425,19 +5611,14 @@ mod tests {
             harness.get_by_label(&full_text());
         });
         // a browser's chooser opened while there was room still answers
-        let (pick, tx) = app.picks.start(Slot::Other);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "late.bin".into(),
-        })
-        .unwrap();
+        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        tx.send(chosen(pick, &["late.bin"])).unwrap();
         pick_frame(
             &mut app,
-            Picked::File {
+            files(
                 pick,
-                name: "late.bin".into(),
-                bytes: crate::model::testlog::bytes(),
-            },
+                vec![("late.bin", Some(crate::model::testlog::bytes()))],
+            ),
         );
         assert!(app.armed.is_none() && app.job.is_none());
         assert_eq!(
@@ -5642,12 +5823,8 @@ mod tests {
         app.compare_paths(vec![dir.path().join("b.bin")], &ctx);
         assert!(app.job.is_none());
         assert_eq!(
-            compare_hint(Platform::Desktop, Letter::B),
+            compare_hint(Letter::B),
             "Open another log as B, beside this one, or several at once"
-        );
-        assert_eq!(
-            compare_hint(Platform::Browser, Letter::B),
-            "Open another log as B, beside this one"
         );
     }
 
@@ -5810,8 +5987,6 @@ mod tests {
 
     #[test]
     fn b_and_the_items_that_open_a_wait_while_a_job_runs() {
-        use crate::picks::Picked;
-
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
         let ctx = Context::default();
@@ -5897,12 +6072,8 @@ mod tests {
 
         // a file being read holds B too, and says why
         compare(&mut app, &baseline);
-        let (pick, tx) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "next.bin".into(),
-        })
-        .unwrap();
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["next.bin"])).unwrap();
         frame(&mut app, &ctx);
         assert_eq!(app.pair_busy(), Some("Wait for the file being read"));
         app.close_compared(&ctx);
@@ -6066,27 +6237,17 @@ mod tests {
 
     #[test]
     fn a_picked_b_opens_beside_a_and_a_new_a_drops_one_being_read() {
-        use crate::picks::Picked;
-
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
         let ctx = Context::default();
-        let (pick, tx) = app.picks.start(Slot::Other);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "baseline.bin".into(),
-        })
-        .unwrap();
+        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        tx.send(chosen(pick, &["baseline.bin"])).unwrap();
         with_busy_ui(&mut app, |harness| {
             harness.get_by_label("Reading baseline.bin as B\u{2026}");
         });
         let bytes = crate::model::testlog::bytes();
-        tx.send(Picked::File {
-            pick,
-            name: "baseline.bin".into(),
-            bytes: bytes.clone(),
-        })
-        .unwrap();
+        tx.send(files(pick, vec![("baseline.bin", Some(bytes.clone()))]))
+            .unwrap();
         frame(&mut app, &ctx);
         let label = worker::indexing_label("baseline.bin", Some(bytes.len() as u64)) + " as B";
         assert_eq!(app.running(), Some(label));
@@ -6097,25 +6258,14 @@ mod tests {
         assert_eq!(app.settings.recent.len(), 1, "no path to offer again");
 
         // the next that cannot be read, or a chooser refused, is C's
-        let (pick, tx) = app.picks.start(Slot::Other);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "photos".into(),
-        })
-        .unwrap();
-        pick_frame(
-            &mut app,
-            Picked::Unreadable {
-                pick,
-                name: "photos".into(),
-                dropped: false,
-            },
-        );
+        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        tx.send(chosen(pick, &["photos"])).unwrap();
+        pick_frame(&mut app, files(pick, vec![("photos", None)]));
         assert_eq!(
             app.error.as_deref(),
             Some("C: photos: the browser could not read it.")
         );
-        let (pick, _) = app.picks.start(Slot::Other);
+        let (pick, _) = app.picks.start(Slot::Other, MAX_LOGS - 1);
         pick_frame(&mut app, Picked::Refused { pick });
         assert_eq!(
             app.error.as_deref(),
@@ -6124,48 +6274,322 @@ mod tests {
         assert_eq!(app.log_b().unwrap().name, "baseline.bin");
 
         // an A armed while a B is read drops the read, which lands nowhere
-        let (pick, tx) = app.picks.start(Slot::Other);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "other.bin".into(),
-        })
-        .unwrap();
+        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        tx.send(chosen(pick, &["other.bin"])).unwrap();
         frame(&mut app, &ctx);
-        assert_eq!(app.picks.reading(), Some(("other.bin", Slot::Other)));
+        assert!(app.picks.reading().is_some());
         app.arm_demo(&ctx);
         assert!(app.picks.reading().is_none());
-        tx.send(Picked::File {
-            pick,
-            name: "other.bin".into(),
-            bytes,
-        })
-        .unwrap();
+        tx.send(files(pick, vec![("other.bin", Some(bytes))]))
+            .unwrap();
         frames_until_idle(&mut app, &ctx);
         assert_eq!(app.log().unwrap().name, "demo.bin");
         assert!(app.log_b().is_none());
         assert!(app.running().is_none());
 
         // and an A still being read, which the newer demo pair outdates
-        let (pick, tx) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "flight.bin".into(),
-        })
-        .unwrap();
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["flight.bin"])).unwrap();
         frame(&mut app, &ctx);
         app.arm(Pending::Pair, &ctx);
         assert!(app.picks.reading().is_none());
-        tx.send(Picked::File {
+        tx.send(files(
             pick,
-            name: "flight.bin".into(),
-            bytes: crate::model::testlog::bytes(),
-        })
+            vec![("flight.bin", Some(crate::model::testlog::bytes()))],
+        ))
         .unwrap();
         frames_until_idle(&mut app, &ctx);
         frame(&mut app, &ctx);
         assert!(app.running().is_none(), "the read opens nothing");
         assert_eq!(app.log().unwrap().name, "demo.bin");
         assert_eq!(app.log_b().unwrap().name, "demo2.bin");
+    }
+
+    /// Hand `app` the files `read`, chosen together in the browser for
+    /// `slot`, as they arrive once read.
+    fn hand_over(app: &mut AftermissionApp, slot: Slot, read: Vec<(&str, Option<Vec<u8>>)>) {
+        let (pick, tx) = app.picks.start(slot, MAX_LOGS);
+        let names: Vec<&str> = read.iter().map(|file| file.0).collect();
+        tx.send(chosen(pick, &names)).unwrap();
+        tx.send(files(pick, read)).unwrap();
+    }
+
+    /// The bytes of a log, as a file the browser read.
+    fn a_log() -> Vec<u8> {
+        crate::model::testlog::bytes()
+    }
+
+    /// Run frames until nothing is armed or running, `each` before every
+    /// one, and give the labels shown, each once. Every scan's label is
+    /// painted twice before the scan, which holds the page, starts.
+    fn labels_until_idle(
+        app: &mut AftermissionApp,
+        ctx: &Context,
+        mut each: impl FnMut(&mut AftermissionApp),
+    ) -> Vec<String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut labels: Vec<String> = Vec::new();
+        let mut painted = 0;
+        loop {
+            each(app);
+            frame(app, ctx);
+            let Some(label) = app.running() else {
+                assert!(app.queue.is_none(), "a queue never waits for nothing");
+                return labels;
+            };
+            if labels.last() != Some(&label) {
+                assert!(app.armed.is_some(), "{label} is armed first");
+                labels.push(label);
+                painted = 0;
+            }
+            if app.armed.is_some() {
+                painted += 1;
+            } else {
+                assert!(painted >= 2, "{labels:?} painted {painted} times");
+            }
+            assert!(std::time::Instant::now() < deadline, "{labels:?}");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// What the status line says while the file `name`, a log, is indexed.
+    fn indexing(name: &str, rest: &str) -> String {
+        worker::indexing_label(name, Some(a_log().len() as u64)) + rest
+    }
+
+    #[test]
+    fn files_read_together_open_one_after_another_and_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let ctx = Context::default();
+        compare(&mut app, &dir.path().join("flight.bin"));
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["1.bin", "2.bin", "3.bin"])).unwrap();
+        with_busy_ui(&mut app, |harness| {
+            harness.get_by_label("Reading 3 files\u{2026}");
+        });
+        assert_eq!(app.pair_busy(), Some("Wait for the files being read"));
+        let three = ["1.bin", "2.bin", "3.bin"].map(|name| (name, Some(a_log())));
+        tx.send(files(pick, three.to_vec())).unwrap();
+        let labels = labels_until_idle(&mut app, &ctx, |_| ());
+        assert_eq!(
+            labels,
+            [
+                indexing("1.bin", ", 1 of 3"),
+                indexing("2.bin", " as B, 2 of 3"),
+                indexing("3.bin", " as C, 3 of 3"),
+            ]
+        );
+        // a new A closed the two before, and the first beside it is compared
+        assert_eq!(open_names(&app), ["1.bin", "[2.bin]", "3.bin"]);
+        assert_eq!(app.title(), "1.bin vs 2.bin and 1 more - Aftermission");
+        assert!(app.error.is_none() && app.notice.is_none());
+        assert_eq!(app.settings.recent.len(), 1, "no path to offer again");
+    }
+
+    #[test]
+    fn of_files_read_together_the_first_that_opens_is_a_and_the_rest_are_named() {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        let ctx = Context::default();
+        let text = || Some(b"no log".to_vec());
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["1.txt", "2.bin", "3.bin", "photos"]))
+            .unwrap();
+        let read = vec![
+            ("1.txt", text()),
+            ("2.bin", Some(a_log())),
+            ("3.bin", Some(a_log())),
+            ("photos", None),
+        ];
+        tx.send(dropped(files(pick, read))).unwrap();
+        let labels = labels_until_idle(&mut app, &ctx, |_| ());
+        assert_eq!(
+            labels[1..],
+            [
+                indexing("2.bin", ", 2 of 4"),
+                indexing("3.bin", " as B, 3 of 4"),
+            ]
+        );
+        assert_eq!(open_names(&app), ["2.bin", "[3.bin]"]);
+        assert_eq!(
+            app.error.as_deref(),
+            Some(
+                "2 of 4 opened. Not opened: 1.txt holds no dataflash records. Aftermission opens \
+                 ArduPilot dataflash logs (.bin). photos: the browser could not read it. A \
+                 folder cannot be opened; drop the log file itself."
+            )
+        );
+
+        // with none that opens, or none that can be read, nothing changes
+        let none = [
+            vec![("1.txt", text()), ("2.txt", text())],
+            vec![("a", None), ("b", None)],
+        ];
+        for read in none {
+            app.error = None;
+            hand_over(&mut app, Slot::A, read);
+            labels_until_idle(&mut app, &ctx, |_| ());
+            assert_eq!(open_names(&app), ["2.bin", "[3.bin]"]);
+            let error = app.error.clone().unwrap();
+            assert!(error.starts_with("None of 2 opened. "), "{error}");
+        }
+        // the next choice takes the error with it
+        hand_over(
+            &mut app,
+            Slot::A,
+            vec![("4.bin", Some(a_log())), ("5.bin", Some(a_log()))],
+        );
+        labels_until_idle(&mut app, &ctx, |app| {
+            assert_eq!(app.error.is_none(), app.queue.is_some());
+        });
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn files_read_to_compare_join_those_open_and_leave_the_one_picked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let ctx = Context::default();
+        let three = |names: [&'static str; 3]| names.map(|name| (name, Some(a_log()))).to_vec();
+        hand_over(&mut app, Slot::Other, three(["b.bin", "c.bin", "d.bin"]));
+        labels_until_idle(&mut app, &ctx, |_| ());
+        assert_eq!(
+            open_names(&app),
+            ["flight.bin", "[b.bin]", "c.bin", "d.bin"]
+        );
+        // the first of the next three is compared, until the person picks
+        // another while the rest open
+        hand_over(&mut app, Slot::Other, three(["e.bin", "f.bin", "g.bin"]));
+        let mut picked = false;
+        let labels = labels_until_idle(&mut app, &ctx, |app| {
+            if !picked && app.others.len() == 4 {
+                assert_eq!(app.others.letter().to_string(), "E");
+                app.apply(PairAction::Pick(1), &ctx);
+                picked = true;
+            }
+        });
+        assert_eq!(labels[2], indexing("g.bin", " as G, 3 of 3"));
+        assert_eq!(
+            open_names(&app),
+            [
+                "flight.bin",
+                "b.bin",
+                "[c.bin]",
+                "d.bin",
+                "e.bin",
+                "f.bin",
+                "g.bin"
+            ]
+        );
+        assert!(app.error.is_none() && app.notice.is_none());
+    }
+
+    #[test]
+    fn files_read_together_open_as_far_as_there_is_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let ctx = Context::default();
+        let path = dir.path().join("flight.bin");
+        for _ in 2..MAX_LOGS {
+            compare(&mut app, &path);
+        }
+        // one place left, and one more file chosen than was read
+        let (pick, tx) = app.picks.start(Slot::Other, 3);
+        let mut read = files(
+            pick,
+            ["1.bin", "2.bin", "3.bin"]
+                .map(|name| (name, Some(a_log())))
+                .to_vec(),
+        );
+        if let Picked::Files { group, .. } = &mut read {
+            group.left = 1;
+        }
+        tx.send(chosen(pick, &["1.bin", "2.bin", "3.bin"])).unwrap();
+        tx.send(read).unwrap();
+        let labels = labels_until_idle(&mut app, &ctx, |_| ());
+        assert_eq!(labels, [indexing("1.bin", " as L")], "one is not counted");
+        assert!(app.others.is_full() && app.error.is_none());
+        assert_eq!(
+            app.notice.as_ref().map(|notice| notice.text.as_str()),
+            Some("3 files left unread: no more than 12 logs open at once")
+        );
+        // and with none left, they are counted in the error
+        hand_over(
+            &mut app,
+            Slot::Other,
+            vec![("4.bin", Some(a_log())), ("5.bin", Some(a_log()))],
+        );
+        frame(&mut app, &ctx);
+        assert!(app.running().is_none());
+        assert_eq!(
+            app.error.as_deref(),
+            Some("2 files did not open. 12 logs are open, as many as may be: close one first.")
+        );
+    }
+
+    #[test]
+    fn files_left_unread_are_not_blamed_on_the_most_logs_unless_they_are_open() {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        let ctx = Context::default();
+        let mut open = |slot: Slot, read: Vec<(&str, Option<Vec<u8>>)>| {
+            let (pick, tx) = app.picks.start(slot, read.len());
+            let mut read = files(pick, read);
+            if let Picked::Files { group, .. } = &mut read {
+                group.left = 3;
+            }
+            tx.send(chosen(pick, &["the files"])).unwrap();
+            tx.send(read).unwrap();
+            labels_until_idle(&mut app, &ctx, |_| ());
+            app.notice.take().map(|notice| notice.text)
+        };
+        assert_eq!(
+            open(Slot::A, vec![("1.txt", None), ("2.bin", Some(a_log()))]).as_deref(),
+            Some("3 files left unread: no more than 2 are read at once")
+        );
+        assert_eq!(
+            open(Slot::Other, vec![("1.txt", None)]).as_deref(),
+            Some("3 files left unread: no more than 1 is read at once")
+        );
+        let full = vec![("1.bin", Some(a_log())); MAX_LOGS];
+        assert_eq!(
+            open(Slot::A, full).as_deref(),
+            Some("3 files left unread: no more than 12 logs open at once")
+        );
+    }
+
+    #[test]
+    fn a_choice_made_while_files_open_is_refused_until_the_last_has() {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        let ctx = Context::default();
+        let three = ["1.bin", "2.bin", "3.bin"].map(|name| (name, Some(a_log())));
+        hand_over(&mut app, Slot::A, three.to_vec());
+        let (late, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        let mut frames = 0;
+        let labels = labels_until_idle(&mut app, &ctx, |app| {
+            frames += 1;
+            if frames == 2 {
+                tx.send(chosen(late, &["late.bin"])).unwrap();
+            }
+            assert!(app.picks.reading().is_none(), "it is not waited on");
+            // the notice stays, whichever of the files is being opened
+            if frames > 2 {
+                assert_eq!(
+                    app.notice.as_ref().map(|notice| notice.text.as_str()),
+                    Some("Still busy: Indexing 3 logs\u{2026}")
+                );
+                assert_eq!(app.pair_busy(), Some(WAIT_JOB));
+            }
+        });
+        assert_eq!(labels.len(), 3);
+        assert!(app.notice.is_none());
+        // a read that ends after the last has opened changes nothing either
+        tx.send(files(late, vec![("late.bin", Some(a_log()))]))
+            .unwrap();
+        assert!(labels_until_idle(&mut app, &ctx, |_| ()).is_empty());
+        assert_eq!(open_names(&app), ["1.bin", "[2.bin]", "3.bin"]);
     }
 
     #[test]
@@ -6445,7 +6869,8 @@ mod tests {
             app.job = Some(Job::open_bytes(
                 "flight.bin".into(),
                 crate::model::testlog::bytes(),
-                Letter::A,
+                Slot::A,
+                "Indexing flight.bin".into(),
                 ctx.clone(),
             ));
             wait(app, &ctx);
@@ -6541,35 +6966,26 @@ mod tests {
     }
 
     /// Send `message` as a browser callback would and run one frame.
-    fn pick_frame(app: &mut AftermissionApp, message: crate::picks::Picked) {
-        let (_, tx) = app.picks.start(Slot::A);
+    fn pick_frame(app: &mut AftermissionApp, message: Picked) {
+        let (_, tx) = app.picks.start(Slot::A, MAX_LOGS);
         tx.send(message).unwrap();
         frame(app, &Context::default());
     }
 
     #[test]
     fn a_picked_log_shows_its_label_then_opens() {
-        use crate::picks::Picked;
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        let (pick, tx) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "flight.bin".into(),
-        })
-        .unwrap();
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["flight.bin"])).unwrap();
         with_busy_ui(&mut app, |harness| {
             // in the status line and on the start screen
             let label = "Reading flight.bin\u{2026}";
             assert_eq!(harness.query_all_by_label(label).count(), 2);
         });
         let bytes = crate::model::testlog::bytes();
-        tx.send(Picked::File {
-            pick,
-            name: "flight.bin".into(),
-            bytes: bytes.clone(),
-        })
-        .unwrap();
+        tx.send(files(pick, vec![("flight.bin", Some(bytes.clone()))]))
+            .unwrap();
         // the frame that takes the bytes shows the label and no log yet,
         // and so does the next; the one after starts the scan
         let label = worker::indexing_label("flight.bin", Some(bytes.len() as u64));
@@ -6580,18 +6996,10 @@ mod tests {
         // a second choice while the scan is armed is refused, as an open by
         // path is while a job runs; nothing runs on a thread yet, so the
         // refusal cannot race the scan
-        let (late, tx) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick: late,
-            name: "other.bin".into(),
-        })
-        .unwrap();
-        tx.send(Picked::File {
-            pick: late,
-            name: "other.bin".into(),
-            bytes: Vec::new(),
-        })
-        .unwrap();
+        let (late, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(late, &["other.bin"])).unwrap();
+        tx.send(files(late, vec![("other.bin", Some(Vec::new()))]))
+            .unwrap();
         frame(&mut app, &ctx);
         assert_eq!(app.running().as_deref(), Some(label.as_str()));
         assert!(app.armed.is_some() && app.job.is_none() && app.log.is_none());
@@ -6610,23 +7018,11 @@ mod tests {
 
     #[test]
     fn a_pick_that_fails_says_so() {
-        use crate::picks::Picked;
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        let (pick, tx) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "photos".into(),
-        })
-        .unwrap();
-        pick_frame(
-            &mut app,
-            Picked::Unreadable {
-                pick,
-                name: "photos".into(),
-                dropped: true,
-            },
-        );
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["photos"])).unwrap();
+        pick_frame(&mut app, dropped(files(pick, vec![("photos", None)])));
         let error = app.error.clone().unwrap();
         assert_eq!(
             error,
@@ -6637,20 +7033,9 @@ mod tests {
         });
 
         // a chosen file that fails gets no advice about folders
-        let (pick, tx) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick,
-            name: "flight.bin".into(),
-        })
-        .unwrap();
-        pick_frame(
-            &mut app,
-            Picked::Unreadable {
-                pick,
-                name: "flight.bin".into(),
-                dropped: false,
-            },
-        );
+        let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(pick, &["flight.bin"])).unwrap();
+        pick_frame(&mut app, files(pick, vec![("flight.bin", None)]));
         assert_eq!(
             app.error.as_deref(),
             Some("flight.bin: the browser could not read it.")
@@ -6659,19 +7044,14 @@ mod tests {
         // a refusal and a read that land together: the refusal shows, and
         // the next frame arms the read
         let ctx = Context::default();
-        let (reading, tx) = app.picks.start(Slot::A);
-        let (refused, _) = app.picks.start(Slot::A);
-        tx.send(Picked::Chosen {
-            pick: reading,
-            name: "flight.bin".into(),
-        })
-        .unwrap();
+        let (reading, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        let (refused, _) = app.picks.start(Slot::A, MAX_LOGS);
+        tx.send(chosen(reading, &["flight.bin"])).unwrap();
         tx.send(Picked::Refused { pick: refused }).unwrap();
-        tx.send(Picked::File {
-            pick: reading,
-            name: "flight.bin".into(),
-            bytes: crate::model::testlog::bytes(),
-        })
+        tx.send(files(
+            reading,
+            vec![("flight.bin", Some(crate::model::testlog::bytes()))],
+        ))
         .unwrap();
         frame(&mut app, &ctx);
         assert!(
@@ -6686,33 +7066,25 @@ mod tests {
         app.armed = None;
 
         app.error = None;
-        let (pick, _) = app.picks.start(Slot::A);
-        pick_frame(&mut app, Picked::Canceled { pick });
+        pick_frame(&mut app, Picked::Canceled);
         assert!(app.error.is_none() && app.armed.is_none() && app.job.is_none());
     }
 
     #[test]
     fn a_newer_choice_wins_over_an_older_read() {
-        use crate::picks::Picked;
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        let (first, tx) = app.picks.start(Slot::A);
-        let (second, _) = app.picks.start(Slot::A);
-        let (third, _) = app.picks.start(Slot::A);
+        let (first, tx) = app.picks.start(Slot::A, MAX_LOGS);
+        let (second, _) = app.picks.start(Slot::A, MAX_LOGS);
         for (pick, name) in [(first, "a.bin"), (second, "b.bin")] {
-            tx.send(Picked::Chosen {
-                pick,
-                name: name.into(),
-            })
-            .unwrap();
+            tx.send(chosen(pick, &[name])).unwrap();
         }
-        tx.send(Picked::Canceled { pick: third }).unwrap();
+        tx.send(Picked::Canceled).unwrap();
         // the older read lands first: dropped, and the newer is still waited on
-        tx.send(Picked::File {
-            pick: first,
-            name: "a.bin".into(),
-            bytes: crate::model::testlog::bytes(),
-        })
+        tx.send(files(
+            first,
+            vec![("a.bin", Some(crate::model::testlog::bytes()))],
+        ))
         .unwrap();
         with_busy_ui(&mut app, |harness| {
             // in the status line and on the start screen
@@ -6720,11 +7092,10 @@ mod tests {
             assert_eq!(harness.query_all_by_label(label).count(), 2);
         });
         assert!(app.armed.is_none() && app.job.is_none() && app.log.is_none());
-        tx.send(Picked::File {
-            pick: second,
-            name: "b.bin".into(),
-            bytes: crate::model::testlog::bytes(),
-        })
+        tx.send(files(
+            second,
+            vec![("b.bin", Some(crate::model::testlog::bytes()))],
+        ))
         .unwrap();
         let ctx = Context::default();
         frames_until_idle(&mut app, &ctx);
