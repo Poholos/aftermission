@@ -272,6 +272,11 @@ impl TimedColumns {
     }
 }
 
+/// A log's id, unique among those built. Unlike its letter, it stays when
+/// another log closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogId(u64);
+
 /// The id the next log built takes.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -281,7 +286,7 @@ pub struct LoadedLog {
     log: Log,
     /// Unique to this log among those built, so what a panel keeps for one
     /// log, as the map its points on screen, is never taken for another's.
-    pub id: u64,
+    pub id: LogId,
     /// The file's name, for titles.
     pub name: String,
     /// Sorted by name; only types the log holds records of.
@@ -380,7 +385,7 @@ impl LoadedLog {
 
         let time_range = extent(timeline.iter().copied().filter(|t| t.is_finite()));
         let mut loaded = LoadedLog {
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: LogId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             name,
             types,
             params,
@@ -1130,6 +1135,37 @@ pub(crate) mod testlog {
         .unwrap();
         for t in [1_000_000, 2_000_000] {
             w.record("ATT", &[Value::U64(t), Value::F64(1.0)]).unwrap();
+        }
+        w.into_bytes()
+    }
+
+    /// A log with an event at 0.5 s and a track of `POS` points at
+    /// `(seconds, latitude, longitude)`.
+    pub fn track_bytes(points: &[(f64, f64, f64)]) -> Vec<u8> {
+        let mut w = LogWriter::new();
+        w.define(
+            9,
+            "POS",
+            "QLLfff",
+            &["TimeUS", "Lat", "Lng", "Alt", "RelHomeAlt", "RelOriginAlt"],
+        )
+        .unwrap();
+        w.define(2, "EV", "QB", &["TimeUS", "Id"]).unwrap();
+        w.record("EV", &[Value::U64(500_000), Value::U64(25)])
+            .unwrap();
+        for &(t, lat, lon) in points {
+            w.record(
+                "POS",
+                &[
+                    Value::U64((t * 1e6).round() as u64),
+                    Value::F64(lat),
+                    Value::F64(lon),
+                    Value::F64(500.0),
+                    Value::F64(10.0),
+                    Value::F64(10.0),
+                ],
+            )
+            .unwrap();
         }
         w.into_bytes()
     }

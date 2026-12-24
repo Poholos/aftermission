@@ -2,14 +2,33 @@
 //! the ones beside it in the order they opened. A letter is a place in
 //! that order, so when one closes the letters after it move up.
 
-/// Which log an open fills, or whose item in a panel is meant: A, the log
-/// under review, or another. In a panel the other is the one compared
-/// with A.
+use egui::Color32;
+
+/// Where an open lands: as A, the log under review, or beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Slot {
     A,
-    Other,
+    Beside,
 }
+
+/// The colors of B to L. The first seven stand apart from one another, for
+/// color-blind readers too, and the rest are darker shades of four of
+/// them; none is close to A's orange, nor to the green and red of the ends
+/// of A's track. All show on light and dark backgrounds and on the map's
+/// tiles.
+const COLORS: [Color32; 11] = [
+    Color32::from_rgb(0, 175, 250),
+    Color32::from_rgb(175, 0, 125),
+    Color32::from_rgb(50, 100, 25),
+    Color32::from_rgb(0, 50, 250),
+    Color32::from_rgb(200, 125, 175),
+    Color32::from_rgb(150, 125, 50),
+    Color32::from_rgb(0, 100, 175),
+    Color32::from_rgb(0, 131, 188),
+    Color32::from_rgb(0, 40, 200),
+    Color32::from_rgb(110, 69, 96),
+    Color32::from_rgb(82, 69, 28),
+];
 
 /// The letter a log goes by on screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,13 +47,23 @@ impl Letter {
         ('B'..='Z').nth(place).map_or(Letter('Z'), Letter)
     }
 
+    /// The color of the log's own, where several are told apart by it:
+    /// orange for A.
+    #[must_use]
+    pub fn color(self) -> Color32 {
+        let place = (self.0 as usize).checked_sub('B' as usize);
+        place.map_or(Color32::from_rgb(255, 140, 40), |place| {
+            COLORS[place % COLORS.len()]
+        })
+    }
+
     /// Which log an open under this letter fills.
     #[must_use]
     pub fn slot(self) -> Slot {
         if self == Letter::A {
             Slot::A
         } else {
-            Slot::Other
+            Slot::Beside
         }
     }
 
@@ -44,7 +73,7 @@ impl Letter {
     pub fn suffix(self) -> String {
         match self.slot() {
             Slot::A => String::new(),
-            Slot::Other => format!(" as {self}"),
+            Slot::Beside => format!(" as {self}"),
         }
     }
 
@@ -54,7 +83,7 @@ impl Letter {
     pub fn prefix(self) -> String {
         match self.slot() {
             Slot::A => String::new(),
-            Slot::Other => format!("{self} "),
+            Slot::Beside => format!("{self} "),
         }
     }
 
@@ -63,7 +92,7 @@ impl Letter {
     pub fn error(self, message: &str) -> String {
         match self.slot() {
             Slot::A => message.to_string(),
-            Slot::Other => format!("{self}: {message}"),
+            Slot::Beside => format!("{self}: {message}"),
         }
     }
 }
@@ -83,7 +112,7 @@ mod tests {
         assert_eq!(Letter::of_other(0), Letter::B);
         assert_eq!(Letter::of_other(10).to_string(), "L");
         assert_eq!(Letter::A.slot(), Slot::A);
-        assert_eq!(Letter::B.slot(), Slot::Other);
+        assert_eq!(Letter::B.slot(), Slot::Beside);
         let c = Letter::of_other(1);
         assert_eq!(c.suffix(), " as C");
         assert_eq!(c.prefix(), "C ");
@@ -91,5 +120,32 @@ mod tests {
         assert_eq!(Letter::A.suffix(), "");
         assert_eq!(Letter::A.prefix(), "");
         assert_eq!(Letter::A.error("a.bin: gone"), "a.bin: gone");
+    }
+
+    #[test]
+    fn every_letter_has_a_color_that_shows_on_light_and_dark() {
+        let luminance = |color: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(color).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b
+        };
+        let contrast = |a: Color32, b: Color32| {
+            let (a, b) = (luminance(a) + 0.05, luminance(b) + 0.05);
+            a.max(b) / a.min(b)
+        };
+        let letters = std::iter::once(Letter::A).chain((0..11).map(Letter::of_other));
+        let colors: Vec<Color32> = letters.map(Letter::color).collect();
+        for (i, color) in colors.iter().enumerate() {
+            assert!(!colors[..i].contains(color), "{color:?} twice");
+            // the panels', and the land and the water of the tiles
+            for (ground, least) in [
+                (egui::Visuals::dark().panel_fill, 1.7),
+                (egui::Visuals::light().panel_fill, 2.0),
+                (Color32::from_rgb(242, 239, 233), 1.8),
+                (Color32::from_rgb(170, 211, 223), 1.2),
+            ] {
+                let there = contrast(*color, ground);
+                assert!(there >= least, "{color:?} on {ground:?}: {there}");
+            }
+        }
     }
 }

@@ -183,20 +183,27 @@ The tool is early. What works today:
   such as the hover throttle, and the names only one log has, each added
   by a toggle of its own. What B logs and A does not, such as a newer
   firmware's messages and fields or those a logging setting adds, is
-  listed under A's types as Only in B, to plot from B alone. The map
-  draws B's track beside A's in a lighter orange with a marker of its
-  own, the events list can take B's events in at their places, and a
-  second lane names B's flight modes.
+  listed under A's types as Only in B, to plot from B alone. The events
+  list can take B's events in at their places, and a second lane names
+  B's flight modes.
+- **Every open log on the map**: with two logs, B's track is beside A's in
+  a lighter orange with a marker of its own. From three on, each track has
+  its own color, and its marker an arrow and the log's letter. A legend in
+  the corner names them, and a click on one of its rows compares that log;
+  the triangle folds it. A vehicle whose log has not begun yet, or has
+  ended, is a hollow ring where its track starts or ends. A click on any
+  track seeks to that log's time there.
 - **Playback**: the bar under the plot plays the log back at 0.25 to 60
   times its pace, 5 at first, steps a second back or forward (ten with
   Shift), and scrubs with its slider; Space, Left, Right, `[` and `]` do
   the same while no field or control has the keyboard. The plot's
-  readout, the map's arrow and the events list's highlight move along
+  readout, the map's markers and the events list's highlight move along
   with the playhead, and a click on the plot puts the playhead there. A
   zoomed plot turns to the next page as the playhead nears its edge, and
   a view moved away from it by hand stays. With Follow on, the map
-  centers on the vehicle as it nears the map's edge, until the map is
-  moved by hand. Playback pauses while an export's window is open.
+  centers on A's vehicle as it nears the map's edge, or on the compared
+  log's when A has no track, until the map is moved by hand. Playback
+  pauses while an export's window is open.
 - **CSV export** (File > Export) of the series on the plot: one row per
   sample time, one column per series, a cell empty where a series has no
   sample at that time, and nothing interpolated. A `time_s` column in

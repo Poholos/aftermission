@@ -10,8 +10,7 @@ use egui::{Rect, RichText};
 
 use crate::app::ToolbarRows;
 use crate::filter::Filter;
-use crate::letter::Slot;
-use crate::model::{Event, EventKind, LoadedLog};
+use crate::model::{Event, EventKind, LoadedLog, LogId};
 use crate::others::Compared;
 use crate::settings::Settings;
 use crate::timefmt;
@@ -36,7 +35,7 @@ pub struct EventsPanel {
     /// The event highlighted last frame, by its log and its place in that
     /// log's events, so a filter or a toggle that renumbers the rows is
     /// not playback reaching another.
-    highlighted: Option<(Slot, usize)>,
+    highlighted: Option<(LogId, usize)>,
     /// The scope the panel was last drawn in, which its scroll position
     /// goes by, and the frame.
     drawn: Option<(egui::Id, u64)>,
@@ -80,7 +79,8 @@ impl Default for EventsPanel {
 /// clock, where it sits in the list.
 #[derive(Clone, Copy)]
 struct Row<'a> {
-    slot: Slot,
+    /// Whose event it is.
+    log: LogId,
     /// Its place in its log's events.
     index: usize,
     time: f64,
@@ -142,7 +142,7 @@ impl EventsPanel {
         follow: &mut bool,
         playing: bool,
         toolbar: ToolbarRows,
-    ) -> Option<(Slot, f64)> {
+    ) -> Option<(LogId, f64)> {
         // the panel's whole room: nothing is laid out in it yet
         self.note_hand_scroll(ui, ui.max_rect());
         let (place, frame) = (ui.scope_id(), ui.ctx().cumulative_frame_nr());
@@ -175,7 +175,7 @@ impl EventsPanel {
         let current = cursor
             .map(|c| rows.partition_point(|row| row.time <= c))
             .and_then(|next| next.checked_sub(1));
-        let highlighted = current.map(|row| (rows[row].slot, rows[row].index));
+        let highlighted = current.map(|row| (rows[row].log, rows[row].index));
         let reached = playing && highlighted != self.highlighted && self.held_by.is_none();
         // no cursor yet, no place to go to
         self.catch_up |=
@@ -222,10 +222,8 @@ impl EventsPanel {
                 for index in range {
                     let row = rows[index];
                     let e = row.event;
-                    let whose = match row.slot {
-                        Slot::A => "",
-                        Slot::Other => prefix_b.as_str(),
-                    };
+                    let of_b = b.filter(|b| b.log.id == row.log);
+                    let whose = of_b.map_or("", |_| prefix_b.as_str());
                     let time = if width < DATED_WIDTH {
                         timefmt::clock(time_base, row.time, 0.001)
                     } else {
@@ -233,7 +231,10 @@ impl EventsPanel {
                     };
                     let text = format!("{time}  {:<4} {whose}{}", kind_tag(e.kind), e.text);
                     let mut label = RichText::new(text).monospace();
-                    let color = row_color(e.kind, row.slot, ui.visuals());
+                    let color = match of_b {
+                        Some(_) => Some(row_color_b(e.kind, ui.visuals())),
+                        None => row_color(e.kind, ui.visuals()),
+                    };
                     // the current row keeps the highlight's own text color:
                     // red or gray on its blue is hard to read
                     let is_current = current == Some(index);
@@ -251,7 +252,7 @@ impl EventsPanel {
                     {
                         response = response.on_hover_text(e.text.as_str());
                     }
-                    if let Some(b) = b.filter(|_| row.slot == Slot::Other) {
+                    if let Some(b) = of_b {
                         response = response.on_hover_text(format!(
                             "{}'s {}",
                             b.letter,
@@ -259,7 +260,7 @@ impl EventsPanel {
                         ));
                     }
                     if response.clicked() {
-                        seek = Some((row.slot, e.time));
+                        seek = Some((row.log, e.time));
                     }
                 }
             });
@@ -323,25 +324,22 @@ impl EventsPanel {
     /// the two merge in one pass, as they do each frame.
     fn rows<'a>(&self, log: &'a LoadedLog, b: Option<Compared<'a>>) -> Vec<Row<'a>> {
         let filter = Filter::new(&self.filter);
-        let of = |slot: Slot, log: &'a LoadedLog, offset: f64| {
+        let of = |log: &'a LoadedLog, offset: f64| {
             log.events
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| self.is_shown(e.kind) && filter.matches(&e.text))
                 .map(move |(index, event)| Row {
-                    slot,
+                    log: log.id,
                     index,
                     time: event.time + offset,
                     event,
                 })
         };
         let Some(b) = b else {
-            return of(Slot::A, log, 0.0).collect();
+            return of(log, 0.0).collect();
         };
-        let (mut a, mut b) = (
-            of(Slot::A, log, 0.0).peekable(),
-            of(Slot::Other, b.log, b.offset).peekable(),
-        );
+        let (mut a, mut b) = (of(log, 0.0).peekable(), of(b.log, b.offset).peekable());
         let mut rows = Vec::new();
         loop {
             // A's before B's at the same time
@@ -377,15 +375,17 @@ fn kind_name(kind: EventKind) -> &'static str {
     }
 }
 
-/// The text color of a row that is not the current one: errors red, B's
-/// rows lighter, and the default for the rest.
-fn row_color(kind: EventKind, slot: Slot, visuals: &egui::Visuals) -> Option<egui::Color32> {
-    let error = visuals.error_fg_color;
-    match (kind, slot) {
-        (EventKind::Error, Slot::A) => Some(error),
-        (EventKind::Error, Slot::Other) => Some(error.gamma_multiply(B_ERROR_OPACITY)),
-        (_, Slot::Other) => Some(visuals.weak_text_color()),
-        (_, Slot::A) => None,
+/// The text color of a row of A's that is not the current one: errors red,
+/// and the default for the rest.
+fn row_color(kind: EventKind, visuals: &egui::Visuals) -> Option<egui::Color32> {
+    (kind == EventKind::Error).then_some(visuals.error_fg_color)
+}
+
+/// The same for a row of B's, which is lighter than A's.
+fn row_color_b(kind: EventKind, visuals: &egui::Visuals) -> egui::Color32 {
+    match kind {
+        EventKind::Error => visuals.error_fg_color.gamma_multiply(B_ERROR_OPACITY),
+        _ => visuals.weak_text_color(),
     }
 }
 
@@ -931,10 +931,7 @@ mod tests {
         let lines = |rows: &[Row<'_>]| -> Vec<String> {
             rows.iter()
                 .map(|r| {
-                    let whose = match r.slot {
-                        Slot::A => 'A',
-                        Slot::Other => 'B',
-                    };
+                    let whose = if r.log == a.id { 'A' } else { 'B' };
                     format!("{whose} {:.1} {}", r.time, r.event.text)
                 })
                 .collect()
@@ -1008,6 +1005,6 @@ mod tests {
             .click();
         harness.run();
         drop(harness);
-        assert_eq!(seek, Some((Slot::Other, 60.0)));
+        assert_eq!(seek, Some((b.id, 60.0)));
     }
 }

@@ -547,23 +547,23 @@ mod tests {
     #[test]
     fn the_slot_reaches_the_outcome() {
         let mut picks = Picks::default();
-        let (pick, tx) = picks.start(Slot::Other, 3);
+        let (pick, tx) = picks.start(Slot::Beside, 3);
         tx.send(chosen(pick, &["baseline.bin"])).unwrap();
         assert!(picks.poll(Choices::Taken).is_none());
-        assert_eq!(reading(&picks), Some((vec!["baseline.bin"], Slot::Other)));
+        assert_eq!(reading(&picks), Some((vec!["baseline.bin"], Slot::Beside)));
         tx.send(file(pick, "baseline.bin")).unwrap();
         assert!(matches!(
             picks.poll(Choices::Taken),
             Some(Outcome::Files {
-                slot: Slot::Other,
+                slot: Slot::Beside,
                 ..
             })
         ));
-        let (pick, tx) = picks.start(Slot::Other, 3);
+        let (pick, tx) = picks.start(Slot::Beside, 3);
         tx.send(Picked::Refused { pick }).unwrap();
         assert!(matches!(
             picks.poll(Choices::Taken),
-            Some(Outcome::Refused { slot: Slot::Other })
+            Some(Outcome::Refused { slot: Slot::Beside })
         ));
     }
 
@@ -571,7 +571,7 @@ mod tests {
     fn a_new_a_drops_a_b_read_in_progress() {
         // a newer pick for A wins over B's read, as any newer choice does
         let mut picks = Picks::default();
-        let (b, tx) = picks.start(Slot::Other, 11);
+        let (b, tx) = picks.start(Slot::Beside, 11);
         let (a, _) = picks.start(Slot::A, 12);
         tx.send(chosen(b, &["baseline.bin"])).unwrap();
         tx.send(chosen(a, &["flight.bin"])).unwrap();
@@ -581,7 +581,7 @@ mod tests {
 
         // an A that opens without a pick, as the demo does, drops it too
         let mut picks = Picks::default();
-        let (b, tx) = picks.start(Slot::Other, 11);
+        let (b, tx) = picks.start(Slot::Beside, 11);
         tx.send(chosen(b, &["baseline.bin"])).unwrap();
         assert!(picks.poll(Choices::Taken).is_none());
         picks.drop_reading();
@@ -652,7 +652,7 @@ mod tests {
     #[test]
     fn a_group_is_read_by_name_and_only_as_far_as_there_is_room() {
         let mut picks = Picks::default();
-        let (pick, tx) = picks.start(Slot::Other, 3);
+        let (pick, tx) = picks.start(Slot::Beside, 3);
         let read = Rc::new(RefCell::new(Vec::new()));
         let reads = Rc::clone(&read);
         let started = offered(
@@ -672,7 +672,7 @@ mod tests {
         assert!(picks.poll(Choices::Taken).is_none());
         assert_eq!(
             reading(&picks),
-            Some((vec!["1.bin", "2.bin", "10.bin"], Slot::Other))
+            Some((vec!["1.bin", "2.bin", "10.bin"], Slot::Beside))
         );
         run(&started);
         assert_eq!(*read.borrow(), ["1.bin", "2.bin", "10.bin"]);

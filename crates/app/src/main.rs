@@ -16,6 +16,7 @@ mod download;
 mod events;
 mod filter;
 mod formats;
+mod legend;
 mod letter;
 mod map;
 mod model;
@@ -33,6 +34,7 @@ mod plot;
 mod settings;
 mod style;
 mod timefmt;
+mod tracks;
 mod tree;
 mod worker;
 

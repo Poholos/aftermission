@@ -1,9 +1,12 @@
 //! The map: the vehicle's track over OpenStreetMap tiles, with the plot's
 //! cursor marked on it by an arrow along the vehicle's heading, and a
-//! view that can follow it. Hovering the track reads a point's time; a
-//! click seeks the plot to it. While another log is compared with it, that
-//! log's track draws under A's, lighter, with a marker of its own. It is
-//! called B here, whichever letter it goes by on screen.
+//! view that can follow it. Hovering a track reads a point's time; a
+//! click seeks the plot to it. The tracks of the logs beside A draw under
+//! A's. One is lighter than A's, with a ring for its marker. From two on
+//! each has a color of its own, an arrow with its letter, and a row in the
+//! legend.
+
+use std::path::Path;
 
 use dflog::time::TimeBase;
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
@@ -13,28 +16,88 @@ use walkers::{
     Tiles, lat_lon,
 };
 
-use crate::letter::{Letter, Slot};
-use crate::model::{Bounds, LoadedLog, Track, nearest_within};
-use crate::others::Compared;
+use crate::legend;
+use crate::letter::Letter;
+use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_within};
 use crate::settings::TimeAxis;
 use crate::timefmt;
+use crate::tracks::{OnScreen, Tracks, View};
+
+/// A log as the map draws it.
+#[derive(Debug, Clone, Copy)]
+pub struct OnMap<'a> {
+    pub log: &'a LoadedLog,
+    /// Seconds added to its times to put them on A's clock.
+    pub offset: f64,
+    /// What it is called on screen.
+    pub letter: Letter,
+    /// Its name, with a folder where names repeat.
+    pub name: &'a str,
+    /// The file it came from; None in the browser and for the demo.
+    pub path: Option<&'a Path>,
+}
+
+/// What the map shows this frame.
+#[derive(Debug, Clone, Copy)]
+pub struct OnView<'a> {
+    /// The logs open, A first.
+    pub logs: &'a [OnMap<'a>],
+    /// The one compared with A.
+    pub compared: Option<LogId>,
+    /// The playhead or the pointer on the plot, on A's clock.
+    pub cursor: Option<f64>,
+    pub axis: TimeAxis,
+    /// Whether tiles are downloaded from OpenStreetMap; without them the
+    /// tracks draw on a plain background.
+    pub online: bool,
+    /// Whether the map has the window to itself, as on a phone: the legend
+    /// starts out folded there.
+    pub alone: bool,
+}
+
+/// What a click on the map asked for.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Asked {
+    /// A seek to a time of a log's, on its own clock.
+    Seek(LogId, f64),
+    /// To compare a log with A.
+    Compare(LogId),
+}
+
+/// Whether the next frame fits the view to the tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fit {
+    No,
+    /// Only if the view is still where the last fit left it, so one moved
+    /// since stays.
+    #[cfg_attr(
+        not(any(target_arch = "wasm32", test)),
+        expect(dead_code, reason = "only in the browser do logs land one by one")
+    )]
+    IfUnmoved,
+    Always,
+}
 
 /// The map's state between frames.
 pub struct MapPanel {
     /// The tile downloader, while tiles are wanted.
     tiles: Option<HttpTiles>,
     memory: MapMemory,
-    /// Fit the view to the tracks on the next frame: set when a log opens,
-    /// and by the Fit button.
-    fit_pending: bool,
-    /// A's track on screen for the view it was projected in, so a still
-    /// map costs nothing per frame.
-    projected: Option<ProjectedTrack>,
-    /// B's, the same way.
-    projected_b: Option<ProjectedTrack>,
+    /// Set when a log opens or closes, and by the Fit button.
+    fit: Fit,
+    /// The zoom and center the last fit left the view at.
+    fitted: Option<(f64, Position)>,
+    /// The tracks on screen for the view they were placed in, so a still
+    /// map costs little per frame.
+    tracks: Tracks,
     /// The zoom and center Follow last left the view at: a view that
     /// differs from it by the next frame was moved by hand.
     followed: Option<(f64, Position)>,
+    /// Whether the legend is folded, once its button was pressed.
+    folded: Option<bool>,
+    /// Where the legend was drawn last frame, which the wheel is not the
+    /// map's over.
+    legend: Option<Rect>,
 }
 
 impl Default for MapPanel {
@@ -42,24 +105,14 @@ impl Default for MapPanel {
         Self {
             tiles: None,
             memory: MapMemory::default(),
-            fit_pending: true,
-            projected: None,
-            projected_b: None,
+            fit: Fit::Always,
+            fitted: None,
+            tracks: Tracks::default(),
             followed: None,
+            folded: None,
+            legend: None,
         }
     }
-}
-
-/// A track's points on screen, with the log and the view they hold for.
-struct ProjectedTrack {
-    /// The log whose track it is, by its id: another log's track under
-    /// an unchanged view is projected afresh.
-    log: u64,
-    zoom: f64,
-    center: Position,
-    rect: Rect,
-    /// Track indices and their positions, thinned to the pixels.
-    points: Vec<(usize, Pos2)>,
 }
 
 impl std::fmt::Debug for MapPanel {
@@ -67,172 +120,198 @@ impl std::fmt::Debug for MapPanel {
         f.debug_struct("MapPanel")
             .field("tiles", &self.tiles.is_some())
             .field("memory", &self.memory)
-            .field("fit_pending", &self.fit_pending)
-            .field("projected", &self.projected.is_some())
-            .field("projected_b", &self.projected_b.is_some())
+            .field("fit", &self.fit)
+            .field("fitted", &self.fitted)
             .field("followed", &self.followed)
-            .finish()
+            .field("folded", &self.folded)
+            .field("legend", &self.legend)
+            .finish_non_exhaustive()
     }
 }
 
-/// A's track line.
-const TRACK_COLOR: Color32 = Color32::from_rgb(255, 140, 40);
-/// B's, a lighter orange, as B's lines on the plot are lighter than A's.
-const TRACK_COLOR_B: Color32 = Color32::from_rgb(255, 205, 150);
+/// The track line of a log compared with A alone: a lighter orange, as its
+/// lines on the plot are lighter than A's.
+const PAIR_COLOR: Color32 = Color32::from_rgb(255, 205, 150);
+/// The width of A's line and the compared log's.
+const LINE: f32 = 2.5;
+/// The width of the others'.
+const THIN_LINE: f32 = 1.5;
 /// Drawn under a white ring, so it reads on light tiles as on the plain
 /// dark background.
 const HALO: Stroke = Stroke {
     width: 4.5,
     color: Color32::from_black_alpha(160),
 };
+/// Between the halo and a marker in a track's color, some of which are too
+/// dark to tell from the halo.
+const EDGE: Stroke = Stroke {
+    width: 3.0,
+    color: Color32::WHITE,
+};
 /// How close to the track, in points, the pointer counts as on it.
 const HIT_DISTANCE: f32 = 12.0;
+/// Tracks this close to each other, in points, are not told apart by which
+/// is nearer the pointer.
+const TOGETHER: f32 = 3.0;
+/// How far from a marker's middle its letter is.
+const LETTER_ASIDE: f32 = 20.0;
 /// The part of the view, on either side of its middle, the marker may
 /// reach before Follow centers the map on it: short of the tenth each
 /// side a fitted track keeps clear, so the whole track in view stays.
 const FOLLOW_REACH: f32 = 0.45;
 
-/// A track on the map this frame: whose it is, and the clock its hover
-/// labels read through.
-#[derive(Clone, Copy)]
+/// A track on the map this frame: whose it is, how it looks, and the clock
+/// its hover labels read through.
+#[derive(Debug, Clone, Copy)]
 struct Shown<'a> {
-    letter: Letter,
-    log: &'a LoadedLog,
+    on: OnMap<'a>,
     clock: Option<TimeBase>,
+    color: Color32,
+    width: f32,
+    marker: Option<Marker>,
 }
 
 impl Shown<'_> {
     fn track(&self) -> &Track {
-        &self.log.track
+        &self.on.log.track
     }
+
+    fn id(&self) -> LogId {
+        self.on.log.id
+    }
+
+    /// The marker's point of the track, as the map places it.
+    fn marked(&self) -> Option<Position> {
+        self.marker.map(|m| position(self.track(), m.index))
+    }
+}
+
+/// The logs of `view` in the order they matter: A, the one compared, and
+/// the rest by letter. Of tracks that lie together the first is the one
+/// pointed at, and the last is drawn first.
+fn in_order<'a>(view: &OnView<'a>) -> Vec<Shown<'a>> {
+    let several = view.logs.len() > 2;
+    let mut shown: Vec<Shown<'a>> = view
+        .logs
+        .iter()
+        .map(|&on| {
+            let is_a = on.letter == Letter::A;
+            let compared = view.compared == Some(on.log.id);
+            Shown {
+                on,
+                clock: on.log.wall_clock(view.axis),
+                color: if several || is_a {
+                    on.letter.color()
+                } else {
+                    PAIR_COLOR
+                },
+                width: if is_a || compared { LINE } else { THIN_LINE },
+                marker: view.cursor.and_then(|cursor| {
+                    if is_a {
+                        Marker::of_a(on.log, cursor)
+                    } else if several {
+                        Marker::among_several(on.log, cursor - on.offset)
+                    } else {
+                        Marker::of_pair(on.log, cursor - on.offset)
+                    }
+                }),
+            }
+        })
+        .collect();
+    // stable, so the rest stay by letter
+    shown.sort_by_key(|s| s.on.letter != Letter::A && view.compared != Some(s.id()));
+    shown
 }
 
 impl MapPanel {
     /// A new log is on: show the whole of its track.
     pub fn reload(&mut self) {
-        self.fit_pending = true;
-        self.projected = None;
-        self.projected_b = None;
+        self.tracks.clear();
+        self.refit(Fit::Always);
     }
 
     /// Fit the view to the tracks on the next frame, as a log's arrival
-    /// beside A and its closing do.
-    pub fn refit(&mut self) {
-        self.fit_pending = true;
+    /// beside A and its closing do; or only if nobody has moved it. What
+    /// was asked for before stands if it asks for more.
+    pub fn refit(&mut self, fit: Fit) {
+        self.fit = self.fit.max(fit);
     }
 
     /// Whether the next frame fits the view to the tracks; for tests.
     #[cfg(test)]
     pub(crate) fn fits(&self) -> bool {
-        self.fit_pending
+        self.fit == Fit::Always
     }
 
-    /// The map of `log`'s track with the point nearest `cursor` marked,
-    /// by an arrow along the vehicle's heading where the log gives one,
-    /// and with `b` open, B's track under it, moved onto A's clock by its
-    /// offset, with a ring at B's point at the cursor, where B's track
-    /// reaches. Hover labels read each log's time through its own clock,
-    /// as `axis` chooses. With `online`, tiles are downloaded from
-    /// OpenStreetMap; without, the tracks draw on a plain background. With
-    /// `follow`, the map centers on the marker, A's or B's when only B has
-    /// a track, when it nears the view's edge, and a drag, scroll or zoom
-    /// of the map by hand turns `follow` off. Returns the time of a track
-    /// point clicked, on its own log's clock, with whose it is, to seek to.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "what the map shows each frame, each from another owner"
-    )]
+    /// The map of the logs in `view`, each one's track with a marker at the
+    /// cursor. A's is an arrow along the vehicle's heading where the log
+    /// gives one. A log compared with A alone has a ring, where its track
+    /// reaches. With more logs each has an arrow in its color, or outside
+    /// its log's time a hollow ring at the nearest end of its track, and a
+    /// row in the legend. Hover labels read each log's time through its own
+    /// clock. With `follow`, the map centers on A's marker, or on the
+    /// compared log's when A has no track, when it nears the view's edge,
+    /// and a drag, scroll or zoom of the map by hand turns `follow` off.
+    /// Returns what a click asked for.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        log: &LoadedLog,
-        b: Option<Compared<'_>>,
-        cursor: Option<f64>,
-        axis: TimeAxis,
-        online: bool,
+        view: &OnView<'_>,
         follow: &mut bool,
-    ) -> Option<(Slot, f64)> {
-        let a = Shown {
-            letter: Letter::A,
-            log,
-            clock: log.wall_clock(axis),
+    ) -> Option<Asked> {
+        let Some(bounds) = self.header(ui, view.logs) else {
+            self.legend = None;
+            return None;
         };
-        let shown_b = b.map(|b| Shown {
-            letter: b.letter,
-            log: b.log,
-            clock: b.log.wall_clock(axis),
-        });
-        let track = a.track();
-        let track_b = b.map(|b| &b.log.track).filter(|t| !t.is_empty());
-        let bounds = self.header(ui, track, track_b, b.map(|b| b.letter))?;
-        self.sync_tiles(ui.ctx(), online);
+        self.sync_tiles(ui.ctx(), view.online);
 
         let center = center(bounds);
-        let size = ui.available_rect_before_wrap().size();
-        if std::mem::take(&mut self.fit_pending) {
-            self.memory.center_at(center);
-            // fit_zoom stays within the levels MapMemory accepts, so this
-            // cannot fail
-            let _ = self.memory.set_zoom(fit_zoom(bounds, size));
-            // the app's move, not the hand's
-            self.followed = self.followed.map(|_| self.view(center));
-        }
+        self.fit_to(bounds, ui.available_rect_before_wrap().size());
 
-        let marker = cursor.and_then(|t| track.nearest(t)).map(|i| Marker {
-            index: i,
-            heading: cursor.and_then(|t| log.heading_at(t)),
-        });
-        // B's point at the cursor, on B's clock, only where B's track is
-        let marker_b = b
-            .zip(track_b)
-            .and_then(|(b, t)| within(t, cursor? - b.offset));
+        let shown = in_order(view);
+        let several = view.logs.len() > 2;
         let attribution = self.tiles.as_ref().map(Tiles::attribution);
         let tiles = self.tiles.as_mut().map(|t| t as &mut dyn Tiles);
-        let (projected, projected_b) = (&mut self.projected, &mut self.projected_b);
-        let response = Map::new(tiles, &mut self.memory, center).show(
-            ui,
-            |ui, response, projector, memory| {
-                let view = (
-                    memory.zoom(),
-                    memory.detached().unwrap_or(center),
-                    response.rect,
-                );
-                let painter = ui.painter().with_clip_rect(response.rect);
-                let points_b = shown_b.filter(|_| track_b.is_some()).map(|b| {
-                    (
-                        b,
-                        project(projected_b, view, b.log.id, b.track(), projector),
-                    )
-                });
-                let points = project(projected, view, log.id, track, projector);
-                if let Some((b, points)) = &points_b {
-                    draw_line(&painter, points, TRACK_COLOR_B, false);
-                    if let Some(i) = marker_b {
-                        ring(&painter, screen(projector, b.track(), i), TRACK_COLOR_B);
-                    }
-                }
-                draw_line(&painter, points, TRACK_COLOR, true);
-                if let Some(m) = marker {
-                    draw_marker(&painter, screen(projector, track, m.index), m.heading);
-                }
-                // A's track first under the pointer, then B's
-                let mut candidates = vec![(a, points)];
-                candidates.extend(points_b);
-                let seek = hover(ui, response, &painter, &candidates);
-                // Follow keeps A's marker in view, or B's without A's track
-                let followed = match (marker, marker_b) {
-                    (Some(m), _) => Some((track, m.index)),
-                    (None, Some(i)) if track.is_empty() => track_b.map(|t| (t, i)),
-                    _ => None,
+        // the wheel over the legend scrolls its rows
+        let on_legend = self
+            .legend
+            .is_some_and(|rect| ui.rect_contains_pointer(rect));
+        let tracks = &mut self.tracks;
+        let response = Map::new(tiles, &mut self.memory, center)
+            .zoom_gesture(!on_legend)
+            .panning(!on_legend)
+            .show(ui, |ui, response, projector, memory| {
+                let place = View {
+                    zoom: memory.zoom(),
+                    center: memory.detached().unwrap_or(center),
+                    rect: response.rect,
                 };
-                let marker_at = followed.map(|(t, i)| (position(t, i), screen(projector, t, i)));
-                (seek, marker_at)
-            },
-        );
-        let (seek, marker_at) = response.inner;
+                tracks.draw_in(place, shown.iter().map(|s| (s.id(), s.track())));
+                let placed: Vec<(&Shown<'_>, &OnScreen)> = shown
+                    .iter()
+                    .filter_map(|s| Some((s, tracks.of(s.id())?)))
+                    .collect();
+                let painter = ui.painter().with_clip_rect(response.rect);
+                if several {
+                    draw_several(&painter, projector, &placed);
+                } else {
+                    draw_pair(&painter, projector, &placed);
+                }
+                hover(ui, response, &painter, &placed)
+                    .filter(|_| !on_legend)
+                    .map(|(log, time)| Asked::Seek(log, time))
+            });
+        let mut asked = response.inner;
         let rect = response.response.rect;
         if *follow {
-            if self.follow(center, rect, marker_at, follow) {
+            // the first of them with a track: with neither A's nor the
+            // compared log's there is none to follow
+            let followed = shown
+                .iter()
+                .find(|s| !s.track().is_empty())
+                .filter(|s| s.on.letter == Letter::A || view.compared == Some(s.id()))
+                .and_then(Shown::marked);
+            if self.follow(center, rect, followed, follow) {
                 // drawn where it was: the next frame shows it centered
                 ui.ctx().request_repaint();
             }
@@ -242,47 +321,85 @@ impl MapPanel {
         if let Some(attribution) = attribution {
             credit(ui, rect, &attribution);
         }
-        seek
+        self.legend = None;
+        if several {
+            let mut folded = self.folded.unwrap_or(view.alone);
+            let was = folded;
+            let legend = legend::show(ui, rect, &legend_rows(view), &mut folded);
+            if folded != was {
+                self.folded = Some(folded);
+            }
+            self.legend = Some(legend.rect);
+            asked = legend.asked.map(Asked::Compare).or(asked);
+        }
+        asked
     }
 
-    /// The line above the map, what each track came from and the Fit
-    /// button, and the bounds that take in the tracks; or, with none to
-    /// draw, the reason why, and None. `letter` is B's, while it is open.
-    fn header(
-        &mut self,
-        ui: &mut egui::Ui,
-        track: &Track,
-        track_b: Option<&Track>,
-        letter: Option<Letter>,
-    ) -> Option<Bounds> {
-        let Some(bounds) = union(track.bounds(), track_b.and_then(Track::bounds)) else {
-            let text = if letter.is_some() {
-                "No position in either log: no POS records, and no GPS records with a fix."
-            } else {
-                "No position in this log: no POS records, and no GPS records with a fix."
+    /// Fit the view to `bounds` in a map of `size`, if that is asked for.
+    fn fit_to(&mut self, bounds: Bounds, size: egui::Vec2) {
+        let center = center(bounds);
+        let fits = match std::mem::replace(&mut self.fit, Fit::No) {
+            Fit::No => false,
+            Fit::IfUnmoved => self
+                .fitted
+                .is_some_and(|fitted| same_view(fitted, self.view(center))),
+            Fit::Always => true,
+        };
+        if fits {
+            self.memory.center_at(center);
+            // fit_zoom stays within the levels MapMemory accepts, so this
+            // cannot fail
+            let _ = self.memory.set_zoom(fit_zoom(bounds, size));
+            let view = self.view(center);
+            self.fitted = Some(view);
+            // the app's move, not the hand's
+            self.followed = self.followed.map(|_| view);
+        }
+    }
+
+    /// The line above the map, what each track came from, or how many there
+    /// are with three or more logs, and the Fit button; and the bounds that
+    /// take in the tracks. With none to draw, the reason why, and None.
+    fn header(&mut self, ui: &mut egui::Ui, logs: &[OnMap<'_>]) -> Option<Bounds> {
+        let bounds = logs
+            .iter()
+            .filter_map(|on| on.log.track.bounds())
+            .reduce(union);
+        let Some(bounds) = bounds else {
+            let which = match logs.len() {
+                0 | 1 => "this log",
+                2 => "either log",
+                _ => "any of the logs",
             };
             ui.centered_and_justified(|ui| {
-                ui.weak(text);
+                ui.weak(format!(
+                    "No position in {which}: no POS records, and no GPS records with a fix."
+                ));
             });
             return None;
         };
+        let tracks = logs.iter().filter(|on| !on.log.track.is_empty());
         ui.horizontal_wrapped(|ui| {
-            if !track.is_empty() {
-                ui.weak(format!(
-                    "Track from {} ({} points)",
-                    track.source,
-                    track.len()
-                ));
-            }
-            if let Some((letter, t)) = letter.zip(track_b) {
-                ui.weak(format!("{letter} from {} ({} points)", t.source, t.len()));
+            if logs.len() > 2 {
+                let count = tracks.count();
+                let s = if count == 1 { "" } else { "s" };
+                ui.weak(format!("{count} track{s}"));
+            } else {
+                for on in tracks {
+                    let from = source(&on.log.track);
+                    ui.weak(if on.letter == Letter::A {
+                        format!("Track {from}")
+                    } else {
+                        format!("{} {from}", on.letter)
+                    });
+                }
             }
             if ui
                 .small_button("Fit")
                 .on_hover_text("Show the whole of the tracks")
                 .clicked()
             {
-                self.fit_pending = true;
+                self.fit = Fit::Always;
             }
         });
         Some(bounds)
@@ -297,12 +414,12 @@ impl MapPanel {
     /// [`FOLLOW_REACH`] of the view in `rect` from the middle, keeping the
     /// zoom. A view that moved since Follow last left it was moved by
     /// hand, and turns `follow` off instead. `marker` is where the marker
-    /// is, on the map and on screen. Whether the map moved.
+    /// is on the map. Whether the map moved.
     fn follow(
         &mut self,
         center: Position,
         rect: Rect,
-        marker: Option<(Position, Pos2)>,
+        marker: Option<Position>,
         follow: &mut bool,
     ) -> bool {
         if self
@@ -314,12 +431,25 @@ impl MapPanel {
             return false;
         }
         let reach = rect.shrink2(rect.size() * (0.5 - FOLLOW_REACH));
-        let away = marker.filter(|(_, at)| !reach.contains(*at));
-        if let Some((position, _)) = away {
+        let projector = Projector::new(rect, &MercatorProjection, &self.memory, center);
+        let away = marker.filter(|&at| !reach.contains(projector.project(at).to_pos2()));
+        if let Some(position) = away {
             self.memory.center_at(position);
         }
         self.followed = Some(self.view(center));
         away.is_some()
+    }
+
+    /// Where the view's middle is, once the map has been drawn; for tests.
+    #[cfg(test)]
+    pub(crate) fn middle(&self) -> Option<Position> {
+        self.memory.detached()
+    }
+
+    /// Move the view, as a drag by hand does; for tests.
+    #[cfg(test)]
+    pub(crate) fn move_to(&mut self, middle: Position) {
+        self.memory.center_at(middle);
     }
 
     /// How many tiles are downloading, or None with tiles off; for tests.
@@ -342,6 +472,38 @@ impl MapPanel {
             _ => {}
         }
     }
+}
+
+/// What `track` was read from, and how long it is.
+fn source(track: &Track) -> String {
+    format!("from {} ({} points)", track.source, track.len())
+}
+
+/// The legend's row for each log of `view`.
+fn legend_rows<'a>(view: &OnView<'a>) -> Vec<legend::Row<'a>> {
+    view.logs
+        .iter()
+        .map(|on| {
+            let track = &on.log.track;
+            let file = on
+                .path
+                .map_or_else(|| on.name.to_string(), |path| path.display().to_string());
+            let from = if track.is_empty() {
+                "No POS records, and no GPS records with a fix".to_string()
+            } else {
+                format!("Track {}", source(track))
+            };
+            legend::Row {
+                log: on.log.id,
+                letter: on.letter,
+                vehicle: on.log.sysid(),
+                name: on.name,
+                track: !track.is_empty(),
+                compared: view.compared == Some(on.log.id),
+                about: format!("{file}\n{from}"),
+            }
+        })
+        .collect()
 }
 
 /// OpenStreetMap's tile usage policy asks for an identifying user agent
@@ -390,23 +552,14 @@ fn center(bounds: Bounds) -> Position {
     )
 }
 
-/// The bounds that take in both, or either alone.
-fn union(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(Bounds {
-            south: a.south.min(b.south),
-            west: a.west.min(b.west),
-            north: a.north.max(b.north),
-            east: a.east.max(b.east),
-        }),
-        (one, other) => one.or(other),
+/// The bounds that take in both.
+fn union(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        south: a.south.min(b.south),
+        west: a.west.min(b.west),
+        north: a.north.max(b.north),
+        east: a.east.max(b.east),
     }
-}
-
-/// The point of `track` nearest `time`, when `time` lies within the
-/// track's times.
-fn within(track: &Track, time: f64) -> Option<usize> {
-    nearest_within(&track.times, time)
 }
 
 /// The zoom level that fits `bounds` into a view of `size` points with a
@@ -429,32 +582,6 @@ fn fit_zoom(bounds: Bounds, size: egui::Vec2) -> f64 {
         .clamp(2.0, 18.0)
 }
 
-/// `track`'s points on screen for the view `(zoom, center, rect)`,
-/// reprojected only when the view or the log, `log`, has changed since
-/// the last frame.
-fn project<'a>(
-    cache: &'a mut Option<ProjectedTrack>,
-    (zoom, center, rect): (f64, Position, Rect),
-    log: u64,
-    track: &Track,
-    projector: &Projector,
-) -> &'a [(usize, Pos2)] {
-    let stale = cache.as_ref().is_none_or(|c| {
-        c.log != log || c.zoom.to_bits() != zoom.to_bits() || c.center != center || c.rect != rect
-    });
-    if stale {
-        *cache = None;
-    }
-    let held = cache.get_or_insert_with(|| ProjectedTrack {
-        log,
-        zoom,
-        center,
-        rect,
-        points: thin(track, |i| screen(projector, track, i)),
-    });
-    &held.points
-}
-
 /// Track point `i` on the map.
 fn position(track: &Track, i: usize) -> Position {
     lat_lon(track.lats[i], track.lons[i])
@@ -465,75 +592,192 @@ fn screen(projector: &Projector, track: &Track, i: usize) -> Pos2 {
     projector.project(position(track, i)).to_pos2()
 }
 
-/// The track point the cursor is at, and the vehicle's heading there.
-#[derive(Debug, Clone, Copy)]
+/// Where a log's vehicle is at the cursor, and how that is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Marker {
+    /// The point of its track.
     index: usize,
-    /// Degrees clockwise from north.
-    heading: Option<f64>,
+    look: Look,
 }
 
-/// A track as a line through `points` in `color`, with its start and end
-/// marked when `ends`.
-fn draw_line(painter: &Painter, points: &[(usize, Pos2)], color: Color32, ends: bool) {
-    painter.add(egui::Shape::line(
-        points.iter().map(|&(_, p)| p).collect(),
-        Stroke::new(2.5, color),
-    ));
-    if ends && let (Some(&(_, first)), Some(&(_, last))) = (points.first(), points.last()) {
+/// How a marker is drawn.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Look {
+    /// An arrow along the heading, in degrees clockwise from north; a ring
+    /// in a log that gives none there.
+    Arrow(Option<f64>),
+    /// A ring, tinted.
+    Ring,
+    /// A ring with nothing in it: the vehicle waits there for its log to
+    /// begin, or was there when it ended.
+    Hollow,
+}
+
+impl Marker {
+    fn of_a(log: &LoadedLog, time: f64) -> Option<Marker> {
+        Some(Marker {
+            index: log.track.nearest(time)?,
+            look: Look::Arrow(log.heading_at(time)),
+        })
+    }
+
+    /// The marker of the log compared with A alone, only where its track
+    /// reaches, at `time` on its own clock.
+    fn of_pair(log: &LoadedLog, time: f64) -> Option<Marker> {
+        Some(Marker {
+            index: nearest_within(&log.track.times, time)?,
+            look: Look::Ring,
+        })
+    }
+
+    /// The marker of one of several logs beside A, at `time` on its own
+    /// clock.
+    fn among_several(log: &LoadedLog, time: f64) -> Option<Marker> {
+        let covered = log.time_range().is_some_and(|range| range.contains(&time));
+        Some(Marker {
+            index: log.track.nearest(time)?,
+            look: if covered {
+                Look::Arrow(log.heading_at(time))
+            } else {
+                Look::Hollow
+            },
+        })
+    }
+}
+
+/// A's track and, under it, that of the log compared with it, if any.
+fn draw_pair(painter: &Painter, projector: &Projector, tracks: &[(&Shown<'_>, &OnScreen)]) {
+    for (shown, drawn) in tracks.iter().rev() {
+        draw_line(painter, shown, drawn);
+        if let Some(marker) = shown.marker {
+            let at = screen(projector, shown.track(), marker.index);
+            let color = if shown.on.letter == Letter::A {
+                Color32::WHITE
+            } else {
+                shown.color
+            };
+            draw_marker(painter, at, marker.look, color, Stroke::NONE);
+        }
+    }
+}
+
+/// The tracks of three or more logs, the first of them on top, and their
+/// markers over them all, each with its letter.
+fn draw_several(painter: &Painter, projector: &Projector, tracks: &[(&Shown<'_>, &OnScreen)]) {
+    for (shown, drawn) in tracks.iter().rev() {
+        draw_line(painter, shown, drawn);
+    }
+    for (shown, _) in tracks.iter().rev() {
+        let Some(marker) = shown.marker else {
+            continue;
+        };
+        let at = screen(projector, shown.track(), marker.index);
+        if shown.on.letter == Letter::A {
+            draw_marker(painter, at, marker.look, Color32::WHITE, Stroke::NONE);
+        } else {
+            draw_marker(painter, at, marker.look, shown.color, EDGE);
+        }
+        // to its left where the map ends on its right
+        let right = at.x + 1.5 * LETTER_ASIDE < painter.clip_rect().right();
+        let aside = if right { LETTER_ASIDE } else { -LETTER_ASIDE };
+        legend::chip(painter, at + egui::vec2(aside, 0.0), shown.on.letter);
+    }
+}
+
+/// A track's line, and for A's its start and end.
+fn draw_line(painter: &Painter, shown: &Shown<'_>, drawn: &OnScreen) {
+    for line in &drawn.lines {
+        painter.add(egui::Shape::line(
+            line.clone(),
+            Stroke::new(shown.width, shown.color),
+        ));
+    }
+    if shown.on.letter == Letter::A
+        && let Some([first, last]) = drawn.ends
+    {
         painter.circle_filled(first, 4.0, Color32::from_rgb(70, 200, 90));
         painter.circle_filled(last, 4.0, Color32::from_rgb(235, 70, 70));
     }
 }
 
-/// The marker at `at`: an arrow along `heading`, or a white ring without
-/// one.
-fn draw_marker(painter: &Painter, at: Pos2, heading: Option<f64>) {
-    let Some(heading) = heading else {
-        ring(painter, at, Color32::WHITE);
-        return;
+/// The marker at `at` in `color`, with `edge` between it and its halo.
+fn draw_marker(painter: &Painter, at: Pos2, look: Look, color: Color32, edge: Stroke) {
+    let heading = match look {
+        Look::Arrow(Some(heading)) => heading,
+        Look::Arrow(None) | Look::Ring => return ring(painter, at, color, 0.25, edge),
+        Look::Hollow => return ring(painter, at, color, 0.0, edge),
     };
     // the notch makes it concave: a halo around the outline, and the two
     // halves filled
     let [tip, left, notch, right] = arrow(at, heading);
-    painter.add(egui::Shape::closed_line(
-        vec![tip, left, notch, right],
-        HALO,
-    ));
+    for around in around(edge) {
+        painter.add(egui::Shape::closed_line(
+            vec![tip, left, notch, right],
+            around,
+        ));
+    }
     for half in [[tip, left, notch], [tip, notch, right]] {
         painter.add(egui::Shape::convex_polygon(
             half.to_vec(),
-            Color32::WHITE,
+            color,
             Stroke::NONE,
         ));
     }
 }
 
-/// A ring at `at` in `color`, over a halo.
-fn ring(painter: &Painter, at: Pos2, color: Color32) {
-    painter.circle_stroke(at, 6.0, HALO);
-    painter.circle(at, 6.0, color.gamma_multiply(0.25), Stroke::new(2.0, color));
+/// What is drawn around a marker, from the outside in: its halo, wider
+/// where `edge` comes over it, and that.
+fn around(edge: Stroke) -> [Stroke; 2] {
+    let halo = Stroke::new(HALO.width + edge.width / 2.0, HALO.color);
+    [halo, edge]
 }
 
-/// The point under the pointer, of the first of `tracks` with one within
-/// reach, marked and labeled with its time on its own log's clock and its
-/// altitude, a point of B's named by its letter. Returns whose it is and
-/// its time, on its log's clock, when it is clicked.
+/// A ring at `at` in `color`, over a halo and `edge`, its inside tinted by
+/// `tint`.
+fn ring(painter: &Painter, at: Pos2, color: Color32, tint: f32, edge: Stroke) {
+    for around in around(edge) {
+        painter.circle_stroke(at, 6.0, around);
+    }
+    painter.circle(at, 6.0, color.gamma_multiply(tint), Stroke::new(2.0, color));
+}
+
+/// The track the pointer at `to` is on, if any, and its point nearest. Of
+/// `tracks` the one whose line passes nearest is meant, and where others
+/// pass as good as at the same place, the first of them, in their order.
+/// None where it has no point within reach, as between two far apart, even
+/// if a track farther off has one.
+fn pointed_at<'a, 'b>(
+    tracks: &[(&'a Shown<'b>, &OnScreen)],
+    to: Pos2,
+) -> Option<(&'a Shown<'b>, usize, Pos2)> {
+    let passing: Vec<_> = tracks
+        .iter()
+        .filter_map(|(shown, drawn)| Some((*shown, *drawn, drawn.passes(to)?)))
+        .collect();
+    let nearest = passing
+        .iter()
+        .map(|&(.., passes)| passes)
+        .min_by(|a, b| a.distance_sq(to).total_cmp(&b.distance_sq(to)))?;
+    passing
+        .into_iter()
+        .filter(|(.., passes)| passes.distance(nearest) <= TOGETHER)
+        .find_map(|(shown, drawn, _)| {
+            let (i, at) = drawn.nearest(to)?;
+            (at.distance(to) <= HIT_DISTANCE).then_some((shown, i, at))
+        })
+}
+
+/// The point under the pointer, marked and labeled with its time on its own
+/// log's clock and its altitude, one of a log beside A named by its letter.
+/// Returns whose it is and its time, on its log's clock, when it is
+/// clicked.
 fn hover(
     ui: &egui::Ui,
     response: &egui::Response,
     painter: &Painter,
-    tracks: &[(Shown<'_>, &[(usize, Pos2)])],
-) -> Option<(Slot, f64)> {
-    let hovered = response.hover_pos()?;
-    let (shown, i, at) = tracks.iter().find_map(|(shown, points)| {
-        points
-            .iter()
-            .map(|&(i, p)| (i, p, p.distance(hovered)))
-            .min_by(|a, b| a.2.total_cmp(&b.2))
-            .filter(|hit| hit.2 <= HIT_DISTANCE)
-            .map(|(i, p, _)| (*shown, i, p))
-    })?;
+    tracks: &[(&Shown<'_>, &OnScreen)],
+) -> Option<(LogId, f64)> {
+    let (shown, i, at) = pointed_at(tracks, response.hover_pos()?)?;
     let track = shown.track();
     painter.circle_stroke(at, 5.0, HALO);
     painter.circle_stroke(at, 5.0, Stroke::new(1.5, Color32::WHITE));
@@ -547,17 +791,15 @@ fn hover(
         ui.visuals().window_fill.gamma_multiply(0.9),
     );
     painter.galley(pos, galley, ui.visuals().text_color());
-    response
-        .clicked()
-        .then(|| (shown.letter.slot(), track.times[i]))
+    response.clicked().then(|| (shown.id(), track.times[i]))
 }
 
 /// What a hovered point of `shown`'s track says: its time on its own
-/// log's clock and its altitude, a point of B's named by its letter.
-fn point_label(shown: Shown<'_>, i: usize) -> String {
+/// log's clock and its altitude, one of a log beside A named by its letter.
+fn point_label(shown: &Shown<'_>, i: usize) -> String {
     let track = shown.track();
     let time = timefmt::stamp(shown.clock, track.times[i]);
-    let whose = shown.letter.prefix();
+    let whose = shown.on.letter.prefix();
     match track.alts[i] {
         alt if alt.is_finite() => format!("{whose}{time}, {alt:.1} m"),
         _ => format!("{whose}{time}"),
@@ -590,30 +832,13 @@ fn arrow(at: Pos2, heading: f64) -> [Pos2; 4] {
     ]
 }
 
-/// The track's points on screen, with their indices, consecutive points
-/// closer than a pixel dropped so a long track costs what it shows; the
-/// last point is always kept.
-fn thin(track: &Track, screen: impl Fn(usize) -> Pos2) -> Vec<(usize, Pos2)> {
-    let mut out = Vec::new();
-    let mut last: Option<Pos2> = None;
-    for i in 0..track.len() {
-        let p = screen(i);
-        let apart = last.is_none_or(|l| l.distance_sq(p) >= 1.0);
-        if apart || i + 1 == track.len() {
-            out.push((i, p));
-            last = Some(p);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui_kittest::kittest::Queryable as _;
 
     #[test]
-    fn the_view_fits_the_track_and_thins_it_to_pixels() {
+    fn the_view_fits_the_track() {
         let size = egui::vec2(800.0, 600.0);
         let point = Bounds {
             south: 47.0,
@@ -653,23 +878,6 @@ mod tests {
 
         let c = center(field);
         assert!((c.y() - 47.0025).abs() < 1e-9 && (c.x() - 8.0035).abs() < 1e-9);
-
-        let track = Track {
-            times: (0..100).map(f64::from).collect(),
-            lats: vec![0.0; 100],
-            lons: vec![0.0; 100],
-            alts: vec![0.0; 100],
-            source: "POS",
-            bounds: None,
-        };
-        // ten points to a pixel: one of each ten is kept, and the last
-        let thinned = thin(&track, |i| Pos2::new(i as f32 * 0.1, 0.0));
-        assert_eq!(thinned.len(), 11);
-        assert_eq!(thinned[0].0, 0);
-        assert_eq!(thinned[1].0, 10);
-        assert_eq!(thinned[10].0, 99);
-        let spread = thin(&track, |i| Pos2::new(i as f32 * 5.0, 0.0));
-        assert_eq!(spread.len(), 100);
     }
 
     #[test]
@@ -686,11 +894,120 @@ mod tests {
         assert!(tip.x < at.x && tip.y > at.y, "south-west: {tip:?}");
     }
 
-    /// The map panel with what it is given each frame.
+    /// The map with the logs open on it, and what it answered.
     struct Bench {
         map: MapPanel,
+        /// A first, each with its offset.
+        logs: Vec<(LoadedLog, f64)>,
+        /// The place of the one compared, B's being 1.
+        compared: usize,
         cursor: Option<f64>,
         follow: bool,
+        alone: bool,
+        asked: Option<Asked>,
+    }
+
+    impl Bench {
+        fn new(logs: Vec<(LoadedLog, f64)>) -> Self {
+            Self {
+                map: MapPanel::default(),
+                logs,
+                compared: 1,
+                cursor: None,
+                follow: false,
+                alone: false,
+                asked: None,
+            }
+        }
+
+        fn id(&self, place: usize) -> LogId {
+            self.logs[place].0.id
+        }
+    }
+
+    fn letter(place: usize) -> Letter {
+        place.checked_sub(1).map_or(Letter::A, Letter::of_other)
+    }
+
+    fn on_map(logs: &[(LoadedLog, f64)]) -> Vec<OnMap<'_>> {
+        logs.iter()
+            .enumerate()
+            .map(|(place, (log, offset))| OnMap {
+                log,
+                offset: *offset,
+                letter: letter(place),
+                name: &log.name,
+                path: None,
+            })
+            .collect()
+    }
+
+    /// `logs` as the map is given them, with the one at `compared`.
+    fn on_view<'a>(logs: &'a [OnMap<'a>], compared: usize, cursor: Option<f64>) -> OnView<'a> {
+        OnView {
+            logs,
+            compared: logs.get(compared).map(|on| on.log.id),
+            cursor,
+            axis: TimeAxis::Boot,
+            online: false,
+            alone: false,
+        }
+    }
+
+    type OnBench = egui_kittest::Harness<'static, Bench>;
+
+    fn harness(bench: Bench) -> OnBench {
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(600.0, 400.0))
+            .build_ui_state(
+                |ui, bench: &mut Bench| {
+                    let logs = on_map(&bench.logs);
+                    let view = OnView {
+                        alone: bench.alone,
+                        ..on_view(&logs, bench.compared, bench.cursor)
+                    };
+                    let asked = bench.map.show(ui, &view, &mut bench.follow);
+                    if asked.is_some() {
+                        bench.asked = asked;
+                    }
+                },
+                bench,
+            );
+        harness.run();
+        harness
+    }
+
+    /// Where point `i` of the track at `place` was last drawn.
+    fn drawn_at(harness: &OnBench, place: usize, i: usize) -> Pos2 {
+        let bench = harness.state();
+        let drawn = bench.map.tracks.of(bench.id(place));
+        drawn
+            .expect("the track has been drawn")
+            .points()
+            .find(|&(index, _)| index == i)
+            .expect("the point is among those kept")
+            .1
+    }
+
+    /// Press and let go at `at`.
+    fn click_at(harness: &mut OnBench, at: Pos2) {
+        harness.hover_at(at);
+        harness.run();
+        for pressed in [true, false] {
+            harness.event(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        harness.run();
+    }
+
+    /// Press and let go on track point `i` of the log at `place`.
+    fn click_point(harness: &mut OnBench, place: usize, i: usize) {
+        let at = drawn_at(harness, place, i);
+        click_at(harness, at);
     }
 
     #[test]
@@ -699,35 +1016,17 @@ mod tests {
             dflog::Log::from_bytes(&crate::model::testlog::bytes()),
             "test.bin".into(),
         );
-        let track = &log.track;
+        let track = log.track.clone();
         let point = |i: usize| lat_lon(track.lats[i], track.lons[i]);
-        let at = |harness: &egui_kittest::Harness<'_, Bench>, i: usize| {
+        let at = |harness: &OnBench, i: usize| {
             let map = &harness.state().map;
             let center = map.memory.detached().expect("the map has been placed");
             same_view((map.memory.zoom(), center), (map.memory.zoom(), point(i)))
         };
-        let bench = Bench {
-            map: MapPanel::default(),
-            cursor: None,
+        let mut harness = harness(Bench {
             follow: true,
-        };
-        let mut harness = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(600.0, 400.0))
-            .build_ui_state(
-                |ui, bench: &mut Bench| {
-                    bench.map.show(
-                        ui,
-                        &log,
-                        None,
-                        bench.cursor,
-                        TimeAxis::Boot,
-                        false,
-                        &mut bench.follow,
-                    );
-                },
-                bench,
-            );
-        harness.run();
+            ..Bench::new(vec![(log, 0.0)])
+        });
         // the whole track fitted in view, its ends inside Follow's reach:
         // the cursor on either end moves nothing
         let fitted = harness.state().map.memory.detached();
@@ -769,7 +1068,7 @@ mod tests {
         // and Fit, the app's own move, leaves it on
         harness.state_mut().follow = true;
         harness.run();
-        harness.state_mut().map.fit_pending = true;
+        harness.state_mut().map.refit(Fit::Always);
         harness.run();
         assert!(harness.state().follow);
     }
@@ -777,33 +1076,8 @@ mod tests {
     /// A log whose track is `POS` points at `(seconds, latitude,
     /// longitude)`.
     fn track_log(points: &[(f64, f64, f64)]) -> LoadedLog {
-        use dflog::access::Value;
-        let mut w = dflog::write::LogWriter::new();
-        w.define(
-            9,
-            "POS",
-            "QLLfff",
-            &["TimeUS", "Lat", "Lng", "Alt", "RelHomeAlt", "RelOriginAlt"],
-        )
-        .unwrap();
-        w.define(2, "EV", "QB", &["TimeUS", "Id"]).unwrap();
-        w.record("EV", &[Value::U64(500_000), Value::U64(25)])
-            .unwrap();
-        for &(t, lat, lon) in points {
-            w.record(
-                "POS",
-                &[
-                    Value::U64((t * 1e6).round() as u64),
-                    Value::F64(lat),
-                    Value::F64(lon),
-                    Value::F64(500.0),
-                    Value::F64(10.0),
-                    Value::F64(10.0),
-                ],
-            )
-            .unwrap();
-        }
-        LoadedLog::build(dflog::Log::from_bytes(&w.into_bytes()), "t.bin".into())
+        let bytes = crate::model::testlog::track_bytes(points);
+        LoadedLog::build(dflog::Log::from_bytes(&bytes), "t.bin".into())
     }
 
     /// A's three points going north-east from 47 N 8 E, a second apart
@@ -822,87 +1096,26 @@ mod tests {
         ])
     }
 
-    /// The map with a pair on it, and what it answered.
-    struct Pair {
-        map: MapPanel,
-        a: LoadedLog,
-        b: Option<(LoadedLog, f64)>,
-        letter: Letter,
-        cursor: Option<f64>,
-        follow: bool,
-        seek: Option<(Slot, f64)>,
+    /// C's three points 0.01 degrees south of A's, from 20 s.
+    fn c_log() -> LoadedLog {
+        track_log(&[
+            (20.0, 46.99, 8.0),
+            (21.0, 46.991, 8.001),
+            (22.0, 46.992, 8.002),
+        ])
     }
 
-    fn pair_harness(pair: Pair) -> egui_kittest::Harness<'static, Pair> {
-        let mut harness = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(600.0, 400.0))
-            .build_ui_state(
-                |ui, pair: &mut Pair| {
-                    let b = pair.b.as_ref().map(|(log, offset)| Compared {
-                        log,
-                        offset: *offset,
-                        letter: pair.letter,
-                    });
-                    let seek = pair.map.show(
-                        ui,
-                        &pair.a,
-                        b,
-                        pair.cursor,
-                        TimeAxis::Boot,
-                        false,
-                        &mut pair.follow,
-                    );
-                    if seek.is_some() {
-                        pair.seek = seek;
-                    }
-                },
-                pair,
-            );
-        harness.run();
-        harness
+    fn pair() -> Bench {
+        Bench::new(vec![(a_log(), 0.0), (b_log(), -8.0)])
     }
 
-    /// Press and let go on track point `i` of the kept points, A's or
-    /// B's, as it was last drawn.
-    fn click_point(harness: &mut egui_kittest::Harness<'_, Pair>, slot: Slot, i: usize) {
-        let map = &harness.state().map;
-        let kept = match slot {
-            Slot::A => &map.projected,
-            Slot::Other => &map.projected_b,
-        };
-        let at = kept
-            .as_ref()
-            .expect("the track has been drawn")
-            .points
-            .iter()
-            .find(|&&(index, _)| index == i)
-            .expect("the point is among those kept")
-            .1;
-        harness.hover_at(at);
-        harness.run();
-        for pressed in [true, false] {
-            harness.event(egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            });
-        }
-        harness.run();
+    fn three() -> Bench {
+        Bench::new(vec![(a_log(), 0.0), (b_log(), -8.0), (c_log(), -19.0)])
     }
 
     #[test]
     fn two_tracks_share_the_view_and_either_draws_alone() {
-        let pair = Pair {
-            map: MapPanel::default(),
-            a: a_log(),
-            b: Some((b_log(), -8.0)),
-            letter: Letter::B,
-            cursor: None,
-            follow: false,
-            seek: None,
-        };
-        let mut harness = pair_harness(pair);
+        let mut harness = harness(pair());
         harness.get_by_label("Track from POS (3 points)");
         harness.get_by_label("B from POS (3 points)");
         // Fit, and the first view, take in both
@@ -913,9 +1126,11 @@ mod tests {
             zoom < fit_zoom(a_log().track.bounds().unwrap(), egui::vec2(600.0, 380.0)),
             "{zoom}"
         );
+        // no legend for a pair
+        assert!(harness.query_by_label("Fold the legend").is_none());
 
         // B's alone, where A has no track
-        harness.state_mut().a = track_log(&[]);
+        harness.state_mut().logs[0].0 = track_log(&[]);
         harness.state_mut().map.reload();
         harness.run();
         assert!(
@@ -925,60 +1140,340 @@ mod tests {
         );
         harness.get_by_label("B from POS (3 points)");
         // and neither
-        harness.state_mut().b = Some((track_log(&[]), 0.0));
+        harness.state_mut().logs[1].0 = track_log(&[]);
         harness.run();
         harness.get_by_label_contains("No position in either log");
-        // by the letter it goes by
-        harness.state_mut().b = Some((b_log(), -8.0));
-        harness.state_mut().letter = Letter::of_other(1);
+        harness.state_mut().logs.push((track_log(&[]), 0.0));
         harness.run();
-        harness.get_by_label("C from POS (3 points)");
-        harness.state_mut().b = None;
+        harness.get_by_label_contains("No position in any of the logs");
+        harness.state_mut().logs.truncate(1);
         harness.run();
         harness.get_by_label_contains("No position in this log");
     }
 
     #[test]
-    fn a_click_on_either_track_seeks_by_its_own_clock_and_a_first() {
-        let pair = Pair {
-            map: MapPanel::default(),
-            a: a_log(),
-            b: Some((b_log(), -8.0)),
-            letter: Letter::B,
-            cursor: None,
-            follow: false,
-            seek: None,
-        };
-        let mut harness = pair_harness(pair);
+    fn a_click_on_a_track_seeks_by_its_own_clock_and_a_first_where_two_meet() {
+        let mut harness = harness(pair());
+        let id = |harness: &OnBench, place: usize| harness.state().id(place);
         // a point of B's alone: its time on B's clock, B's
-        click_point(&mut harness, Slot::Other, 2);
-        assert_eq!(harness.state().seek, Some((Slot::Other, 12.0)));
+        click_point(&mut harness, 1, 2);
+        let b = id(&harness, 1);
+        assert_eq!(harness.state().asked, Some(Asked::Seek(b, 12.0)));
         // A's last point, where B's first lies too: A's comes first
-        click_point(&mut harness, Slot::A, 2);
-        assert_eq!(harness.state().seek, Some((Slot::A, 3.0)));
+        click_point(&mut harness, 0, 2);
+        let a = id(&harness, 0);
+        assert_eq!(harness.state().asked, Some(Asked::Seek(a, 3.0)));
 
         // a second B inside A's bounds, under the same view: its points
-        // are projected afresh and a click reads its own times
+        // are placed afresh and a click reads its own times
         let other = track_log(&[(20.0, 47.0005, 8.0015), (21.0, 47.0015, 8.0005)]);
-        let id = other.id;
-        harness.state_mut().b = Some((other, 0.0));
+        harness.state_mut().logs[1] = (other, 0.0);
         harness.run();
-        assert_eq!(harness.state().map.projected_b.as_ref().unwrap().log, id);
-        click_point(&mut harness, Slot::Other, 1);
-        assert_eq!(harness.state().seek, Some((Slot::Other, 21.0)));
+        click_point(&mut harness, 1, 1);
+        let b = id(&harness, 1);
+        assert_eq!(harness.state().asked, Some(Asked::Seek(b, 21.0)));
+
+        // and with a third log, C's on C's
+        harness.state_mut().logs.push((c_log(), -19.0));
+        harness.state_mut().map.reload();
+        harness.run();
+        click_point(&mut harness, 2, 1);
+        let c = id(&harness, 2);
+        assert_eq!(harness.state().asked, Some(Asked::Seek(c, 21.0)));
+    }
+
+    #[test]
+    fn of_two_tracks_side_by_side_the_nearer_is_meant() {
+        // strips of 60 points a meter or two apart, going north; D lies
+        // so close to C that the pointer cannot tell them apart
+        let strip = |lon: f64, from: f64| {
+            let points: Vec<(f64, f64, f64)> = (0..60)
+                .map(|i| (from + f64::from(i), 47.0 + f64::from(i) * 2e-5, lon))
+                .collect();
+            (track_log(&points), 0.0)
+        };
+        let mut harness = harness(Bench::new(vec![
+            strip(8.0, 100.0),
+            strip(8.000_03, 200.0),
+            strip(8.000_06, 300.0),
+            strip(8.000_068, 400.0),
+        ]));
+        let at = |harness: &OnBench, place: usize| drawn_at(harness, place, 30);
+        let apart = at(&harness, 1).x - at(&harness, 0).x;
+        assert!((TOGETHER..HIT_DISTANCE / 2.0).contains(&apart), "{apart}");
+        let meant = |harness: &mut OnBench, at: Pos2| {
+            click_at(harness, at);
+            let Some(Asked::Seek(id, _)) = harness.state_mut().asked.take() else {
+                panic!("no seek at {at:?}");
+            };
+            (0..4).find(|&place| harness.state().id(place) == id)
+        };
+        for place in [0, 1, 2] {
+            let near = at(&harness, place) + egui::vec2(apart * 0.2, 0.0);
+            assert_eq!(meant(&mut harness, near), Some(place));
+        }
+        // where two lie together, the one compared comes first
+        harness.state_mut().compared = 3;
+        harness.run();
+        let there = at(&harness, 2);
+        let between = at(&harness, 3).x - there.x;
+        assert!((0.5..TOGETHER).contains(&between), "{between}");
+        assert_eq!(meant(&mut harness, there), Some(3));
+    }
+
+    #[test]
+    fn between_two_points_of_a_track_its_neighbor_is_not_meant() {
+        // A's two points are far apart, and C's first is beside the middle
+        // of A's line, closer than either
+        let mut harness = harness(Bench::new(vec![
+            (track_log(&[(1.0, 47.0, 8.0), (2.0, 47.002, 8.0)]), 0.0),
+            (track_log(&[(1.0, 47.0, 8.002), (2.0, 47.002, 8.002)]), 0.0),
+            (
+                track_log(&[(1.0, 47.001, 8.000_05), (2.0, 47.001, 8.001)]),
+                0.0,
+            ),
+        ]));
+        let beside = drawn_at(&harness, 2, 0);
+        let on_a = Pos2::new(drawn_at(&harness, 0, 0).x, beside.y);
+        let apart = beside.x - on_a.x;
+        assert!((TOGETHER..HIT_DISTANCE).contains(&apart), "{apart}");
+        click_at(&mut harness, on_a);
+        assert_eq!(harness.state().asked, None);
+        // on C's own point it is
+        click_at(&mut harness, beside);
+        let c = harness.state().id(2);
+        assert_eq!(harness.state().asked, Some(Asked::Seek(c, 1.0)));
+        // and on A's, A
+        click_point(&mut harness, 0, 1);
+        let a = harness.state().id(0);
+        assert_eq!(harness.state().asked, Some(Asked::Seek(a, 2.0)));
+    }
+
+    #[test]
+    fn a_vehicle_outside_its_logs_time_waits_at_the_end_of_its_track() {
+        // the log starts at 0.5 s, before its track does
+        let log = a_log();
+        let look = |time: f64| Marker::among_several(&log, time).unwrap();
+        assert_eq!((look(0.2).index, look(0.2).look), (0, Look::Hollow));
+        assert_eq!(look(0.6).index, 0);
+        assert!(matches!(look(0.6).look, Look::Arrow(Some(_))));
+        assert_eq!(look(2.1).index, 1);
+        assert!(matches!(look(2.1).look, Look::Arrow(Some(_))));
+        assert_eq!((look(3.5).index, look(3.5).look), (2, Look::Hollow));
+        assert_eq!(Marker::among_several(&track_log(&[]), 0.5), None);
+        // in a pair B's is a ring, and only where its track is
+        let ring = |time: f64| Marker::of_pair(&log, time);
+        assert_eq!(ring(0.6), None);
+        let there = Marker {
+            index: 1,
+            look: Look::Ring,
+        };
+        assert_eq!(ring(2.1), Some(there));
+        assert_eq!(ring(3.5), None);
+    }
+
+    #[test]
+    fn colors_are_each_logs_own_from_the_third_log_on() {
+        let bench = three();
+        let logs = on_map(&bench.logs);
+        // C compared: A first, then it, then the rest by letter
+        let view = on_view(&logs, 2, Some(2.0));
+        let shown = in_order(&view);
+        let letters: String = shown.iter().map(|s| s.on.letter.to_string()).collect();
+        assert_eq!(letters, "ACB");
+        assert_eq!(
+            shown.iter().map(|s| s.color).collect::<Vec<_>>(),
+            [0, 2, 1].map(|place| letter(place).color())
+        );
+        assert_eq!(
+            shown.iter().map(|s| s.width).collect::<Vec<_>>(),
+            [LINE, LINE, THIN_LINE]
+        );
+        // each at its own time: A's 2 s is C's 21 s
+        assert!(shown.iter().all(|s| s.marker.unwrap().index < 3));
+        assert_eq!(shown[1].marker.unwrap().index, 1);
+
+        // a pair, and A alone, look as they did: a lighter orange and a ring
+        let view = on_view(&logs[..2], 1, Some(3.0));
+        let shown = in_order(&view);
+        assert_eq!(shown[0].color, Letter::A.color());
+        assert!(matches!(shown[0].marker.unwrap().look, Look::Arrow(_)));
+        assert_eq!((shown[1].color, shown[1].width), (PAIR_COLOR, LINE));
+        assert_eq!(shown[1].marker.unwrap().look, Look::Ring);
+        let shown = in_order(&on_view(&logs[..1], 1, None));
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].marker, None);
+    }
+
+    /// The text on the map, painted rather than laid out in widgets.
+    fn painted(harness: &OnBench) -> Vec<String> {
+        harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn several_logs_are_named_in_a_legend_and_by_their_markers() {
+        let vehicle = LoadedLog::build(
+            dflog::Log::from_bytes(&crate::model::testlog::vehicle_bytes("MAV_SYSID", 4.0)),
+            "ground.bin".into(),
+        );
+        let mut bench = three();
+        bench.logs.push((vehicle, 0.0));
+        bench.cursor = Some(2.0);
+        let mut harness = harness(bench);
+        harness.get_by_label("3 tracks");
+        assert!(
+            harness
+                .query_by_label("Track from POS (3 points)")
+                .is_none()
+        );
+        harness.get_by_label("A t.bin");
+        harness.get_by_label("D ID 4 ground.bin no track");
+        // each letter in the legend and, with a track, at its marker
+        let count = |harness: &OnBench, letter: &str| {
+            painted(harness)
+                .iter()
+                .filter(|text| *text == letter)
+                .count()
+        };
+        for (letter, times) in [("A", 2), ("B", 2), ("C", 2), ("D", 1)] {
+            assert_eq!(count(&harness, letter), times, "{letter}");
+        }
+
+        // A's row asks for nothing, another's to compare it
+        harness.get_by_label("A t.bin").click();
+        harness.run();
+        assert_eq!(harness.state().asked, None);
+        harness.get_by_label("C t.bin").click();
+        harness.run();
+        let c = harness.state().id(2);
+        assert_eq!(harness.state().asked, Some(Asked::Compare(c)));
+
+        // folded, the letters stay and the names go
+        harness.get_by_label("Fold the legend").click();
+        harness.run();
+        assert!(harness.query_by_label("C t.bin").is_none());
+        assert_eq!(count(&harness, "D"), 1);
+        // and it stays so where the map has the window to itself, where it
+        // would start out so
+        harness.state_mut().alone = true;
+        harness.run();
+        harness.get_by_label("Open the legend").click();
+        harness.run();
+        harness.get_by_label("C t.bin");
+        harness.state_mut().map.folded = None;
+        harness.run();
+        assert!(harness.query_by_label("C t.bin").is_none());
+        harness.get_by_label("Open the legend");
+    }
+
+    #[test]
+    fn the_legend_keeps_to_its_half_of_the_map_and_its_wheel_and_drags_to_itself() {
+        let named = "a-log-with-a-name-as-long-as-some-ground-stations-make-them.bin";
+        let mut bench = three();
+        for place in 3..12 {
+            let mut log = c_log();
+            log.name = format!("{place}-{named}");
+            bench.logs.push((log, 0.0));
+        }
+        let mut harness = harness(bench);
+        harness.set_size(egui::vec2(436.0, 260.0));
+        harness.run();
+        harness.run();
+        let legend = harness.state().map.legend.expect("a legend");
+        assert!(legend.width() <= 420.0 / 2.0, "{legend:?}");
+        assert!(legend.bottom() < 260.0 - 24.0, "{legend:?}");
+        let view = |harness: &OnBench| {
+            let memory = &harness.state().map.memory;
+            (memory.zoom(), memory.detached().unwrap())
+        };
+        let wheel = |harness: &mut OnBench, modifiers: egui::Modifiers| {
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Wheel,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers,
+            });
+            // the wheel's scroll is spread over some frames
+            harness.run_steps(20);
+        };
+        let before = view(&harness);
+        let first = harness.get_by_label("B t.bin").rect();
+        // the wheel over it scrolls the rows and leaves the map
+        harness.hover_at(legend.center());
+        harness.run();
+        wheel(&mut harness, egui::Modifiers::NONE);
+        assert!(same_view(view(&harness), before));
+        let scrolled = first.top() - harness.get_by_label("B t.bin").rect().top();
+        assert!(scrolled > 20.0, "{scrolled}");
+        // as does the wheel with Ctrl, which zooms the map elsewhere
+        wheel(&mut harness, egui::Modifiers::CTRL);
+        assert!(same_view(view(&harness), before));
+        // and a drag from beside its button leaves it too
+        let from = Pos2::new(legend.left() + 8.0, legend.bottom() - 8.0);
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(from + egui::vec2(120.0, 0.0));
+        harness.run();
+        harness.drop_at(from + egui::vec2(120.0, 0.0));
+        harness.run();
+        assert!(same_view(view(&harness), before));
+        // elsewhere the wheel moves the map, and with Ctrl zooms it
+        harness.hover_at(Pos2::new(380.0, 150.0));
+        harness.run();
+        wheel(&mut harness, egui::Modifiers::NONE);
+        assert!(!same_view(view(&harness), before));
+        assert!((view(&harness).0 - before.0).abs() < 1e-9);
+        wheel(&mut harness, egui::Modifiers::CTRL);
+        assert!((view(&harness).0 - before.0).abs() > 0.01);
+        // a map with next to no room for it still draws, open and folded
+        for folded in [false, true] {
+            harness.state_mut().map.folded = Some(folded);
+            for size in [(60.0, 300.0), (24.0, 80.0), (400.0, 50.0), (18.0, 18.0)] {
+                harness.set_size(size.into());
+                harness.run_steps(3);
+            }
+        }
+    }
+
+    #[test]
+    fn a_fit_for_a_log_that_lands_later_leaves_a_view_that_was_moved() {
+        let mut harness = harness(pair());
+        let center = |harness: &OnBench| harness.state().map.memory.detached().unwrap();
+        let of_pair = center(&harness);
+        // C lands, with nobody having moved the map: it takes in C
+        harness.state_mut().logs.push((c_log(), 0.0));
+        harness.state_mut().map.refit(Fit::IfUnmoved);
+        harness.run();
+        let of_three = center(&harness);
+        assert!(of_three.y() < of_pair.y() - 0.001, "{of_three:?}");
+        // moved, it stays, and the one after does not come back to it
+        let mine = lat_lon(47.0, 8.0);
+        harness.state_mut().map.memory.center_at(mine);
+        harness.run();
+        for _ in 0..2 {
+            harness.state_mut().map.refit(Fit::IfUnmoved);
+            harness.run();
+            assert_eq!(center(&harness), mine);
+        }
+        // a fit asked for outright is not taken back by the lesser one
+        harness.state_mut().map.refit(Fit::Always);
+        harness.state_mut().map.refit(Fit::IfUnmoved);
+        harness.run();
+        assert_eq!(center(&harness), of_three);
     }
 
     #[test]
     fn a_hovered_point_reads_on_its_own_log_clock() {
         use crate::demo::{self, Flight};
-
-        fn shown(letter: Letter, log: &LoadedLog) -> Shown<'_> {
-            Shown {
-                letter,
-                log,
-                clock: log.wall_clock(TimeAxis::Utc),
-            }
-        }
 
         let flight = |f: Flight| {
             LoadedLog::build(
@@ -986,33 +1481,29 @@ mod tests {
                 f.name().into(),
             )
         };
-        let (a, b) = (flight(Flight::A), flight(Flight::B));
+        let logs = [Flight::A, Flight::B].map(|f| (flight(f), 0.0));
+        let logs = on_map(&logs);
+        let view = OnView {
+            axis: TimeAxis::Utc,
+            ..on_view(&logs, 1, None)
+        };
+        let shown = in_order(&view);
+        let (a, b) = (point_label(&shown[0], 0), point_label(&shown[1], 0));
         // each log's first point after its origin, at 22 s since its boot:
         // A's at 14:30:22, B's two hours later on B's own clock
-        assert!(point_label(shown(Letter::A, &a), 0).starts_with("2026-05-14 14:30:22.0"));
-        assert!(point_label(shown(Letter::B, &b), 0).starts_with("B 2026-05-14 16:30:22.0"));
-        assert!(point_label(shown(Letter::B, &b), 0).ends_with(", 306.0 m"));
+        assert!(a.starts_with("2026-05-14 14:30:22.0"), "{a}");
+        assert!(b.starts_with("B 2026-05-14 16:30:22.0"), "{b}");
+        assert!(b.ends_with(", 306.0 m"), "{b}");
     }
 
     #[test]
-    fn b_marker_is_where_b_track_reaches_and_follow_takes_it_alone() {
+    fn follow_takes_the_compared_log_where_a_has_no_track() {
         let track = b_log().track;
-        // on B's clock: inside its track, a point; outside, none
-        assert_eq!(within(&track, 11.2), Some(1));
-        assert_eq!(within(&track, 9.9), None);
-        assert_eq!(within(&track, 12.1), None);
-
-        // with no track of A's, Follow keeps B's marker in view
-        let pair = Pair {
-            map: MapPanel::default(),
-            a: track_log(&[]),
-            b: Some((b_log(), -8.0)),
-            letter: Letter::B,
-            cursor: Some(2.0),
-            follow: true,
-            seek: None,
-        };
-        let mut harness = pair_harness(pair);
+        let mut bench = pair();
+        bench.logs[0].0 = track_log(&[]);
+        bench.cursor = Some(2.0);
+        bench.follow = true;
+        let mut harness = harness(bench);
         let point = |i: usize| lat_lon(track.lats[i], track.lons[i]);
         // zoomed in on B's first point, as by hand: Follow lets go
         let memory = &mut harness.state_mut().map.memory;
@@ -1024,11 +1515,92 @@ mod tests {
         harness.state_mut().follow = true;
         harness.state_mut().cursor = Some(4.0);
         harness.run();
-        let map = &harness.state().map;
-        let center = map.memory.detached().unwrap();
-        assert!(same_view(
-            (map.memory.zoom(), center),
-            (map.memory.zoom(), point(2))
-        ));
+        let at = |harness: &OnBench| {
+            let map = &harness.state().map;
+            (map.memory.zoom(), map.memory.detached().unwrap())
+        };
+        assert!(same_view(at(&harness), (at(&harness).0, point(2))));
+
+        // a third log is on the map, and not followed
+        harness.state_mut().logs[1].0 = track_log(&[]);
+        harness.state_mut().logs.push((c_log(), 0.0));
+        harness.run();
+        assert!(same_view(at(&harness), (at(&harness).0, point(2))));
+        assert!(harness.state().follow);
+    }
+
+    /// What twelve tracks cost, in milliseconds a frame: survey flights of
+    /// 30 minutes over one field at 10 Hz and at 25, on a map of 700 by 800
+    /// points, still and while it is dragged. Run on demand, in release:
+    /// `cargo test --release -p aftermission -- --ignored map_cost --nocapture`
+    #[test]
+    #[ignore = "measures the map's cost; run on demand"]
+    fn map_cost() {
+        for hz in [10_u32, 25] {
+            let survey = |vehicle: u32| {
+                // strips of 60 s at 10 m/s, 20 m apart, each vehicle beside
+                // the last, with some wind
+                let points: Vec<(f64, f64, f64)> = (0..1800 * hz)
+                    .map(|n| {
+                        let t = f64::from(n) / f64::from(hz);
+                        let strip = (t / 60.0).floor();
+                        let along = t % 60.0;
+                        let along = if strip % 2.0 == 0.0 {
+                            along
+                        } else {
+                            60.0 - along
+                        };
+                        let wind = 0.2 * (t * 0.7).sin() + 0.1 * (t * 3.1).sin();
+                        let north = (along * 10.0 + wind) / 111_000.0;
+                        let east = f64::from(vehicle) * 600.0 + strip * 20.0 + wind;
+                        (t, 47.0 + north, 8.0 + east / 75_700.0)
+                    })
+                    .collect();
+                (track_log(&points), 0.0)
+            };
+            let logs: Vec<(LoadedLog, f64)> = (0..12).map(survey).collect();
+            let logs = on_map(&logs);
+            let mut map = MapPanel::default();
+            let ctx = egui::Context::default();
+            let frame = |map: &mut MapPanel, i: usize| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(700.0, 800.0))),
+                    time: Some(i as f64 / 60.0),
+                    ..Default::default()
+                };
+                let view = on_view(&logs, 1, Some(5.0 + i as f64 / 60.0));
+                let start = std::time::Instant::now();
+                let mut output = ctx.run_ui(input, |ui| {
+                    map.show(ui, &view, &mut false);
+                });
+                output.textures_delta.clear();
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                start.elapsed().as_secs_f64() * 1000.0
+            };
+            let median = |map: &mut MapPanel, label: &str, step: &dyn Fn(&mut MapPanel)| {
+                let mut times: Vec<f64> = (0..200)
+                    .map(|i| {
+                        step(map);
+                        frame(map, i)
+                    })
+                    .collect();
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "{hz} Hz, {label}: median {:.2} ms, p95 {:.2} ms",
+                    times[times.len() / 2],
+                    times[times.len() * 95 / 100]
+                );
+            };
+            let drag = |map: &mut MapPanel| {
+                let at = map.memory.detached().unwrap();
+                map.memory.center_at(lat_lon(at.y(), at.x() + 1e-6));
+            };
+            median(&mut map, "still", &|_| ());
+            median(&mut map, "dragged", &drag);
+            let zoom = map.memory.zoom() + 3.0;
+            map.memory.set_zoom(zoom).unwrap();
+            median(&mut map, "three levels closer, still", &|_| ());
+            median(&mut map, "three levels closer, dragged", &drag);
+        }
     }
 }

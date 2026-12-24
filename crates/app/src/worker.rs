@@ -233,7 +233,7 @@ impl Job {
             .sum();
         let beside = match slot {
             Slot::A => "",
-            Slot::Other => " beside A",
+            Slot::Beside => " beside A",
         };
         let logs = if count == 1 { "log" } else { "logs" };
         let label = indexing_label(&format!("{count} {logs}"), bytes) + beside;
@@ -567,7 +567,7 @@ mod tests {
 
         // beside A, the job says as what while it runs
         let job = Job::open(path, Letter::of_other(1), egui::Context::default());
-        assert_eq!(job.kind, Kind::Open(Slot::Other));
+        assert_eq!(job.kind, Kind::Open(Slot::Beside));
         assert_eq!(job.label, format!("Indexing flight.bin ({kb:.1} MB) as C"));
     }
 
@@ -649,11 +649,11 @@ mod tests {
         assert!(trouble.ends_with(end), "{trouble}");
 
         // the room counts the logs that open: those past it stay unread
-        let (label, set) = open(Slot::Other, 2);
+        let (label, set) = open(Slot::Beside, 2);
         assert_eq!(label, "Indexing 2 logs beside A");
         assert_eq!(names(&set), ["b.bin", "a.bin"]);
         assert_eq!((set.failed.len(), set.unread), (2, 1));
-        let (label, set) = open(Slot::Other, 1);
+        let (label, set) = open(Slot::Beside, 1);
         assert_eq!(label, "Indexing 1 log beside A");
         assert_eq!(names(&set), ["b.bin"]);
         assert_eq!((set.failed.len(), set.unread), (1, 3));

@@ -26,8 +26,8 @@ use crate::events::EventsPanel;
 use crate::filter::Filter;
 use crate::formats::Wanted;
 use crate::letter::{Letter, Slot};
-use crate::map::MapPanel;
-use crate::model::{LoadedLog, Scale};
+use crate::map::{self, Fit, MapPanel, OnMap, OnView};
+use crate::model::{LoadedLog, LogId, Scale};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::order;
 use crate::others::{self, Compared, MAX_LOGS, Other, Others};
@@ -182,7 +182,7 @@ pub enum Startup {
 /// owned, since the logs are reached through `Arc`s cloned each frame.
 #[derive(Debug)]
 struct OnlyInB {
-    pair: (u64, u64),
+    pair: (LogId, LogId),
     types: Vec<tree::OnlyType>,
 }
 
@@ -439,7 +439,7 @@ impl AftermissionApp {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn compare_paths(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
         if self.log.is_some() && !self.others.is_full() {
-            self.start_open(paths, Slot::Other, ctx);
+            self.start_open(paths, Slot::Beside, ctx);
         }
     }
 
@@ -456,7 +456,7 @@ impl AftermissionApp {
         } else {
             let room = match slot {
                 Slot::A => MAX_LOGS,
-                Slot::Other => self.others.room(),
+                Slot::Beside => self.others.room(),
             };
             Job::open_set(paths, slot, room, ctx.clone())
         });
@@ -466,7 +466,7 @@ impl AftermissionApp {
     fn letter_for(&self, slot: Slot) -> Letter {
         match slot {
             Slot::A => Letter::A,
-            Slot::Other => self.others.next_letter(),
+            Slot::Beside => self.others.next_letter(),
         }
     }
 
@@ -513,7 +513,7 @@ impl AftermissionApp {
         }
         if let Some(closed) = self.others.close_compared() {
             tracing::info!(name = %closed.log.name, "a log beside A closed");
-            self.b_changed();
+            self.b_changed(Fit::Always);
             self.retitle(ctx);
         }
     }
@@ -523,7 +523,7 @@ impl AftermissionApp {
     fn close_others(&mut self, ctx: &Context) {
         if self.pair_busy().is_none() && self.others.close_all() {
             tracing::info!("the logs beside A closed");
-            self.b_changed();
+            self.b_changed(Fit::Always);
             self.retitle(ctx);
         }
     }
@@ -568,28 +568,29 @@ impl AftermissionApp {
     /// What follows a log's arrival beside A or its departure, which sets
     /// up afresh the pair compared: each series takes B's side or loses it,
     /// the events list forgets its highlight, which would name another
-    /// event of this B, the map's view takes in both tracks or A's alone
-    /// again, and the list of what only B logs is worked out anew for the
-    /// pair, or goes.
-    fn b_changed(&mut self) {
+    /// event of this B, the map's view takes in the tracks there are now, as
+    /// `fit` says, and the list of what only B logs is worked out anew for
+    /// the pair, or goes.
+    fn b_changed(&mut self, fit: Fit) {
         self.sync_b();
         self.events.reload();
-        self.map.refit();
+        self.map.refit(fit);
         self.only_in_b = None;
     }
 
-    /// Seek to a time of A's, or to one of B's moved onto A's clock by
-    /// the offset and kept within A's range, so the playhead never leaves
-    /// A's log: what a click on B's track or on a B event asks.
-    fn seek_to(&mut self, slot: Slot, time: f64) {
-        let time = match slot {
-            Slot::A => time,
-            Slot::Other => {
-                let (Some(b), Some(range)) = (self.others.compared(), self.time_range()) else {
-                    return;
-                };
-                (time + b.offset()).clamp(*range.start(), *range.end())
-            }
+    /// Seek to a time of the log `id`, on its own clock: A's as it is, and
+    /// another's moved onto A's clock by its offset and kept within A's
+    /// range, so the playhead never leaves A's log. What a click on a track
+    /// or on an event asks.
+    fn seek_to(&mut self, id: LogId, time: f64) {
+        let time = if self.log.as_ref().is_some_and(|a| a.id == id) {
+            time
+        } else {
+            let other = self.others.iter().find(|other| other.log.id == id);
+            let (Some(other), Some(range)) = (other, self.time_range()) else {
+                return;
+            };
+            (time + other.offset()).clamp(*range.start(), *range.end())
         };
         self.plot.seek(time);
     }
@@ -790,7 +791,7 @@ impl AftermissionApp {
             Outcome::Refused { slot } => {
                 let what = match slot {
                     Slot::A => String::new(),
-                    Slot::Other => format!(" for {}", self.others.next_letter()),
+                    Slot::Beside => format!(" for {}", self.others.next_letter()),
                 };
                 self.fail(
                     format!("The browser did not open the file chooser{what}. Try again.").into(),
@@ -812,7 +813,7 @@ impl AftermissionApp {
         // there may be less room than when the chooser opened
         let room = match slot {
             Slot::A => MAX_LOGS,
-            Slot::Other => self.others.room(),
+            Slot::Beside => self.others.room(),
         };
         let alone = files.len() == 1 && left == 0;
         if room == 0 {
@@ -900,7 +901,8 @@ impl AftermissionApp {
     /// Take in what came of the queue's file `name`, and go on to the next.
     /// The first log of the group beside A is the one compared, as when
     /// they land together; those after it leave the compared log, which the
-    /// person may have picked meanwhile, and the screen as they are.
+    /// person may have picked meanwhile, and the screen as they are, but for
+    /// the map: it takes in their tracks too, unless it was moved.
     #[cfg(any(target_arch = "wasm32", test))]
     fn land_queued(&mut self, name: String, result: Result<Done, Failure>, ctx: &Context) {
         let Some(queue) = &mut self.queue else {
@@ -910,17 +912,25 @@ impl AftermissionApp {
             Ok(Done::Opened(mut set)) => {
                 // each job reads one file
                 if let Some(opened) = set.logs.pop() {
-                    let slot = std::mem::replace(&mut queue.slot, Slot::Other);
+                    let slot = std::mem::replace(&mut queue.slot, Slot::Beside);
                     let first = queue.opened == 0 || self.others.is_empty();
+                    // the first to land fits the map; the person may have
+                    // moved it by the time another does
+                    let fit = if queue.opened == 0 {
+                        Fit::Always
+                    } else {
+                        Fit::IfUnmoved
+                    };
                     queue.opened += 1;
                     if slot == Slot::A {
                         self.land_a(opened);
                     } else if first {
-                        self.land_beside(std::iter::once(opened));
+                        self.land_beside(std::iter::once(opened), fit);
                     } else {
                         let compared = self.others.compared_place();
                         self.add_beside(opened);
                         self.others.pick(compared);
+                        self.map.refit(fit);
                     }
                 }
             }
@@ -1119,7 +1129,7 @@ impl AftermissionApp {
         {
             self.land_a(a);
         }
-        self.land_beside(logs);
+        self.land_beside(logs, Fit::Always);
         self.settings.remember_together(&paths);
     }
 
@@ -1172,17 +1182,17 @@ impl AftermissionApp {
     }
 
     /// Logs opened beside A: the first of them is the one compared from
-    /// here on, and the others stay open. Nothing else moves: the playhead,
-    /// the view and the series stay as they were, and each series takes the
-    /// compared log's side.
-    fn land_beside(&mut self, logs: impl Iterator<Item = Opened>) {
+    /// here on, and the others stay open. The playhead, the plot's view and
+    /// the series stay as they were, and each series takes the compared
+    /// log's side. The map fits the tracks as `fit` says.
+    fn land_beside(&mut self, logs: impl Iterator<Item = Opened>, fit: Fit) {
         let first = self.others.len();
         for opened in logs {
             self.add_beside(opened);
         }
         if self.others.len() > first {
             self.others.pick(first);
-            self.b_changed();
+            self.b_changed(fit);
         }
     }
 
@@ -1425,7 +1435,7 @@ impl AftermissionApp {
     /// The browser's file chooser for them, as a numbered pick.
     #[cfg(target_arch = "wasm32")]
     fn compare_dialog(&mut self, ctx: &Context) {
-        let (pick, tx) = self.picks.start(Slot::Other, self.others.room());
+        let (pick, tx) = self.picks.start(Slot::Beside, self.others.room());
         crate::picks::pick_files(pick, &tx, ctx);
     }
 
@@ -2164,19 +2174,44 @@ impl AftermissionApp {
         }
     }
 
-    /// The map, for `log` and B moved onto its clock.
-    fn map_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog, b: Option<Compared<'_>>) {
-        let follow = &mut self.settings.follow_map;
-        if let Some((slot, time)) = self.map.show(
-            ui,
+    /// The map, for `log` and those beside it, moved onto its clock. The
+    /// log asked for in the legend is returned, to compare once the panels
+    /// have drawn.
+    fn map_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog, room: Room) -> Option<PairAction> {
+        let names = self.names();
+        let a = OnMap {
             log,
-            b,
-            self.plot.cursor,
-            self.settings.time_axis,
-            self.settings.online_tiles,
-            follow,
-        ) {
-            self.seek_to(slot, time);
+            offset: 0.0,
+            letter: Letter::A,
+            name: names.first().map_or("", String::as_str),
+            path: self.log_path.as_deref(),
+        };
+        let others = self.others.iter().zip(names.iter().skip(1));
+        let others = others.enumerate().map(|(place, (other, name))| OnMap {
+            log: &other.log,
+            offset: other.offset(),
+            letter: Letter::of_other(place),
+            name,
+            path: other.path.as_deref(),
+        });
+        let logs: Vec<OnMap<'_>> = std::iter::once(a).chain(others).collect();
+        let view = OnView {
+            logs: &logs,
+            compared: self.others.compared().map(|b| b.log.id),
+            cursor: self.plot.cursor,
+            axis: self.settings.time_axis,
+            online: self.settings.online_tiles,
+            alone: room == Room::One,
+        };
+        match self.map.show(ui, &view, &mut self.settings.follow_map)? {
+            map::Asked::Seek(id, time) => {
+                self.seek_to(id, time);
+                None
+            }
+            map::Asked::Compare(id) => {
+                let place = self.others.iter().position(|other| other.log.id == id);
+                place.map(PairAction::Pick)
+            }
         }
     }
 
@@ -2220,11 +2255,14 @@ impl AftermissionApp {
         // room for both, the map takes the plot's place, or the events do.
         let map = self.pane_shown(Pane::Map, room);
         let map_alone = map && room == Room::One;
+        // what the map's legend asked for: the panels all draw the same pair
+        let mut from_map = None;
         if map && !map_alone {
-            egui::Panel::right(pane_id(room, "map_panel", "map_panel_narrow"))
+            from_map = egui::Panel::right(pane_id(room, "map_panel", "map_panel_narrow"))
                 .default_size(MAP_WIDTH)
                 .max_size(pane_limit(room, ui.available_width()))
-                .show(ui, |ui| self.map_ui(ui, log, b));
+                .show(ui, |ui| self.map_ui(ui, log, room))
+                .inner;
             // A toolbar or a time too long for the column widens its panel,
             // whose edge, to see and to drag, would reach over the map.
             let mut clip = ui.clip_rect();
@@ -2255,11 +2293,11 @@ impl AftermissionApp {
             self.plot.out_of_sight();
             let action = self.open_logs(log).menu_alone(ui);
             if map_alone {
-                self.map_ui(ui, log, b);
+                from_map = self.map_ui(ui, log, room);
             } else {
                 self.events_ui(ui, log, b, ToolbarRows::Wrapped);
             }
-            if let Some(action) = action {
+            if let Some(action) = action.or(from_map) {
                 self.apply(action, ui.ctx());
             }
             return;
@@ -2273,7 +2311,7 @@ impl AftermissionApp {
                 || ui.ctx().content_rect().height() >= HINT_HEIGHT,
         };
         self.plot.show(ui, log, &self.settings, playing, hints);
-        if let Some(action) = action {
+        if let Some(action) = action.or(from_map) {
             self.apply(action, ui.ctx());
         }
     }
@@ -5552,6 +5590,57 @@ mod tests {
     }
 
     #[test]
+    fn a_click_in_the_maps_legend_compares_that_log_in_every_panel() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = beside(
+            dir.path(),
+            &[("b.bin", testlog::bytes()), ("c.bin", testlog::b_bytes())],
+        );
+        app.settings.online_tiles = false;
+        assert_eq!(places(&app), ["b.bin", "[c.bin]"]);
+        app.plot.seek(2.1);
+        with_ui(&mut app, |harness| {
+            // the map's panel is narrower than the window, and the legend
+            // starts open there; its rows say what the menu's do
+            harness.get_by_label("2 tracks");
+            harness.get_by_label("C c.bin no track");
+            harness.get_by_label("C's events");
+            harness.get_by_label("B b.bin").click();
+            harness.run();
+            harness.get_by_label("B's events");
+            harness.get_by_label("B b.bin \u{23f7}");
+        });
+        assert_eq!(places(&app), ["[b.bin]", "c.bin"]);
+        assert!(!app.map.fits(), "the map's view stays");
+        assert_eq!(app.plot.cursor, Some(2.1));
+
+        // and where the map has a phone's window, whose legend starts folded
+        let mut harness = in_browser(app);
+        window(&mut harness, 375.0, 640.0);
+        press(&mut harness, "Map");
+        press(&mut harness, "Open the legend");
+        press(&mut harness, "C c.bin no track");
+        assert_eq!(places(harness.state()), ["b.bin", "[c.bin]"]);
+        press(&mut harness, "B b.bin");
+        assert_eq!(places(harness.state()), ["[b.bin]", "c.bin"]);
+        let mut app = harness.into_state();
+
+        // a seek by a log that is not the one compared goes by its own clock
+        let c = app.others.iter().nth(1).unwrap();
+        let (id, offset) = (c.log.id, c.offset());
+        assert!(offset.abs() > 1.0, "{offset}");
+        app.seek_to(id, 2.0 - offset);
+        assert!((app.plot.cursor.unwrap() - 2.0).abs() < 1e-9);
+        // and an id no log has any more moves nothing
+        app.close_compared(&Context::default());
+        app.close_compared(&Context::default());
+        app.seek_to(id, 1.5 - offset);
+        assert!((app.plot.cursor.unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn a_log_picked_leaves_the_screen_as_it_is_and_one_that_lands_does_not() {
         use crate::model::{SeriesKey, testlog};
 
@@ -5910,7 +5999,7 @@ mod tests {
             harness.get_by_label(&full_text());
         });
         // a browser's chooser opened while there was room still answers
-        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        let (pick, tx) = app.picks.start(Slot::Beside, MAX_LOGS - 1);
         tx.send(chosen(pick, &["late.bin"])).unwrap();
         pick_frame(
             &mut app,
@@ -5978,12 +6067,12 @@ mod tests {
         // 2.03 s, so B's times draw 7.97 s earlier; A's run 1 s to 2.33 s
         let seeks = [(10.1, 2.13), (20.0, 2.33), (0.0, 1.0)];
         for (b_time, a_time) in seeks {
-            app.seek_to(Slot::Other, b_time);
+            app.seek_to(app.log_b().unwrap().id, b_time);
             let playhead = app.plot().playhead().unwrap();
             assert!((playhead - a_time).abs() < 1e-9, "{b_time}: {playhead}");
         }
         // A's own times go as they are, as before
-        app.seek_to(Slot::A, 5.0);
+        app.seek_to(app.log().unwrap().id, 5.0);
         assert_eq!(app.plot().playhead(), Some(5.0));
     }
 
@@ -6531,7 +6620,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
         let ctx = Context::default();
-        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        let (pick, tx) = app.picks.start(Slot::Beside, MAX_LOGS - 1);
         tx.send(chosen(pick, &["baseline.bin"])).unwrap();
         with_busy_ui(&mut app, |harness| {
             harness.get_by_label("Reading baseline.bin as B\u{2026}");
@@ -6549,14 +6638,14 @@ mod tests {
         assert_eq!(app.settings.recent.len(), 1, "no path to offer again");
 
         // the next that cannot be read, or a chooser refused, is C's
-        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        let (pick, tx) = app.picks.start(Slot::Beside, MAX_LOGS - 1);
         tx.send(chosen(pick, &["photos"])).unwrap();
         pick_frame(&mut app, files(pick, vec![("photos", None)]));
         assert_eq!(
             app.error_text(),
             Some("C: photos: the browser could not read it.")
         );
-        let (pick, _) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        let (pick, _) = app.picks.start(Slot::Beside, MAX_LOGS - 1);
         pick_frame(&mut app, Picked::Refused { pick });
         assert_eq!(
             app.error_text(),
@@ -6565,7 +6654,7 @@ mod tests {
         assert_eq!(app.log_b().unwrap().name, "baseline.bin");
 
         // an A armed while a B is read drops the read, which lands nowhere
-        let (pick, tx) = app.picks.start(Slot::Other, MAX_LOGS - 1);
+        let (pick, tx) = app.picks.start(Slot::Beside, MAX_LOGS - 1);
         tx.send(chosen(pick, &["other.bin"])).unwrap();
         frame(&mut app, &ctx);
         assert!(app.picks.reading().is_some());
@@ -6743,7 +6832,7 @@ mod tests {
         let mut app = opened(dir.path());
         let ctx = Context::default();
         let three = |names: [&'static str; 3]| names.map(|name| (name, Some(a_log()))).to_vec();
-        hand_over(&mut app, Slot::Other, three(["b.bin", "c.bin", "d.bin"]));
+        hand_over(&mut app, Slot::Beside, three(["b.bin", "c.bin", "d.bin"]));
         labels_until_idle(&mut app, &ctx, |_| ());
         assert_eq!(
             open_names(&app),
@@ -6751,7 +6840,7 @@ mod tests {
         );
         // the first of the next three is compared, until the person picks
         // another while the rest open
-        hand_over(&mut app, Slot::Other, three(["e.bin", "f.bin", "g.bin"]));
+        hand_over(&mut app, Slot::Beside, three(["e.bin", "f.bin", "g.bin"]));
         let mut picked = false;
         let labels = labels_until_idle(&mut app, &ctx, |app| {
             if !picked && app.others.len() == 4 {
@@ -6777,6 +6866,66 @@ mod tests {
     }
 
     #[test]
+    fn a_group_that_lands_one_by_one_fits_the_map_until_it_is_moved() {
+        let at = |lat: f64| {
+            let points = [(1.0, lat, 8.0), (2.0, lat + 0.001, 8.001)];
+            Some(crate::model::testlog::track_bytes(&points))
+        };
+        // each further north
+        let group = || {
+            vec![
+                ("1.bin", at(47.0)),
+                ("2.bin", at(47.01)),
+                ("3.bin", at(47.02)),
+                ("4.bin", at(47.03)),
+            ]
+        };
+        let ctx = Context::default();
+        let middle = |app: &AftermissionApp| app.map.middle().unwrap().y();
+        let new_app = || {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            app
+        };
+        // as A and beside it: the map takes in each as it lands
+        let mut app = new_app();
+        hand_over(&mut app, Slot::A, group());
+        let mut seen: Vec<f64> = Vec::new();
+        labels_until_idle(&mut app, &ctx, |app| {
+            if app.log().is_some() && app.map.middle().is_some() {
+                seen.push(middle(app));
+            }
+        });
+        seen.push(middle(&app));
+        seen.dedup();
+        let each = [47.0005, 47.0055, 47.0105, 47.0155];
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        // the middle of the degrees, near enough
+        assert!(
+            seen.iter().zip(each).all(|(a, b)| (a - b).abs() < 1e-6),
+            "{seen:?}"
+        );
+
+        // moved after the second landed, it stays there
+        let mut app = new_app();
+        hand_over(&mut app, Slot::A, group());
+        let mine = walkers::lat_lon(47.5, 8.5);
+        let mut moved = false;
+        labels_until_idle(&mut app, &ctx, |app| {
+            if !moved && app.others.len() == 1 {
+                app.map.move_to(mine);
+                moved = true;
+            }
+        });
+        assert_eq!(app.others.len(), 3);
+        assert_eq!(app.map.middle(), Some(mine));
+        // the next group's first fits it again, the person's view or not
+        hand_over(&mut app, Slot::Beside, vec![("5.bin", at(47.04))]);
+        labels_until_idle(&mut app, &ctx, |_| ());
+        assert!((middle(&app) - 47.0205).abs() < 1e-6, "{}", middle(&app));
+    }
+
+    #[test]
     fn files_read_together_open_as_far_as_there_is_room() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
@@ -6786,7 +6935,7 @@ mod tests {
             compare(&mut app, &path);
         }
         // one place left, and one more file chosen than was read
-        let (pick, tx) = app.picks.start(Slot::Other, 3);
+        let (pick, tx) = app.picks.start(Slot::Beside, 3);
         let mut read = files(
             pick,
             ["1.bin", "2.bin", "3.bin"]
@@ -6808,7 +6957,7 @@ mod tests {
         // and with none left, they are counted in the error
         hand_over(
             &mut app,
-            Slot::Other,
+            Slot::Beside,
             vec![("4.bin", Some(a_log())), ("5.bin", Some(a_log()))],
         );
         frame(&mut app, &ctx);
@@ -6840,7 +6989,7 @@ mod tests {
             Some("3 files left unread: no more than 2 are read at once")
         );
         assert_eq!(
-            open(Slot::Other, vec![("1.txt", None)]).as_deref(),
+            open(Slot::Beside, vec![("1.txt", None)]).as_deref(),
             Some("3 files left unread: no more than 1 is read at once")
         );
         let full = vec![("1.bin", Some(a_log())); MAX_LOGS];
