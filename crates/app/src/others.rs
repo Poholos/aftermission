@@ -1,13 +1,14 @@
 //! The logs open beside A, in the order they opened, and which of them
-//! the panels compare with A. Each keeps how it lines up with A, and an
-//! offset set by hand over that.
+//! the panels compare with A. Each keeps how it lines up with A, which any
+//! log that opens or closes can change, and an offset set by hand over
+//! that.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::align::{self, Align, Lineup};
 use crate::letter::Letter;
-use crate::model::LoadedLog;
+use crate::model::{LoadedLog, LogId};
 
 /// The most logs open at once, A included, which the letters A to L name.
 pub const MAX_LOGS: usize = 12;
@@ -51,6 +52,10 @@ pub struct Others {
     /// The place of the log compared with A; means nothing while there
     /// are none.
     compared: usize,
+    /// The log that was opened as A, kept from the first time another is
+    /// made A, so that what the groups of logs line up by stays the same.
+    /// None stands for the A there is.
+    opened_as_a: Option<LogId>,
 }
 
 impl Others {
@@ -109,10 +114,17 @@ impl Others {
         Letter::of_other(self.logs.len())
     }
 
-    /// Add a log at the end, and compare it with A.
-    pub fn add(&mut self, other: Other) {
+    /// Add `log`, from `path`, at the end, and compare it with `a`. Every
+    /// log is lined up again under `align`, as it may link some.
+    pub fn add(&mut self, a: &LoadedLog, log: Arc<LoadedLog>, path: Option<PathBuf>, align: Align) {
         self.compared = self.logs.len();
-        self.logs.push(other);
+        self.logs.push(Other {
+            log,
+            path,
+            lineup: Lineup::NONE,
+            by_hand: None,
+        });
+        self.work_out(a, align);
     }
 
     /// Compare the log at `place` with A. Whether that is another log
@@ -125,31 +137,49 @@ impl Others {
         moves
     }
 
-    /// Close the log compared with A: the one before it is compared next,
-    /// or the new first when it was the first.
-    pub fn close_compared(&mut self) -> Option<Other> {
+    /// Close the log compared with `a`: the one before it is compared next,
+    /// or the new first when it was the first. Every log is lined up again
+    /// under `align`, as the one closed may have linked some.
+    pub fn close_compared(&mut self, a: &LoadedLog, align: Align) -> Option<Other> {
         if self.compared >= self.logs.len() {
             return None;
         }
         let closed = self.logs.remove(self.compared);
         self.compared = self.compared.saturating_sub(1);
+        if self.opened_as_a == Some(closed.log.id) {
+            self.opened_as_a = None;
+        }
+        self.work_out(a, align);
         Some(closed)
     }
 
     /// Close them all. Whether there were any.
     pub fn close_all(&mut self) -> bool {
         self.compared = 0;
+        self.opened_as_a = None;
         let any = !self.logs.is_empty();
         self.logs.clear();
         any
     }
 
-    /// Line every log up with `a` under `align`, and drop the offsets set
-    /// by hand.
+    /// Line every log up afresh with `a` under `align`, an alignment just
+    /// chosen: the offsets set by hand go, and `a` is from here on the log
+    /// opened as A.
     pub fn line_up(&mut self, a: &LoadedLog, align: Align) {
+        self.opened_as_a = None;
         for other in &mut self.logs {
-            other.lineup = align::line_up(a, &other.log, align);
             other.by_hand = None;
+        }
+        self.work_out(a, align);
+    }
+
+    /// Work out how every log lines up with `a` under `align`. The offsets
+    /// set by hand stay over it.
+    fn work_out(&mut self, a: &LoadedLog, align: Align) {
+        let logs: Vec<&LoadedLog> = self.logs.iter().map(|other| &*other.log).collect();
+        let lineups = align::line_up(a, &logs, self.opened_as_a.unwrap_or(a.id), align);
+        for (other, lineup) in self.logs.iter_mut().zip(lineups) {
+            other.lineup = lineup;
         }
     }
 
@@ -161,12 +191,12 @@ impl Others {
         let Some(compared) = self.logs.get_mut(self.compared) else {
             return;
         };
+        self.opened_as_a.get_or_insert(a.id);
         // the new A's clock runs this far behind the old one's
         let moved = compared.offset();
         std::mem::swap(a, &mut compared.log);
         std::mem::swap(path, &mut compared.path);
         for (place, other) in self.logs.iter_mut().enumerate() {
-            other.lineup = align::line_up(a, &other.log, align);
             other.by_hand = other.by_hand.map(|offset| {
                 if place == self.compared {
                     -offset
@@ -175,6 +205,7 @@ impl Others {
                 }
             });
         }
+        self.work_out(a, align);
     }
 }
 
@@ -213,6 +244,7 @@ pub fn names(files: &[(&str, Option<&Path>)]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::align::Way;
 
     /// A log of the synthetic flight called `name`.
     fn log(name: &str, bytes: &[u8]) -> Arc<LoadedLog> {
@@ -227,13 +259,8 @@ mod tests {
     fn beside(a: &LoadedLog, names: &[&str]) -> Others {
         let mut others = Others::default();
         for name in names {
-            let log = flight(name);
-            others.add(Other {
-                lineup: align::line_up(a, &log, Align::Arming),
-                log,
-                path: Some(format!("logs/{name}").into()),
-                by_hand: None,
-            });
+            let path = PathBuf::from(format!("logs/{name}"));
+            others.add(a, flight(name), Some(path), Align::Arming);
         }
         others
     }
@@ -259,17 +286,18 @@ mod tests {
         assert!(!others.pick(2) && !others.pick(4));
         assert_eq!(others.compared().unwrap().log.name, "d");
         // D closes: the one before it is compared, and E becomes D
-        assert_eq!(others.close_compared().unwrap().log.name, "d");
+        let close = |others: &mut Others| others.close_compared(&a, Align::Arming);
+        assert_eq!(close(&mut others).unwrap().log.name, "d");
         assert_eq!(state(&others), (vec!["b", "c", "e"], Some("c")));
         // B closes: the new first is
         assert!(others.pick(0));
-        others.close_compared().unwrap();
+        close(&mut others).unwrap();
         assert_eq!(state(&others), (vec!["c", "e"], Some("c")));
         assert_eq!(others.letter(), Letter::B);
 
         assert!(others.close_all());
         assert!(!others.close_all());
-        assert!(others.close_compared().is_none() && others.compared().is_none());
+        assert!(close(&mut others).is_none() && others.compared().is_none());
     }
 
     #[test]
@@ -278,12 +306,7 @@ mod tests {
         let names = ["b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
         let mut others = beside(&a, &names);
         assert!(!others.is_full());
-        others.add(Other {
-            lineup: align::line_up(&a, &a, Align::Arming),
-            log: Arc::clone(&a),
-            path: None,
-            by_hand: None,
-        });
+        others.add(&a, Arc::clone(&a), None, Align::Arming);
         assert!(others.is_full());
         assert_eq!(others.letter().to_string(), "L");
     }
@@ -296,18 +319,9 @@ mod tests {
         let mut path = Some(PathBuf::from("logs/a"));
         let mut others = beside(&a, &["b"]);
         let late = log("late", &crate::model::testlog::b_bytes());
-        others.add(Other {
-            lineup: align::line_up(&a, &late, Align::Arming),
-            log: late,
-            path: Some("logs/late".into()),
-            by_hand: None,
-        });
-        others.add(Other {
-            lineup: align::line_up(&a, &a, Align::Arming),
-            log: flight("d"),
-            path: Some("logs/d".into()),
-            by_hand: Some(3.0),
-        });
+        others.add(&a, late, Some("logs/late".into()), Align::Arming);
+        others.add(&a, flight("d"), Some("logs/d".into()), Align::Arming);
+        others.compared_mut().unwrap().by_hand = Some(3.0);
         others.pick(1);
         let offsets = |others: &Others| -> Vec<f64> { others.iter().map(Other::offset).collect() };
         let near = |found: Vec<f64>, wanted: [f64; 3]| {
@@ -352,6 +366,78 @@ mod tests {
         others.line_up(&a, Align::Start);
         assert!(others.iter().all(|o| o.by_hand.is_none()));
         near(offsets(&others), [9.0, 9.0, 9.0]);
+    }
+
+    /// A log from 10 s to 500 s after its boot, which was `later` seconds
+    /// after another's, armed at `armed`.
+    fn vehicle(name: &str, later: u64, armed: f64) -> Arc<LoadedLog> {
+        let fix = Some((60.0, 400_000_000 + 1000 * later));
+        let bytes = crate::model::testlog::timed_bytes(&[10.0, 500.0], Some(armed), fix);
+        log(name, &bytes)
+    }
+
+    #[test]
+    fn the_log_opened_as_a_stands_for_its_group_until_it_closes_or_an_alignment_is_chosen() {
+        let of_the_day = |others: &Others| {
+            let day = others.iter().last().unwrap();
+            (day.lineup.took, day.offset())
+        };
+        // C, of the same mission as A and B, armed before B; the other log
+        // is a flight of another day
+        let add_two = |others: &mut Others, a: &LoadedLog| {
+            for log in [vehicle("c", 90, 20.0), vehicle("day", 86_400, 30.0)] {
+                others.add(a, log, None, Align::Automatic);
+            }
+        };
+        let open = || {
+            let mut a = vehicle("a", 0, 50.0);
+            let mut others = Others::default();
+            others.add(&a, vehicle("b", 100, 20.0), None, Align::Automatic);
+            add_two(&mut others, &a);
+            assert_eq!(of_the_day(&others), (Way::Arming, 50.0 - 30.0));
+            others.pick(0);
+            others.exchange(&mut a, &mut None, Align::Automatic);
+            // the arming of the log opened as A is 50 s before B's boot
+            assert_eq!(state(&others), (vec!["a", "c", "day"], Some("a")));
+            assert_eq!(of_the_day(&others), (Way::Group, -50.0 - 30.0));
+            (a, others)
+        };
+        let by_b = (Way::Arming, 20.0 - 30.0);
+
+        let (b, mut others) = open();
+        others.close_compared(&b, Align::Automatic).unwrap();
+        assert_eq!(of_the_day(&others), by_b);
+        let (b, mut others) = open();
+        others.line_up(&b, Align::Automatic);
+        assert_eq!(of_the_day(&others), by_b);
+
+        // another that closes leaves it, and so does one that lands
+        let (b, mut others) = open();
+        others.add(&b, vehicle("d", 200, 60.0), None, Align::Automatic);
+        others.close_compared(&b, Align::Automatic).unwrap();
+        assert_eq!(of_the_day(&others), (Way::Group, -50.0 - 30.0));
+        // with all of them closed, the next go by the A there is
+        others.close_all();
+        add_two(&mut others, &b);
+        assert_eq!(of_the_day(&others), by_b);
+    }
+
+    #[test]
+    fn an_offset_set_by_hand_stays_when_a_log_opens_or_closes() {
+        let a = vehicle("a", 0, 50.0);
+        let mut others = Others::default();
+        let offsets = |others: &Others| -> Vec<f64> { others.iter().map(Other::offset).collect() };
+        for (name, later) in [("far", 800), ("hand", 850)] {
+            others.add(&a, vehicle(name, later, 50.0), None, Align::Automatic);
+        }
+        assert_eq!(offsets(&others), [0.0, 50.0]);
+        others.compared_mut().unwrap().by_hand = Some(3.0);
+        // one that links them to A moves the other alone
+        others.add(&a, vehicle("link", 400, 50.0), None, Align::Automatic);
+        assert_eq!(offsets(&others), [800.0, 3.0, 400.0]);
+        assert_eq!(others.iter().nth(1).unwrap().lineup.offset, 850.0);
+        others.close_compared(&a, Align::Automatic).unwrap();
+        assert_eq!(offsets(&others), [0.0, 3.0]);
     }
 
     #[test]

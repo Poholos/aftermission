@@ -512,7 +512,10 @@ impl AftermissionApp {
         if self.pair_busy().is_some() {
             return;
         }
-        if let Some(closed) = self.others.close_compared() {
+        let Some(a) = &self.log else {
+            return;
+        };
+        if let Some(closed) = self.others.close_compared(a, self.settings.align) {
             tracing::info!(name = %closed.log.name, "a log beside A closed");
             self.b_changed(Fit::Always);
             self.retitle(ctx);
@@ -920,9 +923,11 @@ impl AftermissionApp {
 
     /// Take in what came of the queue's file `name`, and go on to the next.
     /// The first log of the group beside A is the one compared, as when
-    /// they land together; those after it leave the compared log, which the
-    /// person may have picked meanwhile, and the screen as they are, but for
-    /// the map: it takes in their tracks too, unless it was moved.
+    /// they land together. One after it leaves the screen as it is, and the
+    /// compared log too, which the person may have picked meanwhile. Two
+    /// things can still change: the compared log's offset, since a log that
+    /// lands can move any other, and the map's view, which takes in the new
+    /// track unless the map was moved.
     #[cfg(any(target_arch = "wasm32", test))]
     fn land_queued(&mut self, name: String, result: Result<Done, Failure>, ctx: &Context) {
         let Some(queue) = &mut self.queue else {
@@ -950,6 +955,7 @@ impl AftermissionApp {
                         let compared = self.others.compared_place();
                         self.add_beside(opened);
                         self.others.pick(compared);
+                        self.sync_b();
                         self.map.refit(fit);
                     }
                 }
@@ -1217,8 +1223,10 @@ impl AftermissionApp {
         }
     }
 
-    /// Put a log at the end of those beside A, lined up with it the way the
-    /// settings keep.
+    /// Put a log at the end of those beside A, all of them lined up with it
+    /// the way the settings keep. That can move any of them, and the log
+    /// compared is another: the caller settles which it is, and gives the
+    /// plot what it comes to.
     fn add_beside(&mut self, Opened { path, log, .. }: Opened) {
         let Some(a) = self.log.as_ref().filter(|_| !self.others.is_full()) else {
             // nothing opens one without an A to compare it with, nor past
@@ -1226,15 +1234,9 @@ impl AftermissionApp {
             tracing::warn!(name = %log.name, "no place beside A for a log; dropped");
             return;
         };
-        let lineup = align::line_up(a, &log, self.settings.align);
         tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
-        self.others.add(Other {
-            log: Arc::from(log),
-            path,
-            lineup,
-            by_hand: None,
-        });
-        self.sync_timeline();
+        self.others
+            .add(a, Arc::from(log), path, self.settings.align);
     }
 
     /// Review the log compared as A, and A in its place, as the row's Swap
@@ -3032,10 +3034,10 @@ impl OpenLogs<'_> {
         } else {
             b.lineup.took.label()
         };
-        let who = if several {
-            "How the logs beside A line up with it on the time axis".to_string()
+        let hint = if several {
+            format!("How the logs beside A line up with it on the time axis\n{AUTOMATIC_HINT}")
         } else {
-            format!("How {letter} lines up with A on the time axis")
+            format!("How {letter} lines up with A on the time axis\n{AUTOMATIC_PAIR_HINT}")
         };
         egui::ComboBox::from_id_salt("pair_align")
             .selected_text(shown)
@@ -3051,7 +3053,7 @@ impl OpenLogs<'_> {
                 }
             })
             .response
-            .on_hover_text(format!("{who}\n{AUTOMATIC_HINT}"));
+            .on_hover_text(hint);
         let mut offset = b.offset();
         if ui
             .add(
@@ -3085,10 +3087,15 @@ impl OpenLogs<'_> {
             ui.weak(note.text(letter));
         }
         if let Some(apart) = align::apart(self.a.time_range(), b.log.time_range(), b.offset()) {
-            ui.colored_label(
-                ui.visuals().warn_fg_color,
-                format!("{letter} {apart}; nothing overlaps"),
-            );
+            // Automatic puts a log there on purpose, in step with others
+            let on_purpose = self.align == Align::Automatic && !by_hand;
+            let visuals = ui.visuals();
+            let color = if on_purpose {
+                visuals.weak_text_color()
+            } else {
+                visuals.warn_fg_color
+            };
+            ui.colored_label(color, format!("{letter} {apart}; nothing overlaps"));
         }
         action
     }
@@ -3463,9 +3470,13 @@ const DEMO_PAIR_LABEL: &str = "Try a comparison";
 /// The hover text of what opens the demo pair: [`DEMO_PAIR_LABEL`] and
 /// File > Open demo pair.
 const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to compare it with";
-/// What Automatic does, in the hover text of the alignment's box: on the
-/// choice itself it would cover the one under it.
-const AUTOMATIC_HINT: &str = "Automatic: by UTC a log that shares time with A, at arming any other";
+/// What Automatic does with several logs beside A, in the hover text of the
+/// alignment's box: on the choice itself it would cover the one under it.
+const AUTOMATIC_HINT: &str = "Automatic: logs that share time go by UTC, also through one another; \
+                              a group apart from A goes at arming";
+/// The same with one log beside A, where there is no group to speak of.
+const AUTOMATIC_PAIR_HINT: &str =
+    "Automatic: by UTC a log that shares time with A, at arming any other";
 /// What does not open, said where the open button is, for whoever has
 /// both kinds of log from a flight.
 const FORMATS_HINT: &str = "Telemetry logs (.tlog) and PX4 logs (.ulg) do not open here. \
@@ -5297,6 +5308,11 @@ mod tests {
             align_box(harness, "At arming");
             harness.get_by_label("A 0:02.03 with B 0:10.00");
             harness.get_by_label("No arming in B; its start stands in");
+            // with one log beside A, no word of groups
+            align_box(harness, "At arming").hover();
+            harness.run();
+            let hint = format!("How B lines up with A on the time axis\n{AUTOMATIC_PAIR_HINT}");
+            harness.get_by_role_and_label(egui::accesskit::Role::Label, &hint);
         });
         // the plot reads B on A's clock
         app.plot.seek(2.1);
@@ -5791,37 +5807,50 @@ mod tests {
         assert!(marked(&mut app).is_empty());
     }
 
-    #[test]
-    fn logs_that_share_time_with_a_line_up_by_utc_and_the_rest_at_arming() {
-        use crate::model::testlog;
+    /// The log of a vehicle that armed 50 s after its boot, which was
+    /// `later` seconds after a mission's first: a sample every 10 s, from
+    /// 10 s to 500 s. None is a log without a GPS time.
+    fn vehicle(later: Option<u64>) -> Vec<u8> {
+        let times: Vec<f64> = (0..50).map(|i| 10.0 + 10.0 * f64::from(i)).collect();
+        let fix = later.map(|later| (60.0, 400_000_000 + 1000 * later));
+        crate::model::testlog::timed_bytes(&times, Some(50.0), fix)
+    }
 
-        // vehicles of one mission: each armed 40 s after its log starts,
-        // and booted so long after A
-        let dir = tempfile::tempdir().unwrap();
-        let vehicle = |name: &str, later: Option<u64>| -> PathBuf {
-            let times: Vec<f64> = (0..50).map(|i| 10.0 + 10.0 * f64::from(i)).collect();
-            let fix = later.map(|later| (60.0, 400_000_000 + 1000 * later));
-            let path = dir.path().join(name);
-            std::fs::write(&path, testlog::timed_bytes(&times, Some(50.0), fix)).unwrap();
-            path
-        };
+    /// The first of `named` as A, the roll on the plot, and the rest beside
+    /// it, each a [`vehicle`].
+    fn mission(dir: &Path, named: &[(&str, Option<u64>)]) -> AftermissionApp {
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        reopen(&mut app, &vehicle("a.bin", Some(0)));
-        app.toggle_series(crate::model::SeriesKey {
-            type_name: "ATT".into(),
-            field: "Roll".into(),
-            instance: None,
-        });
-        // B took off beside A; C and D an hour on, together; E has no fix
-        for (name, later) in [
-            ("b.bin", Some(12)),
-            ("c.bin", Some(3600)),
-            ("d.bin", Some(3630)),
-            ("e.bin", None),
-        ] {
-            compare(&mut app, &vehicle(name, later));
+        for (name, later) in named {
+            let path = dir.join(name);
+            std::fs::write(&path, vehicle(*later)).unwrap();
+            if app.log().is_some() {
+                compare(&mut app, &path);
+            } else {
+                reopen(&mut app, &path);
+                app.toggle_series(crate::model::SeriesKey {
+                    type_name: "ATT".into(),
+                    field: "Roll".into(),
+                    instance: None,
+                });
+            }
         }
+        app
+    }
+
+    /// B took off beside A; C and D an hour on, together; E has no fix.
+    const TWO_SORTIES: [(&str, Option<u64>); 5] = [
+        ("a.bin", Some(0)),
+        ("b.bin", Some(12)),
+        ("c.bin", Some(3600)),
+        ("d.bin", Some(3630)),
+        ("e.bin", None),
+    ];
+
+    #[test]
+    fn logs_that_share_time_with_a_line_up_by_utc_and_a_group_apart_at_arming() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = mission(dir.path(), &TWO_SORTIES);
         let ways = |app: &AftermissionApp| -> Vec<String> {
             assert!(app.others.iter().all(|other| other.lineup.note.is_none()));
             app.others.iter().map(placed).collect()
@@ -5829,7 +5858,7 @@ mod tests {
         let at_arming = "at arming, +0.0 s";
         assert_eq!(
             ways(&app),
-            ["by UTC, +12.0 s", at_arming, at_arming, at_arming]
+            ["by UTC, +12.0 s", at_arming, "by group, +30.0 s", at_arming]
         );
         // each has a line to compare within A's time
         app.plot.seek(300.0);
@@ -5856,14 +5885,176 @@ mod tests {
             );
         });
 
-        // with C as A, D goes by UTC, and B and the old A at arming
+        // the arming of C, 50 s after its boot, is 20 s after D's
+        app.pick(2, &Context::default());
+        with_ui(&mut app, |harness| {
+            align_box(harness, "By group");
+            harness.get_by_label("A 0:50.00 with D 0:20.00");
+        });
+
+        // with C as A, D goes by UTC, and B in step with the old A
         app.pick(1, &Context::default());
         app.apply(PairAction::Swap, &Context::default());
         assert_eq!(places(&app), ["b.bin", "[a.bin]", "d.bin", "e.bin"]);
         assert_eq!(
             ways(&app),
-            [at_arming, at_arming, "by UTC, +30.0 s", at_arming]
+            ["by group, +12.0 s", at_arming, "by UTC, +30.0 s", at_arming]
         );
+    }
+
+    #[test]
+    fn make_a_moves_no_log_and_a_second_brings_the_view_back() {
+        let dir = tempfile::tempdir().unwrap();
+        // and F, which only B links to A
+        let mut named = TWO_SORTIES.to_vec();
+        named.push(("f.bin", Some(495)));
+        let mut harness = player(mission(dir.path(), &named));
+        let ctx = Context::default();
+        harness.step();
+        PlotPanel::zoom_to(&harness.ctx, 100.0..=300.0);
+        harness.state_mut().plot.seek(212.0);
+        harness.step();
+        // where each log is by name, on the clock of a.bin
+        let on_screen = |app: &AftermissionApp| {
+            let mut at: Vec<(String, f64)> = vec![(app.log().unwrap().name.clone(), 0.0)];
+            at.extend(app.others.iter().map(|o| (o.log.name.clone(), o.offset())));
+            at.sort_by(|x, y| x.0.cmp(&y.0));
+            let of_a = at[0].1;
+            at.iter()
+                .map(|(_, offset)| offset - of_a)
+                .collect::<Vec<_>>()
+        };
+        let near = |found: &[f64], wanted: &[f64]| {
+            assert_eq!(found.len(), wanted.len());
+            let mut pairs = found.iter().zip(wanted);
+            assert!(
+                pairs.all(|(x, y)| (x - y).abs() < 1e-6),
+                "{found:?}, not {wanted:?}"
+            );
+        };
+        let before = [0.0, 12.0, 0.0, 30.0, 0.0, 495.0];
+        near(&on_screen(harness.state()), &before);
+        let view = |harness: &Harness<'_, AftermissionApp>| {
+            let range = harness.state().plot.zoomed_range(&harness.ctx).unwrap();
+            [*range.start(), *range.end(), playhead(harness)]
+        };
+        for place in 0..5 {
+            harness.state_mut().pick(place, &ctx);
+            let offset = harness.state().others.compared().unwrap().offset();
+            harness.state_mut().swap(&ctx);
+            harness.step();
+            near(&on_screen(harness.state()), &before);
+            let moved = [100.0, 300.0, 212.0].map(|time| time - offset);
+            near(&view(&harness), &moved);
+            harness.state_mut().swap(&ctx);
+            harness.step();
+            assert_eq!(harness.state().log().unwrap().name, "a.bin");
+            near(&on_screen(harness.state()), &before);
+            near(&view(&harness), &[100.0, 300.0, 212.0]);
+        }
+
+        // with C, the one compared, moved 5 s by hand, the logs that follow
+        // their lineup go by C's own clock, 5 s from where they were, and
+        // come back
+        harness.state_mut().pick(1, &ctx);
+        harness.state_mut().apply(PairAction::ByHand(5.0), &ctx);
+        let by_hand = [0.0, 12.0, 5.0, 30.0, 0.0, 495.0];
+        near(&on_screen(harness.state()), &by_hand);
+        harness.state_mut().swap(&ctx);
+        near(
+            &on_screen(harness.state()),
+            &[0.0, 17.0, 5.0, 35.0, 5.0, 500.0],
+        );
+        harness.state_mut().swap(&ctx);
+        near(&on_screen(harness.state()), &by_hand);
+    }
+
+    #[test]
+    fn a_log_that_shares_no_time_with_a_is_warned_of_unless_automatic_put_it_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        // B overlaps both A and C, which starts 5 min after A ends
+        let named = [
+            ("a.bin", Some(0)),
+            ("b.bin", Some(400)),
+            ("c.bin", Some(800)),
+        ];
+        let mut app = mission(dir.path(), &named);
+        let after = "C starts 5 min after A ends; nothing overlaps";
+        // whether it is said in the warning color, or else the weak one
+        let warns = |app: &mut AftermissionApp| {
+            let mut warns = None;
+            with_ui(app, |harness| {
+                harness.get_by_label(after);
+                let visuals = harness.ctx.global_style().visuals.clone();
+                let mut texts = harness
+                    .output()
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(drawn) if drawn.galley.text() == after => {
+                            Some(drawn.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    });
+                let color = texts.next().unwrap();
+                warns = Some(color == visuals.warn_fg_color);
+                assert!(warns == Some(true) || color == visuals.weak_text_color());
+            });
+            warns.unwrap()
+        };
+        assert_eq!(placed(app.others.compared().unwrap()), "by UTC, +800.0 s");
+        assert!(!warns(&mut app));
+        app.apply(PairAction::ByHand(810.0), &ctx);
+        assert!(warns(&mut app), "by hand");
+        app.apply(PairAction::Align(Align::Utc), &ctx);
+        assert!(warns(&mut app), "by UTC, as asked");
+    }
+
+    #[test]
+    fn a_log_that_lands_or_closes_moves_the_one_compared_everywhere() {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        let ctx = Context::default();
+        // C, landing last, shares time with A and with B, which share none
+        let group = [("1.bin", 0), ("2.bin", 800), ("3.bin", 400)]
+            .map(|(name, later)| (name, Some(vehicle(Some(later)))));
+        hand_over(&mut app, Slot::A, group.to_vec());
+        // a time of B's own put under the playhead, as its events and its
+        // track do, and what the plot reads of it there
+        let read = |app: &mut AftermissionApp, time: f64| {
+            app.seek_to(app.log_b().unwrap().id, time);
+            let b = app.plot().readout[0].b.map(|(time, _)| time);
+            (app.plot().playhead().unwrap(), b)
+        };
+        let mut before = None;
+        labels_until_idle(&mut app, &ctx, |app| {
+            if app.log().is_some() && app.plot().selected.is_empty() {
+                app.toggle_series(crate::model::SeriesKey {
+                    type_name: "ATT".into(),
+                    field: "Roll".into(),
+                    instance: None,
+                });
+            }
+            if app.others.len() == 1 {
+                before = Some(read(app, 100.0));
+            }
+        });
+        assert_eq!(before, Some((100.0, Some(100.0))), "at arming");
+        assert_eq!(places(&app), ["[2.bin]", "3.bin"]);
+        // B has moved 800 s on, away from the playhead, which stays
+        assert_eq!(app.plot().playhead(), Some(100.0));
+        assert_eq!(app.plot().readout[0].b, None);
+        assert_eq!(read(&mut app, 100.0), (900.0, Some(100.0)));
+
+        // C closes: B is back at arming, and the playhead at the last time
+        // that is left
+        app.pick(1, &ctx);
+        app.close_compared(&ctx);
+        assert_eq!(places(&app), ["[2.bin]"]);
+        assert_eq!(app.plot().playhead(), Some(500.0));
+        assert_eq!(app.plot().readout[0].b, Some((500.0, 0.0)));
+        assert_eq!(read(&mut app, 100.0), (100.0, Some(100.0)));
     }
 
     /// The choices marked in the alignment box, opened while the log

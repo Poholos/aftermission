@@ -170,11 +170,18 @@ The tool is early. What works today:
 - **More than two logs**: each further Compare with… adds one, C, D and
   so on, up to 12 logs with A. One at a time is compared with A: the name
   in the row above the plot becomes a menu of the logs open, with each
-  one's vehicle ID and how it lines up, and a click compares another. The
-  alignment chosen is for all of them, each against A, and an offset set
-  by hand for its log alone. Make A reviews the compared log in A's
-  place. Opening another log as A closes the others, so the logs open are
-  always chosen together.
+  one's vehicle ID and how it lines up, and a click compares another. Make
+  A reviews the compared log in A's place. Opening another log as A closes
+  the others, so the logs open are always chosen together.
+- **Lining up more than two**: the alignment chosen is for all of them.
+  Automatic takes them as a set: logs that share time go by UTC, also
+  through one another, so vehicles launched in turn stay in step. Logs
+  that share no time with those, such as another day's, move as a group:
+  the first of them to arm goes at A's arming, and the rest, marked By
+  group, keep step with it. Make A does not change how the groups line up:
+  they go by the log opened as A until it closes or an alignment is
+  chosen. The other choices line each log up with A alone, and an offset
+  set by hand moves its log alone.
 - **The compared log in the other panels**, called B here; the app uses
   its own letter, such as Only in C while C is compared. The parameter
   table shows B's values beside A's, and Differences narrows it to the
