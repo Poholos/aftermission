@@ -295,7 +295,8 @@ pub struct LoadedLog {
     /// without a time field takes the time of the last record before it
     /// that had one.
     pub timeline: Vec<f64>,
-    /// The earliest and the latest of the timeline's times, found once.
+    /// The earliest and the latest of the timeline's times, strays left
+    /// out, found once; see [`range_without_strays`].
     time_range: Option<(f64, f64)>,
     pub time_base: Option<TimeBase>,
     /// Seconds since boot of the first arming; see [`first_arming`].
@@ -374,7 +375,9 @@ impl LoadedLog {
             }
         }
 
-        let timeline = timeline(&log, &types);
+        let own = own_times(&log, &types);
+        let time_range = range_without_strays(&own);
+        let timeline = timeline(own);
         let vehicle = log
             .records_of(&["MSG"])
             .find_map(|record| Vehicle::from_banner(record.value("Message")?.as_str()?))
@@ -383,7 +386,6 @@ impl LoadedLog {
         let params = params::read(&log, &timeline);
         let armed = first_arming(&log, &timeline);
 
-        let time_range = extent(timeline.iter().copied().filter(|t| t.is_finite()));
         let mut loaded = LoadedLog {
             id: LogId(NEXT_ID.fetch_add(1, Ordering::Relaxed)),
             name,
@@ -507,10 +509,21 @@ impl LoadedLog {
 
     /// The earliest to the latest time of any record, which playback
     /// runs through; None for a log without a timed record. Unlike
-    /// [`Self::duration`], it holds a record logged out of time order.
+    /// [`Self::duration`], it holds a record logged out of time order, but
+    /// not a damaged one whose time is far from those around it.
     #[must_use]
     pub fn time_range(&self) -> Option<RangeInclusive<f64>> {
-        self.time_range.map(|(start, end)| start..=end)
+        self.time_range_moved(0.0)
+    }
+
+    /// [`Self::time_range`] on a clock `offset` seconds ahead of the log's
+    /// own. Whether a time on that clock is the log's is asked of this:
+    /// taken back to the log's clock, one at its very end may round to past
+    /// it.
+    #[must_use]
+    pub fn time_range_moved(&self, offset: f64) -> Option<RangeInclusive<f64>> {
+        self.time_range
+            .map(|(start, end)| start + offset..=end + offset)
     }
 
     /// The vehicle's heading at `time`, in degrees clockwise from north:
@@ -625,15 +638,27 @@ pub fn extent(values: impl IntoIterator<Item = f64>) -> Option<(f64, f64)> {
         })
 }
 
-/// [`nearest_index`], only for an `x` within `xs`, from the first to
-/// the last: where a log's samples do not reach, it has no value.
+/// [`nearest_index`] in `xs` moved by `offset`, only for an `x` they reach:
+/// one from the first to the last, or, while the log itself goes on, which
+/// on the clock of `x` it does over `range`, no farther past either than
+/// they are apart on average. A type's last record is seldom the log's,
+/// where playing stops. The ends are moved rather than `x` moved back, which
+/// may round it to past the end it is at.
 #[must_use]
-pub fn nearest_within(xs: &[f64], x: f64) -> Option<usize> {
+pub fn nearest_in_reach(
+    xs: &[f64],
+    x: f64,
+    offset: f64,
+    range: Option<&RangeInclusive<f64>>,
+) -> Option<usize> {
     let (first, last) = (xs.first()?, xs.last()?);
-    if x < *first || x > *last {
-        return None;
-    }
-    nearest_index(xs, x)
+    let past = if range.is_some_and(|range| range.contains(&x)) {
+        (last - first) / xs.len().saturating_sub(1).max(1) as f64
+    } else {
+        0.0
+    };
+    let reach = first + offset - past..=last + offset + past;
+    nearest_index(xs, x - offset).filter(|_| reach.contains(&x))
 }
 
 /// The index of the value of `xs`, which are non-decreasing, nearest to
@@ -733,10 +758,9 @@ fn is_numeric(code: char) -> bool {
         && u8::try_from(code).is_ok_and(|c| dflog::field_size(c).is_some())
 }
 
-/// Seconds since boot of every record, from each type's time field, the
-/// records of types without one taking the last time before them and the
-/// leading ones the first time seen.
-fn timeline(log: &Log, types: &[MessageType]) -> Vec<f64> {
+/// Seconds since boot of every record, from each type's time field; NaN for
+/// the records of types without one.
+fn own_times(log: &Log, types: &[MessageType]) -> Vec<f64> {
     let mut times = vec![f64::NAN; log.index.len()];
     for t in types {
         let Some(time) = t.time else {
@@ -748,6 +772,43 @@ fn timeline(log: &Log, types: &[MessageType]) -> Vec<f64> {
             }
         }
     }
+    times
+}
+
+/// How far, in seconds, a record's time is from those of the records around
+/// it for it to be a stray, and how near those two are to each other.
+const STRAY: f64 = 60.0;
+
+/// The earliest and the latest of `own`, the records' own times in log
+/// order, a stray left out: a damaged record's wild time would stretch the
+/// playback of every open log. A stray is far from the times before and
+/// after it while those two are near each other, so a gap in the log
+/// counts, and so do two strays in a row and one at either end. A record
+/// without a time vouches for none.
+fn range_without_strays(own: &[f64]) -> Option<(f64, f64)> {
+    let mut timed = own.iter().copied().filter(|t| t.is_finite()).peekable();
+    let mut before: Option<f64> = None;
+    extent(std::iter::from_fn(|| {
+        loop {
+            let time = timed.next()?;
+            let around = before.replace(time).zip(timed.peek().copied());
+            let stray = around.is_some_and(|(before, after)| {
+                (before - after).abs() <= STRAY
+                    && (time - before).abs() > STRAY
+                    && (time - after).abs() > STRAY
+            });
+            if !stray {
+                return Some(time);
+            }
+        }
+    }))
+}
+
+/// Seconds since boot of every record, from their `own` times, the records
+/// without one taking the last time before them and the leading ones the
+/// first time seen.
+fn timeline(own: Vec<f64>) -> Vec<f64> {
+    let mut times = own;
     let mut last = f64::NAN;
     for time in &mut times {
         if time.is_nan() {
@@ -1094,25 +1155,26 @@ pub(crate) mod testlog {
             &["TimeUS", "Status", "GMS", "GWk", "Lat", "Lng"],
         )
         .unwrap();
-        for &t in times {
-            w.record("ATT", &[us(t), Value::F64(0.0)]).unwrap();
-        }
-        if let Some(t) = armed {
-            w.record("EV", &[us(t), Value::U64(10)]).unwrap();
-        }
-        if let Some((t, ms)) = fix {
-            w.record(
-                "GPS",
-                &[
-                    us(t),
-                    Value::U64(3),
-                    Value::U64(ms),
-                    Value::U64(2418),
-                    Value::F64(42.3),
-                    Value::F64(-92.7),
-                ],
-            )
-            .unwrap();
+        // in time order, as a log has them
+        let mut records: Vec<(f64, &str, Vec<Value>)> = times
+            .iter()
+            .map(|&t| (t, "ATT", vec![us(t), Value::F64(0.0)]))
+            .collect();
+        records.extend(armed.map(|t| (t, "EV", vec![us(t), Value::U64(10)])));
+        records.extend(fix.map(|(t, ms)| {
+            let fix = vec![
+                us(t),
+                Value::U64(3),
+                Value::U64(ms),
+                Value::U64(2418),
+                Value::F64(42.3),
+                Value::F64(-92.7),
+            ];
+            (t, "GPS", fix)
+        }));
+        records.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, name, values) in records {
+            w.record(name, &values).unwrap();
         }
         w.into_bytes()
     }
@@ -1400,6 +1462,33 @@ mod tests {
         // the mission's count logged at 2.33 s, before the last mode
         // change at 2.25 s, ends the range
         assert_eq!(log.time_range(), Some(1.0..=2.33));
+    }
+
+    #[test]
+    fn a_stray_time_leaves_the_range_alone_and_a_gap_does_not() {
+        let nan = f64::NAN;
+        let range = |own: &[f64]| range_without_strays(own);
+        assert_eq!(range(&[1.0, 2.0, 9000.0, 3.0, 4.0]), Some((1.0, 4.0)));
+        assert_eq!(range(&[501.0, 502.0, 0.5, 503.0]), Some((501.0, 503.0)));
+        // the records with no time of their own around it vouch for none
+        let around = [1.0, 2.0, nan, 9000.0, nan, nan, 3.0];
+        assert_eq!(range(&around), Some((1.0, 3.0)));
+        assert_eq!(range(&[1.0, f64::INFINITY, 9000.0, 3.0]), Some((1.0, 3.0)));
+
+        // a gap, and a time a little out of order, are the log's own
+        assert_eq!(range(&[1.0, 2.0, 900.0, 901.0]), Some((1.0, 901.0)));
+        assert_eq!(range(&[1.0, 2.0, 900.0]), Some((1.0, 900.0)));
+        assert_eq!(range(&[1.0, 2.0, 30.0, 3.0]), Some((1.0, 30.0)));
+        assert_eq!(range(&[1.0, 70.0, 40.0]), Some((1.0, 70.0)));
+        assert_eq!(range(&[40.0, 70.0, 1.0]), Some((1.0, 70.0)));
+        // one record between two far apart, or two strays, count as well
+        assert_eq!(range(&[100.0, 900.0, 500.0]), Some((100.0, 900.0)));
+        assert_eq!(range(&[1.0, 9000.0, 9001.0, 2.0]), Some((1.0, 9001.0)));
+        // and so does the first record or the last
+        assert_eq!(range(&[9000.0, 1.0, 2.0]), Some((1.0, 9000.0)));
+        assert_eq!(range(&[1.0, 2.0, 9000.0]), Some((1.0, 9000.0)));
+        assert_eq!(range(&[nan]), None);
+        assert_eq!(range(&[7.0]), Some((7.0, 7.0)));
     }
 
     #[test]

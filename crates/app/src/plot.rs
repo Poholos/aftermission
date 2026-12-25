@@ -19,12 +19,13 @@ use egui_plot::{
 
 use crate::letter::Letter;
 use crate::model::{
-    LoadedLog, ModeChange, Series, SeriesKey, extent, key_in, nearest_index, nearest_within,
+    LoadedLog, ModeChange, Series, SeriesKey, extent, key_in, nearest_in_reach, nearest_index,
 };
 use crate::pointer::clicked_at;
 use crate::settings::Settings;
 use crate::style::line_color;
 use crate::timefmt;
+use crate::timeline::Timeline;
 
 /// Which vertical axis a series reads against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,7 +282,8 @@ pub struct Readout {
     pub title: String,
     pub color: Color32,
     /// A's sample, its time since boot and its value. With B open, None
-    /// reads as a dash: a hidden line, or a cursor outside its samples.
+    /// reads as a dash: a hidden line, or a cursor its samples do not
+    /// reach, by [`Moved::read`].
     pub a: Option<(f64, f64)>,
     /// B's sample nearest the cursor less the offset, its time on B's
     /// clock; None reads as a dash, and is all there is with no B open.
@@ -325,8 +327,11 @@ pub struct PlotPanel {
     pub readout: Vec<Readout>,
     /// Where playback is and goes on from, in board time: every seek
     /// moves it, and so does playing. None until the first of either on
-    /// this log.
+    /// this log. Always at a time the timeline covers.
     playhead: Option<f64>,
+    /// The time the open logs cover, which the playhead keeps to, set
+    /// through [`Self::set_timeline`]; empty until then.
+    timeline: Timeline,
     /// Board time the readout reads at, which the map marks and the
     /// events list highlights: the pointer's while it moves over the plot
     /// with playback paused, the playhead's otherwise. Before the first
@@ -575,9 +580,19 @@ impl PlotPanel {
 
     /// The readout for the current series at the last cursor position.
     fn refresh_readout(&mut self) {
-        let offset = self.b.as_ref().map(|b| b.offset);
+        let pair = self.b.as_ref().map(|b| {
+            let a = Moved {
+                offset: 0.0,
+                range: self.timeline.of_a().cloned(),
+            };
+            let b = Moved {
+                offset: b.offset,
+                range: b.log.time_range_moved(b.offset),
+            };
+            [a, b]
+        });
         self.readout = match self.cursor {
-            Some(cursor) => readout_at(&self.selected, cursor, &self.hidden, offset),
+            Some(cursor) => readout_at(&self.selected, cursor, &self.hidden, pair.as_ref()),
             None => Vec::new(),
         };
     }
@@ -649,11 +664,11 @@ impl PlotPanel {
     /// took; one neither has, which another open log may, stays too. The
     /// lines hidden through the legend swap sides, and the playhead, the
     /// cursor and a zoomed view move by the offset onto the new A's clock,
-    /// where the same moment is, the playhead kept within the new A's
-    /// range, and a zoomed view then panned onto it. Default picks are the
-    /// person's from here on: they have compared two logs on them, and one
-    /// of the two may be their own.
-    pub fn swap(&mut self, a: &LoadedLog, b: PlotB) {
+    /// where the same moment is, the playhead kept to `timeline`, what the
+    /// logs cover on that clock, and a zoomed view then panned onto it.
+    /// Default picks are the person's from here on: they have compared two
+    /// logs on them, and one of the two may be their own.
+    pub fn swap(&mut self, a: &LoadedLog, b: PlotB, timeline: Timeline) {
         let offset = b.offset;
         self.picked_by = PickedBy::Person;
         for s in &mut self.selected {
@@ -676,20 +691,17 @@ impl PlotPanel {
         // the readout reads the swapped sides until the next frame reads
         // the plot's memory, swapped the same way then
         self.hidden = self.hidden.iter().map(|id| self.other_side(*id)).collect();
-        let range = a.time_range();
-        let held = |time: f64| match &range {
-            Some(range) => time.clamp(*range.start(), *range.end()),
-            None => time,
-        };
+        self.timeline = timeline;
         let moved = self.playhead.map(|time| time + offset);
-        self.playhead = moved.map(held);
-        // a zoomed view moves by the offset alone, so a playhead held
-        // within the new A's range can be off it: the view pans to it
-        // then, as to a seek
-        self.pending_seek = moved
-            .filter(|time| range.as_ref().is_some_and(|range| !range.contains(time)))
-            .map(held);
-        self.cursor = self.cursor.map(|time| held(time + offset));
+        self.playhead = moved.and_then(|time| self.timeline.hold(time));
+        // a zoomed view moves by the offset alone, so a playhead held to
+        // the timeline can be off it, as where the other logs lie
+        // elsewhere on the new A's clock: the view pans to it then, as to
+        // a seek
+        self.pending_seek = self.playhead.filter(|_| self.playhead != moved);
+        self.cursor = self
+            .cursor
+            .and_then(|time| self.timeline.hold(time + offset));
         self.hover = None;
         self.paged = None;
         self.last_played = None;
@@ -717,21 +729,44 @@ impl PlotPanel {
         self.cursor = self.playhead;
     }
 
+    /// The logs open, or where they lie on A's clock, have changed: from
+    /// here on the playhead keeps to `timeline`, and one no log covers any
+    /// more goes to the nearest moment one does.
+    pub fn set_timeline(&mut self, timeline: Timeline) {
+        self.timeline = timeline;
+        let Some(playhead) = self.playhead else {
+            return;
+        };
+        let held = self.timeline.hold(playhead);
+        if held != Some(playhead)
+            && let Some(held) = held
+        {
+            self.seek(held);
+        }
+    }
+
+    /// The time the open logs cover, on A's clock.
+    #[must_use]
+    pub fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
     /// Where playback is and goes on from.
     #[must_use]
     pub fn playhead(&self) -> Option<f64> {
         self.playhead
     }
 
-    /// Put the playhead and the cursor at `time`, panning the view there
-    /// when it is off screen: what a click on the plot, in the events
-    /// list, on a parameter change or on the map does, and the
-    /// transport's steps and slider. A time that is not finite, as a
-    /// record logged before the first timed one has, is no place to go.
+    /// Put the playhead and the cursor at `time`, or at the nearest moment
+    /// the timeline covers, panning the view there when it is off screen:
+    /// what a click on the plot, in the events list, on a parameter change
+    /// or on the map does, and the transport's steps and slider. A time
+    /// that is not finite, as a record logged before the first timed one
+    /// has, is no place to go, and with no timeline there is none.
     pub fn seek(&mut self, time: f64) {
-        if !time.is_finite() {
+        let Some(time) = self.timeline.hold(time) else {
             return;
-        }
+        };
         self.playhead = Some(time);
         self.cursor = Some(time);
         self.pending_seek = Some(time);
@@ -742,6 +777,9 @@ impl PlotPanel {
     /// Move the playhead and the cursor to `time` as playing does, the
     /// view left to paging.
     pub fn play_to(&mut self, time: f64) {
+        let Some(time) = self.timeline.hold(time) else {
+            return;
+        };
         self.playhead = Some(time);
         self.cursor = Some(time);
         self.refresh_readout();
@@ -870,10 +908,12 @@ impl PlotPanel {
         let transform = memory.transform();
         let visible = transform.bounds().range_x();
         let b_offset = self.b.as_ref().map(|b| b.offset);
+        let beyond_a = self.beyond_a();
         let (range, within_range) = lines_range(
             &self.selected,
             &self.hidden,
             b_offset,
+            beyond_a.as_ref(),
             memory.auto_bounds.x,
             &visible,
         );
@@ -1007,22 +1047,19 @@ impl PlotPanel {
         playing: bool,
         strip: Option<Rect>,
     ) {
-        // A reset rebuilds the plot's memory with nothing hidden and the
-        // whole of the data in view.
-        let reset = std::mem::take(&mut self.reset_view);
-        if std::mem::take(&mut self.show_b_lines) {
-            self.show_b_lines_in_memory(ui.ctx());
-        }
-        if let Some(offset) = self.swapped.take() {
-            self.swap_in_memory(ui.ctx(), offset);
-        }
-        self.sync_hidden(ui.ctx(), reset);
+        let reset = self.ready_memory(ui.ctx());
         self.fit_b_extents();
         let map = AxisMap::new(&self.selected);
+        let beyond_a = self.beyond_a();
         // the grid stays behind the lines: in the text's color, its
         // default, it would stand out as much as they do
-        let plot = new_plot(log, settings, map, height, playing, reset)
+        let mut plot = new_plot(log, settings, map, height, playing, reset)
             .grid_color(ui.visuals().weak_text_color());
+        if let Some(stretch) = &beyond_a {
+            // the whole of it, though no line may reach its ends, or any
+            // of it where only a log not compared has data
+            plot = plot.include_x(*stretch.start()).include_x(*stretch.end());
+        }
 
         let letter = self.b_letter();
         let selected = &mut self.selected;
@@ -1031,7 +1068,7 @@ impl PlotPanel {
         let paged = self.paged.clone();
         let last_played = self.last_played;
         let seek = self.pending_seek.take();
-        let range = log.time_range();
+        let timeline = &self.timeline;
         let b_offset = self.b.as_ref().map(|b| b.offset);
         let show_modes = settings.show_modes;
         let playhead_stroke = Stroke::new(1.5, ui.visuals().strong_text_color());
@@ -1046,14 +1083,14 @@ impl PlotPanel {
             // A double-click shows the whole log again, and nothing else
             // moves the view in its frame, which would turn the reset off.
             let resetting = response.double_clicked();
-            // A click seeks, within the log's time, as the margins around
-            // the data reach past it: not the second click of a
+            // A click seeks, to a time a log covers, as the margins around
+            // the data reach past them: not the second click of a
             // double-click. A drag, a box zoom and the legend's entries
             // are no click on the plot.
             let click = clicked_at(response)
                 .filter(|_| !resetting)
                 .map(|pos| plot_ui.plot_from_screen(pos).x)
-                .map(|x| range.as_ref().map_or(x, |r| x.clamp(*r.start(), *r.end())));
+                .and_then(|x| timeline.hold(x));
             let playhead = click.or(playhead);
             let cursor = if click.is_some() {
                 click
@@ -1066,33 +1103,30 @@ impl PlotPanel {
                 cursor
             };
 
-            let bounds = plot_ui.plot_bounds();
             // the bounds follow the data, or will from this frame's reset
             let auto_x = plot_ui.auto_bounds().x || resetting;
-            // A seek to a time off screen pans a zoomed view there, keeping
-            // its width; a view showing the whole log already has it.
-            // Paging moves a zoomed view while playing. A move takes effect
-            // after this closure, so what is drawn here follows the new
-            // window rather than last frame's.
-            let mut visible = bounds.range_x();
-            if let Some(time) = seek.filter(|t| !auto_x && !visible.contains(t)) {
-                let half = bounds.width() / 2.0;
-                visible = time - half..=time + half;
-                plot_ui.set_plot_bounds_x(visible.clone());
-            }
             let mut paged = paged;
-            if let Some(time) = playhead.filter(|_| playing && !auto_x)
-                && let Some(page) = page(&visible, paged.as_ref(), last_played, time)
-            {
-                plot_ui.set_plot_bounds_x(page.clone());
-                visible = page.clone();
-                paged = Some(page);
-            }
-            let (x_range, within_range) = lines_range(selected, hidden, b_offset, auto_x, &visible);
+            let visible = if auto_x {
+                plot_ui.plot_bounds().range_x()
+            } else {
+                let playing = playhead.filter(|_| playing);
+                move_zoomed(plot_ui, seek, playing, last_played, &mut paged)
+            };
+            let (x_range, within_range) = lines_range(
+                selected,
+                hidden,
+                b_offset,
+                beyond_a.as_ref(),
+                auto_x,
+                &visible,
+            );
             let width = plot_ui.transform().frame().width();
 
             if show_modes {
-                mode_bands(plot_ui, log, &visible);
+                // a view that follows the data moves after this closure,
+                // to where last frame's window says nothing of
+                let whole = f64::NEG_INFINITY..=f64::INFINITY;
+                mode_bands(plot_ui, log, if auto_x { &whole } else { &visible });
             }
             let lines = Lines {
                 map,
@@ -1129,6 +1163,22 @@ impl PlotPanel {
         }
         self.last_played = self.playhead.filter(|_| playing);
         self.drawn_playhead = self.playhead;
+    }
+
+    /// Bring the plot's memory up to what happened since the last frame,
+    /// before this one draws by it, and give whether the frame resets the
+    /// plot, which rebuilds the memory with nothing hidden and the whole of
+    /// the data in view.
+    fn ready_memory(&mut self, ctx: &egui::Context) -> bool {
+        let reset = std::mem::take(&mut self.reset_view);
+        if std::mem::take(&mut self.show_b_lines) {
+            self.show_b_lines_in_memory(ctx);
+        }
+        if let Some(offset) = self.swapped.take() {
+            self.swap_in_memory(ctx, offset);
+        }
+        self.sync_hidden(ctx, reset);
+        reset
     }
 
     /// The line on the other side of the one `id` names: B's line of the
@@ -1186,9 +1236,16 @@ impl PlotPanel {
         memory.store(ctx, id);
     }
 
+    /// The stretch of the timeline the whole view shows in place of A's
+    /// lines: the one the playhead is in while it is outside A's own time.
+    fn beyond_a(&self) -> Option<RangeInclusive<f64>> {
+        self.timeline.outside_a(self.playhead?).cloned()
+    }
+
     /// Fit B's side of each series' extent to what the whole-flight view
     /// draws of it, as [`Lines::thin_b`] clips it: its samples within the
-    /// range of A's lines, moved onto B's clock, or all of them where A
+    /// range of A's lines, or within the stretch shown in their place (see
+    /// [`Self::beyond_a`]), moved onto B's clock, or all of them where A
     /// has none. A value of B's never drawn then sizes no axis. Lines
     /// hidden through the legend count as shown, as they do in
     /// [`AxisMap`], so a click on the legend moves no other line.
@@ -1196,7 +1253,9 @@ impl PlotPanel {
         let Some(offset) = self.b.as_ref().map(|b| b.offset) else {
             return;
         };
-        let window = full_range(&self.selected, &[])
+        let window = self
+            .beyond_a()
+            .or_else(|| full_range(&self.selected, &[]))
             .map_or((f64::NEG_INFINITY, f64::INFINITY), |range| {
                 (range.start() - offset, range.end() - offset)
             });
@@ -1341,8 +1400,9 @@ struct Lines<'a> {
     b_offset: Option<f64>,
     /// What the legend calls B.
     letter: Letter,
-    /// Whether B's line keeps within `range`, as it does while the bounds
-    /// follow the data.
+    /// Whether the lines keep within `range`, as they do while the bounds
+    /// follow the data: A's own reach past it only where it is a stretch
+    /// outside A's time.
     within_range: bool,
 }
 
@@ -1381,9 +1441,10 @@ struct ThinKey {
     /// nothing, so a flip changes the key and a right-axis series coming
     /// or going leaves a left-axis line's alone.
     map: Option<AxisMap>,
-    /// For B's line: the offset onto A's clock, by its bits, and whether
-    /// the line is kept within the range.
-    b: Option<(u64, bool)>,
+    /// Whether the line is kept within the range.
+    within_range: bool,
+    /// For B's line: the offset onto A's clock, by its bits.
+    b: Option<u64>,
 }
 
 impl Lines<'_> {
@@ -1393,7 +1454,8 @@ impl Lines<'_> {
             range: (self.range.start().to_bits(), self.range.end().to_bits()),
             width: self.width.to_bits(),
             map: self.map.filter(|_| s.axis == YAxis::Right),
-            b: b_side.then(|| (self.b_offset.map_or(0, f64::to_bits), self.within_range)),
+            within_range: self.within_range,
+            b: b_side.then(|| self.b_offset.map_or(0, f64::to_bits)),
         }
     }
 
@@ -1410,22 +1472,31 @@ impl Lines<'_> {
     /// A's line of `s` thinned, None for a series A lacks.
     fn thin_a(&self, s: &Selected) -> Option<Vec<PlotPoint>> {
         (!s.only_b()).then(|| {
-            decimate_with(
+            self.kept(decimate_with(
                 &s.data.xs,
                 &s.data.ys,
                 Some(&s.summary),
                 self.range,
                 self.width,
                 |y| self.to_plot(s, y),
-            )
+            ))
         })
+    }
+
+    /// `points`, cut to the range where the lines keep within it.
+    fn kept(&self, points: Vec<PlotPoint>) -> Vec<PlotPoint> {
+        if self.within_range {
+            clip(&points, self.range)
+        } else {
+            points
+        }
     }
 
     /// B's line of `s` thinned and moved onto A's clock, None while B is
     /// closed or lacks the field. Where the bounds follow the data, B is
-    /// kept within A's range alone, its samples past the edges left out
-    /// too, so no B far off, or with a gap in its samples, widens the view
-    /// A fills.
+    /// kept within A's range, or the stretch in its place, its samples past
+    /// the edges left out too, so no B far off, or with a gap in its
+    /// samples, widens the view A fills.
     fn thin_b(&self, s: &Selected) -> Option<Vec<PlotPoint>> {
         let (data, offset) = s.data_b.as_ref().zip(self.b_offset)?;
         let to_plot = |y| self.to_plot(s, y);
@@ -1438,11 +1509,7 @@ impl Lines<'_> {
             to_plot,
             offset,
         );
-        Some(if self.within_range {
-            clip(&points, self.range)
-        } else {
-            points
-        })
+        Some(self.kept(points))
     }
 
     /// A value of `s` where the plot draws it: as it is, or mapped into
@@ -1544,18 +1611,23 @@ impl Lines<'_> {
     }
 }
 
-/// The range the lines are thinned over, on A's clock, and whether B's
+/// The range the lines are thinned over, on A's clock, and whether they
 /// are kept within it. With the bounds following the data (`auto_x`),
 /// every point counts, so a reset zooms back out to the whole flight:
+/// `beyond_a`, the stretch shown while the playhead is outside A's time, or
 /// A's, B's lines kept within it, or B's while no line of A's shows;
 /// otherwise the view, `visible`.
 fn lines_range(
     selected: &[Selected],
     hidden: &[ItemId],
     b_offset: Option<f64>,
+    beyond_a: Option<&RangeInclusive<f64>>,
     auto_x: bool,
     visible: &RangeInclusive<f64>,
 ) -> (RangeInclusive<f64>, bool) {
+    if let Some(stretch) = beyond_a.filter(|_| auto_x) {
+        return (stretch.clone(), true);
+    }
     let data_range = full_range(selected, hidden);
     let b_range = b_offset.and_then(|offset| full_range_b(selected, hidden, offset));
     match (auto_x, data_range, b_range) {
@@ -1566,22 +1638,22 @@ fn lines_range(
 }
 
 /// Every shown series' sample nearest to board time `cursor`; the series
-/// whose line ids are in `hidden` are left out. With B open, moved onto
-/// A's clock by `offset`, a series shows while either side does, B read
-/// at `cursor - offset`, and a side reads as a dash where its line is
-/// hidden, it has no data, or the time falls outside its samples; the
+/// whose line ids are in `hidden` are left out. With B open, `pair` is A's
+/// place on A's clock and B's. A series shows while either side does then,
+/// each read by [`Moved::read`], and a side reads as a dash where its line
+/// is hidden, it has no data, or its samples do not reach the cursor; the
 /// difference too where A and B log the field in units that differ.
 fn readout_at(
     selected: &[Selected],
     cursor: f64,
     hidden: &[ItemId],
-    offset: Option<f64>,
+    pair: Option<&[Moved; 2]>,
 ) -> Vec<Readout> {
     selected
         .iter()
         .filter_map(|s| {
             let shown = !hidden.contains(&line_id(&s.key));
-            let Some(offset) = offset else {
+            let Some([of_a, of_b]) = pair else {
                 let a = nearest(&s.data, cursor).filter(|_| shown)?;
                 return Some(Readout {
                     title: s.title.clone(),
@@ -1595,11 +1667,11 @@ fn readout_at(
             if !shown && !b_shown {
                 return None;
             }
-            let a = within(&s.data, cursor).filter(|_| shown);
+            let a = of_a.read(&s.data, cursor).filter(|_| shown);
             let b = s
                 .data_b
                 .as_ref()
-                .and_then(|data| within(data, cursor - offset))
+                .and_then(|data| of_b.read(data, cursor))
                 .filter(|_| b_shown);
             let difference = a
                 .zip(b)
@@ -1616,10 +1688,20 @@ fn readout_at(
         .collect()
 }
 
-/// The sample of `series` nearest to `x`, when `x` lies within its
-/// samples.
-fn within(series: &Series, x: f64) -> Option<(f64, f64)> {
-    nearest_within(&series.xs, x).map(|i| (series.xs[i], series.ys[i]))
+/// Where a log of a pair is on A's clock: the seconds its times are moved
+/// by, and its range moved so, None without a timed record.
+struct Moved {
+    offset: f64,
+    range: Option<RangeInclusive<f64>>,
+}
+
+impl Moved {
+    /// The sample of the log's `series` nearest to `x`, a time on A's
+    /// clock, as it is, not moved; None where [`nearest_in_reach`] has none.
+    fn read(&self, series: &Series, x: f64) -> Option<(f64, f64)> {
+        let index = nearest_in_reach(&series.xs, x, self.offset, self.range.as_ref())?;
+        Some((series.xs[index], series.ys[index]))
+    }
 }
 
 /// `a` less `b`, the short way round the circle for an angle in degrees:
@@ -2145,6 +2227,37 @@ struct Found {
     misses: usize,
 }
 
+/// Move a zoomed view to where this frame shows it, and give the time it
+/// covers: panned onto a time to `seek` that is off screen, its width kept,
+/// and paged after the playhead while `playing`, as [`page`] says. After a
+/// seek the playhead was last at the time sought, now in view, and playing
+/// may have taken it out again already, as over the gap to the next log. A
+/// move takes effect after the plot's closure, so what is drawn there
+/// follows the window given here rather than last frame's.
+fn move_zoomed(
+    plot_ui: &mut egui_plot::PlotUi<'_>,
+    seek: Option<f64>,
+    playing: Option<f64>,
+    last_played: Option<f64>,
+    paged: &mut Option<RangeInclusive<f64>>,
+) -> RangeInclusive<f64> {
+    let bounds = plot_ui.plot_bounds();
+    let mut visible = bounds.range_x();
+    if let Some(time) = seek.filter(|time| !visible.contains(time)) {
+        let half = bounds.width() / 2.0;
+        visible = time - half..=time + half;
+        plot_ui.set_plot_bounds_x(visible.clone());
+    }
+    if let Some(time) = playing
+        && let Some(page) = page(&visible, paged.as_ref(), seek.or(last_played), time)
+    {
+        plot_ui.set_plot_bounds_x(page.clone());
+        visible = page.clone();
+        *paged = Some(page);
+    }
+    visible
+}
+
 /// Where paging moves a zoomed view of `view` for the playhead at `time`,
 /// if it moves it: a view paging set, `paged`, turns when the playhead
 /// passes 95% of its width or falls before it; a view the user has set
@@ -2662,6 +2775,7 @@ mod tests {
 
         // a seek moves the playhead and the cursor, and reads out there
         plot.selected.extend(both);
+        plot.set_timeline(Timeline::new(Some(0.0..=10.0), []));
         plot.seek(1.0);
         assert_eq!((plot.playhead, plot.cursor), (Some(1.0), Some(1.0)));
         assert_eq!(plot.pending_seek, Some(1.0));
@@ -2742,6 +2856,7 @@ mod tests {
             },
             log,
         );
+        plot.set_timeline(covered(log, None));
         // a twentieth of a second a frame, so two clicks a frame or two
         // apart make a double-click
         let mut harness = egui_kittest::Harness::builder()
@@ -3005,6 +3120,9 @@ mod tests {
         );
         let settings = Settings::default();
         let mut harness = roll_plot(&log, &settings);
+        // room past the log's end for a playhead off screen
+        let timeline = Timeline::new(Some(1.0..=9.0), []);
+        harness.state_mut().0.set_timeline(timeline);
         let range_x =
             |h: &egui_kittest::Harness<'_, (PlotPanel, bool)>| transform(h).bounds().range_x();
         PlotPanel::zoom_to(&harness.ctx, 2.0..=2.1);
@@ -3332,8 +3450,8 @@ mod tests {
         );
         assert_eq!(
             lines(other_map, &(0.0..=1.5), 101.0, 0.6, false).refresh(&mut s, &[]),
-            1,
-            "B's clip"
+            2,
+            "the clip"
         );
         // a hidden line is left as it is
         let a = line_id(&s.key);
@@ -3374,7 +3492,7 @@ mod tests {
         plot.set_b(Some(b_at(b_log(), -8.0)));
         assert_eq!(kept(&plot), (true, false), "a new B clears B's");
         lines.refresh(&mut plot.selected[0], &[]);
-        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
+        plot.swap_pair(&b, b_at(Arc::new(test_log()), 8.0));
         assert_eq!(kept(&plot), (false, false), "a swap clears both");
         lines.refresh(&mut plot.selected[0], &[]);
         plot.reload(&log);
@@ -3650,6 +3768,20 @@ mod tests {
         )
     }
 
+    /// The time `a` and `b` cover, on `a`'s clock.
+    fn covered(a: &LoadedLog, b: Option<&PlotB>) -> Timeline {
+        let b = b.and_then(|b| b.log.time_range_moved(b.offset));
+        Timeline::new(a.time_range(), b)
+    }
+
+    impl PlotPanel {
+        /// [`Self::swap`] with these two alone open.
+        fn swap_pair(&mut self, a: &LoadedLog, b: PlotB) {
+            let timeline = covered(a, Some(&b));
+            self.swap(a, b, timeline);
+        }
+    }
+
     /// `log` as B, moved onto A's clock by `offset`.
     fn b_at(log: Arc<LoadedLog>, offset: f64) -> PlotB {
         PlotB {
@@ -3684,6 +3816,7 @@ mod tests {
 
         // B has the roll, no pitch, and its one IMU stands for A's first
         plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
+        plot.set_timeline(covered(&a, None));
         let sides: Vec<(bool, Option<&str>)> = plot
             .selected
             .iter()
@@ -3767,12 +3900,54 @@ mod tests {
         s
     }
 
+    /// A [`pair`] of logs that cover their samples and `more` seconds on
+    /// either side of them, B moved by `offset`.
+    fn moved(offset: f64, more: f64) -> [Moved; 2] {
+        [0.0, offset].map(|offset| Moved {
+            offset,
+            range: Some(offset - more..=2.0 + offset + more),
+        })
+    }
+
+    #[test]
+    fn a_side_reads_one_gap_past_its_samples_while_its_log_goes_on() {
+        // samples 1 s apart, from 0 to 2 s and, on A's clock, 10 to 12 s
+        let both = [pair("alt", [10.0, 20.0, 30.0], [9.0, 18.0, 33.0], "m")];
+        let read = |cursor: f64, more: f64| {
+            let r = &readout_at(&both, cursor, &[], Some(&moved(10.0, more)))[0];
+            (r.a, r.b)
+        };
+        for (cursor, a, b) in [
+            (-1.1, None, None),
+            (-0.9, Some((0.0, 10.0)), None),
+            (2.9, Some((2.0, 30.0)), None),
+            (3.1, None, None),
+            (8.9, None, None),
+            (9.1, None, Some((0.0, 9.0))),
+            (12.9, None, Some((2.0, 33.0))),
+            (13.1, None, None),
+        ] {
+            assert_eq!(read(cursor, 5.0), (a, b), "{cursor}");
+            // no log is there any more
+            assert_eq!(read(cursor, 0.05), (None, None), "{cursor}");
+        }
+        // a field logged once is there at that moment alone
+        let mut once = pair("alt", [10.0; 3], [9.0; 3], "m");
+        once.data.xs.truncate(1);
+        once.data.ys.truncate(1);
+        let a = |cursor: f64| {
+            let once = std::slice::from_ref(&once);
+            readout_at(once, cursor, &[], Some(&moved(0.0, 5.0)))[0].a
+        };
+        assert_eq!((a(0.0), a(0.1)), (Some((0.0, 10.0)), None));
+    }
+
     #[test]
     fn the_readout_reads_both_sides_and_their_difference() {
         let alt = pair("alt", [10.0, 20.0, 30.0], [9.0, 18.0, 33.0], "m");
         let both = [alt];
         // B read 0.1 s before the cursor, on its own clock
-        let r = &readout_at(&both, 1.0, &[], Some(-0.1))[0];
+        let r = &readout_at(&both, 1.0, &[], Some(&moved(-0.1, 0.0)))[0];
         assert_eq!(
             (r.a, r.b, r.difference),
             (Some((1.0, 20.0)), Some((1.0, 18.0)), Some(2.0))
@@ -3783,7 +3958,7 @@ mod tests {
         );
         // outside a side's samples, that side is a dash, and so is the
         // difference; the places stay
-        let r = &readout_at(&both, 2.5, &[], Some(0.6))[0];
+        let r = &readout_at(&both, 2.5, &[], Some(&moved(0.6, 0.0)))[0];
         assert_eq!((r.a, r.b), (None, Some((2.0, 33.0))));
         assert_eq!(
             readout_text(r, 2.5, Some((Letter::of_other(1), 1.9))),
@@ -3791,26 +3966,34 @@ mod tests {
         );
         // a hidden line reads as a dash; with both hidden the row goes
         let key = both[0].key.clone();
-        let r = &readout_at(&both, 1.0, &[line_id_b(&key)], Some(0.0))[0];
+        let r = &readout_at(&both, 1.0, &[line_id_b(&key)], Some(&moved(0.0, 0.0)))[0];
         assert_eq!((r.a.is_some(), r.b, r.difference), (true, None, None));
-        let r = &readout_at(&both, 1.0, &[line_id(&key)], Some(0.0))[0];
+        let r = &readout_at(&both, 1.0, &[line_id(&key)], Some(&moved(0.0, 0.0)))[0];
         assert_eq!((r.a, r.b.is_some()), (None, true));
-        assert!(readout_at(&both, 1.0, &[line_id(&key), line_id_b(&key)], Some(0.0)).is_empty());
+        assert!(
+            readout_at(
+                &both,
+                1.0,
+                &[line_id(&key), line_id_b(&key)],
+                Some(&moved(0.0, 0.0))
+            )
+            .is_empty()
+        );
 
         // a heading goes the short way round; a rate does not
         let yaw = [pair("yaw", [359.0; 3], [1.0; 3], "degheading")];
         assert_eq!(
-            readout_at(&yaw, 1.0, &[], Some(0.0))[0].difference,
+            readout_at(&yaw, 1.0, &[], Some(&moved(0.0, 0.0)))[0].difference,
             Some(-2.0)
         );
         let back = [pair("yaw", [1.0; 3], [359.0; 3], "deg")];
         assert_eq!(
-            readout_at(&back, 1.0, &[], Some(0.0))[0].difference,
+            readout_at(&back, 1.0, &[], Some(&moved(0.0, 0.0)))[0].difference,
             Some(2.0)
         );
         let rate = [pair("rate", [359.0; 3], [1.0; 3], "deg/s")];
         assert_eq!(
-            readout_at(&rate, 1.0, &[], Some(0.0))[0].difference,
+            readout_at(&rate, 1.0, &[], Some(&moved(0.0, 0.0)))[0].difference,
             Some(358.0)
         );
 
@@ -3821,7 +4004,7 @@ mod tests {
             alt.b_hover(Letter::B).as_deref(),
             Some("B logs it in cm: no \u{394} is read")
         );
-        let r = &readout_at(std::slice::from_ref(&alt), 1.0, &[], Some(0.0))[0];
+        let r = &readout_at(std::slice::from_ref(&alt), 1.0, &[], Some(&moved(0.0, 0.0)))[0];
         assert_eq!(
             (r.a, r.b, r.difference),
             (Some((1.0, 10.0)), Some((1.0, 900.0)), None)
@@ -3832,7 +4015,7 @@ mod tests {
         let mut yaw = [pair("yaw", [359.0; 3], [1.0; 3], "deg")];
         yaw[0].unit_b = Some("degheading".into());
         assert_eq!(
-            readout_at(&yaw, 1.0, &[], Some(0.0))[0].difference,
+            readout_at(&yaw, 1.0, &[], Some(&moved(0.0, 0.0)))[0].difference,
             Some(-2.0)
         );
         alt.data_b = None;
@@ -3875,7 +4058,7 @@ mod tests {
 
         // swapped, that IMU is A's side of the first, under its own name,
         // and the second, which the new A lacks, is B's alone
-        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
+        plot.swap_pair(&b, b_at(Arc::new(test_log()), 8.0));
         let sides: Vec<(String, bool, bool)> = plot
             .selected
             .iter()
@@ -3899,7 +4082,7 @@ mod tests {
         assert!(!plot.is_selected(&gyr(Some(0))) && !plot.is_selected(&gyr(Some(1))));
 
         // and back, as it was
-        plot.swap(&a, b_at(Arc::clone(&b), -8.0));
+        plot.swap_pair(&a, b_at(Arc::clone(&b), -8.0));
         let titles: Vec<String> = plot.selected.iter().map(name).collect();
         assert_eq!(titles, ["IMU[0].GyrX", "IMU[1].GyrX"]);
         assert!(plot.selected.iter().all(|s| !s.only_b()));
@@ -3907,7 +4090,7 @@ mod tests {
 
         // swapped again, unticking the new A's field takes off the series
         // already there rather than adding a second
-        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
+        plot.swap_pair(&b, b_at(Arc::new(test_log()), 8.0));
         plot.toggle(gyr(None), &b);
         let keys: Vec<&SeriesKey> = plot.selected.iter().map(|s| &s.key).collect();
         assert_eq!(keys, [&gyr(Some(1))]);
@@ -4006,9 +4189,9 @@ mod tests {
         // swapped with a log of two, then compared with one of none, and
         // swapped again: B's alone, keyed IMU, B's side read as IMU[0]
         plot.set_b(Some(b_at(Arc::clone(&two), 0.0)));
-        plot.swap(&two, b_at(Arc::clone(&one), 0.0));
+        plot.swap_pair(&two, b_at(Arc::clone(&one), 0.0));
         plot.set_b(Some(b_at(Arc::clone(&no_imu), 0.0)));
-        plot.swap(&no_imu, b_at(Arc::clone(&two), 0.0));
+        plot.swap_pair(&no_imu, b_at(Arc::clone(&two), 0.0));
         let s = &plot.selected[0];
         assert!(s.only_b());
         assert_eq!(
@@ -4040,11 +4223,11 @@ mod tests {
         plot.set_b(Some(b_at(Arc::clone(&extra), 0.0)));
         plot.toggle_b(vibe.clone());
         // swapped, the field is the new A's, which A's tree ticks
-        plot.swap(&extra, b_at(Arc::new(test_log()), 0.0));
+        plot.swap_pair(&extra, b_at(Arc::new(test_log()), 0.0));
         assert!(!plot.selected[0].only_b());
         assert!(plot.is_selected(&vibe) && !plot.is_selected_b(&vibe));
         // swapped back, B's alone again
-        plot.swap(&a, b_at(Arc::clone(&extra), 0.0));
+        plot.swap_pair(&a, b_at(Arc::clone(&extra), 0.0));
         assert!(plot.selected[0].only_b() && plot.is_selected_b(&vibe));
         // Close B drops it
         plot.set_b(None);
@@ -4077,7 +4260,7 @@ mod tests {
         plot.toggle(gyr(Some(0)), &a);
         plot.toggle(gyr(Some(1)), &a);
         plot.set_b(Some(b_at(Arc::clone(&b), -8.0)));
-        plot.swap(&b, b_at(Arc::new(test_log()), 8.0));
+        plot.swap_pair(&b, b_at(Arc::new(test_log()), 8.0));
         assert!(plot.is_selected(&gyr(None)));
 
         // another log of one IMU opened as A: the series showing its IMU
@@ -4118,7 +4301,7 @@ mod tests {
         harness
             .state_mut()
             .0
-            .swap(&b, b_at(Arc::new(test_log()), 8.0));
+            .swap_pair(&b, b_at(Arc::new(test_log()), 8.0));
         assert_eq!(harness.state().0.hidden, [line_id_b(&roll())]);
         harness.run();
         let memory = PlotMemory::load(&harness.ctx, id).unwrap();
@@ -4133,11 +4316,12 @@ mod tests {
         let playhead = harness.state().0.playhead.unwrap();
         assert!((playhead - 10.1).abs() < 1e-9, "{playhead}");
 
-        // swapped back with an offset that puts the moment past the new
-        // A's end: the playhead is held at the end, and the view, moved
-        // by the offset alone, pans onto it
+        // swapped back with an offset that puts the moment where no log
+        // is: the playhead is held at the end, and the view, moved by the
+        // offset alone, pans onto it
         let end = *log.time_range().unwrap().end();
-        harness.state_mut().0.swap(&log, b_at(Arc::clone(&b), 30.0));
+        let b = b_at(Arc::clone(&b), 30.0);
+        harness.state_mut().0.swap(&log, b, covered(&log, None));
         harness.run();
         let playhead = harness.state().0.playhead.unwrap();
         assert!((playhead - end).abs() < 1e-9, "{playhead} at the end {end}");
@@ -4148,20 +4332,24 @@ mod tests {
     }
 
     #[test]
-    fn a_swap_pans_a_zoomed_view_onto_a_playhead_the_clamp_held_back() {
+    fn a_swap_pans_a_zoomed_view_onto_a_playhead_held_to_the_timeline() {
         let a = test_log();
         let b = b_log();
         let end = *a.time_range().unwrap().end();
         let mut plot = PlotPanel::default();
         plot.toggle(roll(), &a);
         plot.set_b(Some(b_at(Arc::clone(&b), 0.0)));
-        // within the new A's range, the view moves with the playhead
+        // where a log is, the view moves with the playhead, past the new
+        // A's end too
         plot.playhead = Some(1.0);
-        plot.swap(&a, b_at(Arc::clone(&b), 0.5));
+        plot.swap_pair(&a, b_at(Arc::clone(&b), 0.5));
         assert_eq!((plot.playhead, plot.pending_seek), (Some(1.5), None));
-        // held back to the new A's end, the view pans there
+        plot.playhead = Some(10.2);
+        plot.swap_pair(&a, b_at(Arc::clone(&b), 0.5));
+        assert_eq!((plot.playhead, plot.pending_seek), (Some(10.7), None));
+        // held back to the last covered moment, the view pans there
         plot.playhead = Some(end + 5.0);
-        plot.swap(&a, b_at(b, 0.0));
+        plot.swap(&a, b_at(b, 0.0), covered(&a, None));
         assert_eq!((plot.playhead, plot.pending_seek), (Some(end), Some(end)));
     }
 
@@ -4261,6 +4449,132 @@ mod tests {
         harness.state_mut().0.seek(2.1);
         let r = &harness.state().0.readout[0];
         assert!(r.a.is_some() && r.b.is_none());
+    }
+
+    /// Whether the view shows the time from `start` to `end`, and no more
+    /// than the margins around it.
+    fn shows(view: &RangeInclusive<f64>, start: f64, end: f64) -> bool {
+        let margin = (end - start) * 0.2;
+        (start - margin..=start).contains(view.start()) && (end..=end + margin).contains(view.end())
+    }
+
+    #[test]
+    fn past_the_end_of_a_the_whole_view_is_the_stretch_the_playhead_is_in() {
+        let log = test_log();
+        let settings = Settings::default();
+        let mut harness = roll_plot(&log, &settings);
+        let view = |harness: &egui_kittest::Harness<'_, (PlotPanel, bool)>| {
+            transform(harness).bounds().range_x()
+        };
+        let of_a = view(&harness);
+        let open = |harness: &mut egui_kittest::Harness<'_, (PlotPanel, bool)>, offset: f64| {
+            let b = b_at(b_log(), offset);
+            let timeline = covered(&log, Some(&b));
+            let plot = &mut harness.state_mut().0;
+            plot.set_timeline(timeline);
+            plot.set_b(Some(b));
+            harness.run();
+        };
+        let seek = |harness: &mut egui_kittest::Harness<'_, (PlotPanel, bool)>, time: f64| {
+            harness.state_mut().0.seek(time);
+            harness.run();
+            view(harness)
+        };
+        // the times A's line and B's are drawn over
+        let drawn = |harness: &egui_kittest::Harness<'_, (PlotPanel, bool)>| {
+            let s = &harness.state().0.selected[0];
+            [&s.thinned, &s.thinned_b].map(|side| {
+                let points = &side.as_ref().unwrap().points;
+                Some((points.first()?.x, points.last()?.x))
+            })
+        };
+
+        // B from 9 s before A to its middle, and one overlapping its end:
+        // A's view until the playhead leaves A, B's line cut to it, then
+        // both logs whole
+        for (offset, outside) in [(-18.0, -7.0), (-8.0, 11.5)] {
+            open(&mut harness, offset);
+            assert_eq!(view(&harness), of_a, "{offset}");
+            assert_eq!(seek(&mut harness, 2.2), of_a, "{offset}");
+            let whole = seek(&mut harness, outside);
+            let (start, end) = (1f64.min(10.0 + offset), 2.33f64.max(20.0 + offset));
+            assert!(shows(&whole, start, end), "{offset}: {whole:?}");
+            let [a, b] = drawn(&harness);
+            let (a, b) = (a.unwrap(), b.unwrap());
+            assert!(a.0 >= 2.0 && a.1 <= 2.33, "{offset}: {a:?}");
+            assert!((b.0 - 10.0 - offset).abs() < 1e-9, "{offset}: {b:?}");
+            assert!((b.1 - 20.0 - offset).abs() < 1e-9, "{offset}: {b:?}");
+            // back in A
+            assert_eq!(seek(&mut harness, 2.1), of_a, "{offset}");
+        }
+
+        // two hours apart: A's view, then B's stretch without A's line
+        open(&mut harness, 7200.0);
+        assert_eq!(view(&harness), of_a);
+        assert_eq!(drawn(&harness)[1], None);
+        let whole = seek(&mut harness, 7215.0);
+        assert!(shows(&whole, 7210.0, 7220.0), "{whole:?}");
+        assert_eq!(drawn(&harness), [None, Some((7210.0, 7220.0))]);
+        let r = &harness.state().0.readout[0];
+        assert!(r.a.is_none() && r.b.is_some(), "a dash for A");
+        assert_eq!(seek(&mut harness, 2.1), of_a);
+
+        // a stretch of a log that is not compared shows whole too, though
+        // no line is in it
+        let third = Timeline::new(log.time_range(), [500.0..=600.0]);
+        harness.state_mut().0.set_timeline(third);
+        let whole = seek(&mut harness, 510.0);
+        assert!(shows(&whole, 500.0, 600.0), "{whole:?}");
+
+        // a zoomed view stays zoomed, and pans to the playhead
+        PlotPanel::zoom_to(&harness.ctx, 2.0..=3.0);
+        harness.run();
+        let zoomed = seek(&mut harness, 550.0);
+        assert!((zoomed.start() - 549.5).abs() < 1e-6, "{zoomed:?}");
+        assert!((zoomed.end() - 550.5).abs() < 1e-6, "{zoomed:?}");
+    }
+
+    #[test]
+    fn past_the_end_of_a_the_axes_cover_what_the_stretch_shows_of_b() {
+        let mut plot = PlotPanel {
+            selected: vec![pair("a", [0.0, 5.0, 10.0], [-10.0, 0.0, 20.0], "m")],
+            b: Some(b_at(b_log(), 1.0)),
+            timeline: Timeline::new(Some(0.0..=2.0), [1.0..=3.0]),
+            ..PlotPanel::default()
+        };
+        // B's 0 s to 2 s are A's 1 s to 3 s, its last value past A's end
+        plot.seek(1.0);
+        plot.fit_b_extents();
+        assert_eq!(plot.selected[0].extent_b, Some((-10.0, 0.0)));
+        plot.seek(2.5);
+        plot.fit_b_extents();
+        assert_eq!(plot.selected[0].extent_b, Some((-10.0, 20.0)));
+    }
+
+    #[test]
+    fn a_click_past_the_end_of_a_goes_where_another_log_is() {
+        let log = test_log();
+        let settings = Settings::default();
+        let mut harness = roll_plot(&log, &settings);
+        // the click in the margin right of A's line: with A alone, its end
+        let (time, pos) = at(&harness, 0.99);
+        assert!(time > 2.3, "{time}");
+        let held = covered(&log, None).hold(time).unwrap();
+        click_at(&mut harness, pos);
+        assert_eq!(harness.state().0.playhead, Some(held));
+
+        // over a gap, the nearer edge of it
+        let timeline = Timeline::new(log.time_range(), [100.0..=200.0]);
+        harness.state_mut().0.set_timeline(timeline);
+        PlotPanel::zoom_to(&harness.ctx, 0.0..=100.0);
+        harness.run();
+        for (fraction, edge) in [(0.3, 2.33), (0.8, 100.0)] {
+            let (_, pos) = at(&harness, fraction);
+            click_at(&mut harness, pos);
+            assert_eq!(harness.state().0.playhead, Some(edge));
+            PlotPanel::zoom_to(&harness.ctx, 0.0..=100.0);
+            harness.run();
+        }
     }
 
     #[test]
@@ -4367,11 +4681,11 @@ mod tests {
         harness.state_mut().0.pick_b(b_at(Arc::clone(&no_att), 0.0));
         harness.run();
         let old_a = Arc::new(test_log());
-        harness.state_mut().0.swap(&no_att, b_at(old_a, 0.0));
+        harness.state_mut().0.swap_pair(&no_att, b_at(old_a, 0.0));
         harness.run();
         assert!(harness.state().0.hidden.is_empty() && !held(&harness));
         // and a second swap brings it back, hidden where it was
-        harness.state_mut().0.swap(&log, b_at(no_att, 0.0));
+        harness.state_mut().0.swap_pair(&log, b_at(no_att, 0.0));
         harness.run();
         harness.state_mut().0.pick_b(c(&first));
         harness.run();

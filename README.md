@@ -191,12 +191,16 @@ The tool is early. What works today:
   its own color, and its marker an arrow and the log's letter. A legend in
   the corner names them, and a click on one of its rows compares that log;
   the triangle folds it. A vehicle whose log has not begun yet, or has
-  ended, is a hollow ring where its track starts or ends. A click on any
-  track seeks to that log's time there.
+  ended, is a hollow ring where its track starts or ends; with two logs,
+  A is too. A click on any track seeks to that log's time there.
 - **Playback**: the bar under the plot plays the log back at 0.25 to 60
   times its pace, 5 at first, steps a second back or forward (ten with
   Shift), and scrubs with its slider; Space, Left, Right, `[` and `]` do
-  the same while no field or control has the keyboard. The plot's
+  the same while no field or control has the keyboard. With several logs
+  open it starts where A does and goes on to the end of the last one, and
+  the slider and the time beside it cover them all, from the start of the
+  first; time that no log covers is skipped. While A has nothing to show,
+  the whole view of the plot is the logs playing then. The plot's
   readout, the map's markers and the events list's highlight move along
   with the playhead, and a click on the plot puts the playhead there. A
   zoomed plot turns to the next page as the playhead nears its edge, and

@@ -1,5 +1,5 @@
-//! Playback: what moves the playhead through the log's time by itself, at
-//! a chosen speed. The playhead is the plot's, which every seek moves as
+//! Playback: what moves the playhead through the open logs' time by itself,
+//! at a chosen speed. The playhead is the plot's, which every seek moves as
 //! well, so playing goes on from wherever a seek puts it; this holds only
 //! whether it plays and the time it last moved.
 
@@ -159,17 +159,6 @@ impl Playback {
     }
 }
 
-/// Where Play starts: at `playhead`, which lies in `range`, or at the
-/// range's first time when there is none yet or it stands at the end,
-/// where the last playing stopped.
-#[must_use]
-pub fn start_from(playhead: Option<f64>, range: &RangeInclusive<f64>) -> f64 {
-    match playhead {
-        Some(time) if time < *range.end() => time,
-        _ => *range.start(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -264,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn playing_stops_at_the_end_and_play_there_starts_over() {
+    fn playing_stops_at_the_end() {
         let range = 2.0..=10.0;
         let mut playback = Playback::default();
         playback.play();
@@ -273,17 +262,6 @@ mod tests {
         assert_eq!(steps[1], Some(Step::Moved(9.0)));
         assert_eq!(steps[2], Some(Step::Ended(10.0)));
         assert!(!playback.is_playing());
-
-        // Play at the end starts at the first time, as it does before
-        // anything played; anywhere else, there
-        assert_eq!(
-            (
-                start_from(Some(10.0), &range),
-                start_from(None, &range),
-                start_from(Some(4.5), &range),
-            ),
-            (2.0, 2.0, 4.5)
-        );
     }
 
     #[test]

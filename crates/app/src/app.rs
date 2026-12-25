@@ -37,11 +37,12 @@ use crate::params::ParamsPanel;
 use crate::parquetdir;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::picks::{Choices, Group, Outcome, Picks, ReadFile, Via};
-use crate::playback::{self, Playback, Speed, Step};
+use crate::playback::{Playback, Speed, Step};
 use crate::plot::{Hints, PlotB, PlotPanel};
 use crate::settings::{BottomTab, Settings, TimeAxis};
 use crate::style;
 use crate::timefmt;
+use crate::timeline::Timeline;
 use crate::tree;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::worker::NotOpened;
@@ -559,6 +560,7 @@ impl AftermissionApp {
         self.only_in_b = None;
         self.start_over();
         self.plot.unload();
+        self.sync_timeline();
         // an error beside a log was about one beside it, or one that did
         // not open in its place; with the log closed it explains nothing
         self.error = None;
@@ -579,27 +581,45 @@ impl AftermissionApp {
     }
 
     /// Seek to a time of the log `id`, on its own clock: A's as it is, and
-    /// another's moved onto A's clock by its offset and kept within A's
-    /// range, so the playhead never leaves A's log. What a click on a track
-    /// or on an event asks.
+    /// another's moved onto A's clock by its offset. What a click on a
+    /// track or on an event asks.
     fn seek_to(&mut self, id: LogId, time: f64) {
         let time = if self.log.as_ref().is_some_and(|a| a.id == id) {
             time
         } else {
             let other = self.others.iter().find(|other| other.log.id == id);
-            let (Some(other), Some(range)) = (other, self.time_range()) else {
+            let Some(other) = other else {
                 return;
             };
-            (time + other.offset()).clamp(*range.start(), *range.end())
+            time + other.offset()
         };
         self.plot.seek(time);
     }
 
     /// Give the plot B and its offset as they are now, so the readout it
-    /// refreshes before it draws reads them.
+    /// refreshes before it draws reads them, and the time the logs cover,
+    /// which any of the offsets changes.
     fn sync_b(&mut self) {
+        self.sync_timeline();
         let b = self.plot_b();
         self.plot.set_b(b);
+    }
+
+    /// Give the plot the time the open logs cover now, which holds the
+    /// playhead to it.
+    fn sync_timeline(&mut self) {
+        let timeline = self.timeline();
+        self.plot.set_timeline(timeline);
+    }
+
+    /// The time the open logs cover, on A's clock.
+    fn timeline(&self) -> Timeline {
+        let others = self
+            .others
+            .iter()
+            .filter_map(|other| other.log.time_range_moved(other.offset()));
+        let a = self.log.as_ref().and_then(|log| log.time_range());
+        Timeline::new(a, others)
     }
 
     /// The log compared with A, as the plot holds it.
@@ -1163,6 +1183,7 @@ impl AftermissionApp {
         self.log_path = path;
         self.others.close_all();
         self.only_in_b = None;
+        self.sync_timeline();
     }
 
     /// Every panel but the plot starts over on a new A: playback pauses,
@@ -1213,6 +1234,7 @@ impl AftermissionApp {
             lineup,
             by_hand: None,
         });
+        self.sync_timeline();
     }
 
     /// Review the log compared as A, and A in its place, as the row's Swap
@@ -1233,8 +1255,9 @@ impl AftermissionApp {
         let a = Arc::clone(a);
         tracing::info!(a = %a.name, "the log compared is A now");
         self.start_over();
+        let timeline = self.timeline();
         if let Some(b) = self.plot_b() {
-            self.plot.swap(&a, b);
+            self.plot.swap(&a, b, timeline);
         }
         self.retitle(ctx);
     }
@@ -1304,7 +1327,7 @@ impl AftermissionApp {
     fn transport_keys(&mut self, ctx: &Context) {
         use egui::{Key, Modifiers};
 
-        if self.time_range().is_none() || self.exporting() || ctx.egui_wants_keyboard_input() {
+        if self.plot.timeline().is_empty() || self.exporting() || ctx.egui_wants_keyboard_input() {
             return;
         }
         // Shift first: a key asked for without it matches with it too
@@ -1351,58 +1374,72 @@ impl AftermissionApp {
         self.csv_dialog.is_some() || self.param_dialog.is_some() || parquet
     }
 
-    /// The time the open log plays through; None without a log or a
-    /// timed record in it.
-    fn time_range(&self) -> Option<RangeInclusive<f64>> {
-        self.log.as_ref().and_then(|log| log.time_range())
-    }
-
-    /// Play or pause. Play goes on from the playhead, or starts at the
-    /// log's first time when nothing has been played or sought yet, or
-    /// when playing last ran to the end.
+    /// Play or pause. Play goes on from the playhead, or starts at A's
+    /// first time when nothing has been played or sought yet, or when
+    /// playing last ran to the end. Nothing without a log or a timed
+    /// record in A.
     fn toggle_playback(&mut self) {
-        let Some(range) = self.time_range() else {
+        let Some(from) = self.plot.timeline().play_from(self.plot.playhead()) else {
             return;
         };
         if self.playback.is_playing() {
             self.playback.pause();
             return;
         }
-        let from = playback::start_from(self.plot.playhead(), &range);
         if self.plot.playhead() != Some(from) {
             self.plot.seek(from);
         }
         self.playback.play();
     }
 
-    /// Move the playhead `seconds` forward, or back when negative, within
-    /// the log's time, playing or paused; from the log's first time when
-    /// it has not moved yet.
-    fn step_playhead(&mut self, seconds: f64) {
-        let Some(range) = self.time_range() else {
-            return;
-        };
-        let (start, end) = (*range.start(), *range.end());
-        let from = self.plot.playhead().unwrap_or(start);
-        self.plot.seek((from + seconds).clamp(start, end));
+    /// Where the playhead is, or A's first time when it has not moved yet;
+    /// None without a timeline.
+    fn playhead_or_start(&self) -> Option<f64> {
+        self.plot
+            .playhead()
+            .or_else(|| self.plot.timeline().start())
     }
 
-    /// While playing, move the playhead by the time since the last frame
-    /// and ask for the next one; under an export's window, pause.
+    /// Move the playhead `seconds` forward, or back when negative, within
+    /// the time the logs cover and over a gap in it, playing or paused;
+    /// from A's first time when it has not moved yet.
+    fn step_playhead(&mut self, seconds: f64) {
+        let timeline = self.plot.timeline();
+        let to = self
+            .playhead_or_start()
+            .and_then(|from| timeline.time(timeline.place(from) + seconds));
+        if let Some(to) = to {
+            self.plot.seek(to);
+        }
+    }
+
+    /// While playing, move the playhead by the time since the last frame,
+    /// straight over a gap no log covers, and ask for the next one; under
+    /// an export's window, pause.
     fn advance_playback(&mut self, ctx: &Context) {
         if !self.playback.is_playing() {
             return;
         }
-        let range = self.time_range().filter(|_| !self.exporting());
-        let (Some(range), Some(playhead)) = (range, self.plot.playhead()) else {
+        let timeline = self.plot.timeline();
+        let playhead = self
+            .plot
+            .playhead()
+            .filter(|_| !timeline.is_empty() && !self.exporting());
+        let Some(playhead) = playhead else {
             self.playback.pause();
             return;
         };
         let now = ctx.input(|i| i.time);
         let frame = ctx.cumulative_frame_nr();
-        if let Some(Step::Moved(time) | Step::Ended(time)) =
-            self.playback
-                .advance(self.settings.speed, now, frame, playhead, &range)
+        let step = self.playback.advance(
+            self.settings.speed,
+            now,
+            frame,
+            timeline.place(playhead),
+            &(0.0..=timeline.length()),
+        );
+        if let Some(Step::Moved(place) | Step::Ended(place)) = step
+            && let Some(time) = timeline.time(place)
         {
             self.plot.play_to(time);
         }
@@ -1569,6 +1606,11 @@ impl AftermissionApp {
         }
         self.handle_drop(&ctx);
         self.shortcuts(&ctx);
+        debug_assert_eq!(
+            *self.plot.timeline(),
+            self.timeline(),
+            "a change to the open logs gave the plot no new timeline"
+        );
         self.advance_playback(&ctx);
         let room = Room::of(platform, ctx.content_rect().width());
         self.measure_height(platform, &ctx);
@@ -2353,15 +2395,16 @@ impl AftermissionApp {
         }
     }
 
-    /// The transport: play and pause, a step back and one forward, the
-    /// playhead's time since the log's first and the log's length, the
-    /// time of day on the UTC axis, a slider to scrub, and the speed.
+    /// The transport: play and pause, a step back and one forward, how far
+    /// the playhead is into the time the logs cover and how long that is,
+    /// the time of day on the UTC axis, a slider to scrub, and the speed.
     /// Where the slider would have no room among them, it goes under them,
     /// with the speed and Follow.
     /// Disabled for a log without a timed record, and under an export's
     /// window.
     fn transport_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog) {
-        let range = log.time_range();
+        let at = self.playhead_or_start();
+        let length = self.plot.timeline().length();
         let clock = log.wall_clock(self.settings.time_axis);
         // By the width alone, and not by what the row leaves: the time
         // grows a digit as it passes ten minutes, and a slider that moved
@@ -2369,7 +2412,7 @@ impl AftermissionApp {
         let needs = TRANSPORT_WIDTH + if clock.is_some() { CLOCK_WIDTH } else { 0.0 };
         let width = ui.available_width();
         let slider_below = width < needs;
-        ui.add_enabled_ui(range.is_some() && !self.exporting(), |ui| {
+        ui.add_enabled_ui(at.is_some() && !self.exporting(), |ui| {
             ui.horizontal(|ui| {
                 let (icon, tip) = if self.playback.is_playing() {
                     ("\u{23F8}", "Pause (Space)")
@@ -2398,31 +2441,29 @@ impl AftermissionApp {
                 {
                     self.step_playhead(by);
                 }
-                let Some(range) = range else {
+                let Some(at) = at else {
                     ui.weak("No timed records");
                     return;
                 };
-                let (start, end) = (*range.start(), *range.end());
-                let at = self.plot.playhead().unwrap_or(start);
                 ui.monospace(format!(
                     "{} / {}",
-                    timefmt::boot_time(at - start, 0.1),
-                    timefmt::boot_time(end - start, 0.1)
+                    timefmt::boot_time(self.plot.timeline().place(at), 0.1),
+                    timefmt::boot_time(length, 0.1)
                 ));
                 if let Some(base) = clock {
                     ui.monospace(timefmt::utc_time(base.wall_clock_unix_ms(at * 1000.0), 1.0));
                 }
                 if !slider_below {
-                    self.seek_row(ui, start..=end);
+                    self.seek_row(ui);
                 }
             });
-            if slider_below && let Some(range) = log.time_range() {
+            if slider_below && at.is_some() {
                 ui.horizontal(|ui| {
                     // A time too long for the row above widens what is
                     // available, and would push Follow out of sight. A
                     // sliver of a transport keeps a slider all the same.
                     ui.set_max_width(width.max(SEEK_ROW_WIDTH));
-                    self.seek_row(ui, range);
+                    self.seek_row(ui);
                 });
             }
         });
@@ -2430,7 +2471,7 @@ impl AftermissionApp {
 
     /// Follow and the speed at the right end of a row, and the slider
     /// across the rest.
-    fn seek_row(&mut self, ui: &mut egui::Ui, range: RangeInclusive<f64>) {
+    fn seek_row(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.checkbox(&mut self.settings.follow_map, "Follow")
                 .on_hover_text(
@@ -2446,27 +2487,37 @@ impl AftermissionApp {
                 })
                 .response
                 .on_hover_text("Speed ([ and ])");
-            self.seek_slider(ui, range);
+            self.seek_slider(ui);
         });
     }
 
-    /// The slider that seeks through `range`, as wide as there is room.
-    fn seek_slider(&mut self, ui: &mut egui::Ui, range: RangeInclusive<f64>) {
+    /// The slider that seeks through the time the logs cover, as wide as
+    /// there is room; a gap no log covers takes none of it.
+    fn seek_slider(&mut self, ui: &mut egui::Ui) {
+        let timeline = self.plot.timeline();
+        let Some(at) = self.playhead_or_start() else {
+            return;
+        };
+        let mut place = timeline.place(at);
         ui.spacing_mut().slider_width = ui.available_width();
-        let mut time = self.plot.playhead().unwrap_or(*range.start());
         let slider = ui
             .add(
-                egui::Slider::new(&mut time, range)
+                egui::Slider::new(&mut place, 0.0..=timeline.length())
                     .show_value(false)
                     .trailing_fill(true),
             )
-            .on_hover_text("Seek through the log");
+            .on_hover_text(if self.others.is_empty() {
+                "Seek through the log"
+            } else {
+                "Seek through the logs"
+            });
+        let to = slider.changed().then(|| timeline.time(place)).flatten();
         // a drag pauses while it lasts; a click seeks
         if slider.drag_started() {
             self.playback.begin_scrub();
         }
-        if slider.changed() {
-            self.plot.seek(time);
+        if let Some(to) = to {
+            self.plot.seek(to);
         }
         if slider.drag_stopped() {
             self.playback.end_scrub();
@@ -6057,23 +6108,24 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_to_a_time_of_b_moves_by_the_offset_and_stays_in_a() {
+    fn a_seek_to_a_time_of_b_moves_by_the_offset_and_stays_where_a_log_is() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
         let b_path = dir.path().join("b.bin");
         std::fs::write(&b_path, crate::model::testlog::b_bytes()).unwrap();
         compare(&mut app, &b_path);
         // at arming: B's 10 s start stands in for its arming, A armed at
-        // 2.03 s, so B's times draw 7.97 s earlier; A's run 1 s to 2.33 s
-        let seeks = [(10.1, 2.13), (20.0, 2.33), (0.0, 1.0)];
+        // 2.03 s, so B's 10 s to 20 s draw 7.97 s earlier, and A's times
+        // run 1 s to 2.33 s
+        let seeks = [(10.1, 2.13), (20.0, 12.03), (25.0, 12.03), (0.0, 1.0)];
         for (b_time, a_time) in seeks {
             app.seek_to(app.log_b().unwrap().id, b_time);
             let playhead = app.plot().playhead().unwrap();
             assert!((playhead - a_time).abs() < 1e-9, "{b_time}: {playhead}");
         }
-        // A's own times go as they are, as before
-        app.seek_to(app.log().unwrap().id, 5.0);
-        assert_eq!(app.plot().playhead(), Some(5.0));
+        // A's own times go as they are, to the bit
+        app.seek_to(app.log().unwrap().id, 2.1);
+        assert_eq!(app.plot().playhead(), Some(2.1));
     }
 
     /// A file dropped on the window, as the desktop hands one over: a
@@ -7673,6 +7725,241 @@ mod tests {
         assert!(at < 5.0, "from the start again: {at}");
     }
 
+    /// The long flight as A, 1 s to 100 s, with a log of `times`, armed at
+    /// the first of them, `offset` later on A's clock.
+    fn long_flight_beside(dir: &Path, times: &[f64], offset: f64) -> AftermissionApp {
+        let mut app = long_flight(dir);
+        let path = dir.join("other.bin");
+        let bytes = crate::model::testlog::timed_bytes(times, Some(times[0]), None);
+        std::fs::write(&path, bytes).unwrap();
+        compare(&mut app, &path);
+        app.apply(PairAction::ByHand(offset), &Context::default());
+        app
+    }
+
+    #[test]
+    fn playing_runs_through_every_log_and_over_the_gap_between() {
+        let dir = tempfile::tempdir().unwrap();
+        // the other log from 1000 s to 1030 s on A's clock
+        let mut app = long_flight_beside(dir.path(), &[5.0, 35.0], 995.0);
+        app.settings.speed = Speed::from(5);
+        let mut harness = player(app);
+        harness.get_by_label("0:00.0 / 2:09.0");
+
+        // half a second a frame: over the end of A and on in the other log
+        harness.state_mut().plot.seek(99.8);
+        harness.key_press(egui::Key::Space);
+        harness.step();
+        harness.step();
+        let at = playhead(&harness);
+        assert!((at - 1000.8).abs() < 1e-5, "{at}");
+        assert!(playing(&harness), "it does not stop at A's end");
+        harness.key_press(egui::Key::Space);
+        harness.step();
+
+        // a step goes back over the gap, and on over it
+        harness.state_mut().plot.seek(1000.5);
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.step();
+        assert!((playhead(&harness) - 99.5).abs() < 1e-9);
+        harness.key_press(egui::Key::ArrowRight);
+        harness.step();
+        assert!((playhead(&harness) - 1000.5).abs() < 1e-9);
+        harness.get_by_label("1:39.5 / 2:09.0");
+
+        // it stops at the end of the last log, and starts over
+        harness.state_mut().plot.seek(1029.9);
+        harness.key_press(egui::Key::Space);
+        harness.step();
+        harness.step();
+        assert!(!playing(&harness));
+        assert_eq!(harness.state().plot.playhead(), Some(1030.0));
+        harness.get_by_label("2:09.0 / 2:09.0");
+        harness.key_press(egui::Key::Space);
+        harness.step();
+        assert!(playhead(&harness) < 5.0);
+    }
+
+    #[test]
+    fn a_zoomed_view_goes_along_when_a_seek_plays_over_a_gap_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        for sought in [100.0, 99.95, 99.0] {
+            // the other log from 1000 s to 1030 s on A's clock
+            let mut app = long_flight_beside(dir.path(), &[5.0, 35.0], 995.0);
+            // a quarter of a second a frame
+            app.settings.speed = Speed::from(4);
+            let mut harness = player(app);
+            harness.step();
+            PlotPanel::zoom_to(&harness.ctx, 40.0..=60.0);
+            harness.state_mut().plot.seek(50.0);
+            harness.key_press(egui::Key::Space);
+            harness.step();
+            harness.step();
+            // sought from outside the plot, as from the events list: the
+            // first two so close to A's end that the same frame plays on
+            // into the other log, the third some frames before it
+            harness.state_mut().plot.seek(sought);
+            for _ in 0..40 {
+                harness.step();
+                let view = harness.state().plot.zoomed_range(&harness.ctx).unwrap();
+                let at = playhead(&harness);
+                assert!(view.contains(&at), "{sought}: {at} off {view:?}");
+                let width = view.end() - view.start();
+                assert!((width - 20.0).abs() < 1e-6, "{sought}: {width}");
+            }
+            assert!(playhead(&harness) > 1000.0, "{sought}");
+        }
+    }
+
+    #[test]
+    fn a_log_still_reads_at_the_end_playing_stops_at() {
+        let dir = tempfile::tempdir().unwrap();
+        // ends that no float holds exactly
+        let mut app = long_flight_beside(dir.path(), &[5.1, 35.3], 995.0);
+        app.toggle_series(crate::model::SeriesKey {
+            type_name: "ATT".into(),
+            field: "Roll".into(),
+            instance: None,
+        });
+        app.settings.speed = Speed::from(7);
+        let mut harness = player(app);
+        for i in 0..40 {
+            let offset = 995.0 + f64::from(i) * 0.137;
+            let ctx = Context::default();
+            harness.state_mut().apply(PairAction::ByHand(offset), &ctx);
+            harness.state_mut().plot.seek(offset + 35.0);
+            harness.key_press(egui::Key::Space);
+            harness.step();
+            harness.step();
+            assert!(!playing(&harness), "{offset}");
+            assert_eq!(playhead(&harness), 35.3 + offset);
+            let of_b = harness.state().plot.readout[0].b;
+            assert_eq!(of_b, Some((35.3, 0.0)), "{offset}");
+        }
+    }
+
+    #[test]
+    fn the_demo_pair_still_reads_where_playing_ends() {
+        let ctx = Context::default();
+        for align in [Align::Automatic, Align::Utc] {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            app.open_demo_pair(&ctx);
+            wait(&mut app, &ctx);
+            app.apply(PairAction::Align(align), &ctx);
+            app.settings.speed = Speed::from(7);
+            let a = app.log().unwrap().time_range().unwrap();
+            let b = app.others.compared().unwrap();
+            let end = *b.log.time_range_moved(b.offset()).unwrap().end();
+            // A's fields end before its last record, and so do B's
+            app.plot.seek(*a.end());
+            assert!(app.plot.readout.iter().all(|r| r.a.is_some()), "{align:?}");
+            app.plot.seek(end - 0.3);
+            let mut harness = player(app);
+            harness.key_press(egui::Key::Space);
+            harness.step();
+            harness.step();
+            assert!(!playing(&harness));
+            assert_eq!(playhead(&harness), end);
+            let readout = &harness.state().plot.readout;
+            assert_eq!(readout.len(), 2);
+            for r in readout {
+                assert!(r.a.is_none() && r.b.is_some(), "{align:?}: {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn playing_starts_with_a_though_another_log_starts_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        // the other log from 40 s before A's start to 50 s
+        let app = long_flight_beside(dir.path(), &[5.0, 94.0], -44.0);
+        let mut harness = player(app);
+        // the time beside the slider counts from the first log's start
+        harness.get_by_label("0:40.0 / 2:19.0");
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.step();
+        assert_eq!(harness.state().plot.playhead(), Some(0.0));
+        harness.state_mut().plot.seek(100.0);
+        harness.key_press(egui::Key::Space);
+        harness.step();
+        assert!(playing(&harness));
+        let at = playhead(&harness);
+        assert!((1.0..3.0).contains(&at), "A's start: {at}");
+    }
+
+    #[test]
+    fn the_slider_gives_a_gap_no_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = long_flight_beside(dir.path(), &[5.0, 104.0], 100_000.0);
+        let mut harness = player(app);
+        let rail = harness.get_by_role(egui::accesskit::Role::Slider).rect();
+        // two logs of 99 s: the second takes the right half
+        for (part, times) in [(0.25, 40.0..60.0), (0.75, 100_045.0..100_065.0)] {
+            let at = egui::pos2(rail.left() + rail.width() * part, rail.center().y);
+            harness.hover_at(at);
+            harness.step();
+            harness.drag_at(at);
+            harness.step();
+            harness.drop_at(at);
+            harness.step();
+            let at = playhead(&harness);
+            assert!(times.contains(&at), "{part}: {at}");
+        }
+    }
+
+    #[test]
+    fn the_playhead_is_held_when_the_logs_cover_less() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = long_flight_beside(dir.path(), &[5.0, 304.0], 0.0);
+        assert_eq!(app.settings.align, Align::Automatic);
+        // the other log moved back under it
+        app.plot.seek(290.0);
+        app.apply(PairAction::ByHand(-100.0), &ctx);
+        assert_eq!(app.plot.playhead(), Some(204.0));
+        // and lined up another way: by its start, 4 s earlier
+        app.apply(PairAction::ByHand(0.0), &ctx);
+        app.plot.seek(304.0);
+        app.apply(PairAction::Align(Align::Start), &ctx);
+        assert_eq!(app.plot.playhead(), Some(300.0));
+        app.apply(PairAction::Reset, &ctx);
+        assert_eq!(app.plot.playhead(), Some(300.0));
+
+        // a swap keeps the moment, past the new A's end or not
+        app.swap(&ctx);
+        assert_eq!(app.plot.playhead(), Some(304.0));
+        app.swap(&ctx);
+        assert_eq!(app.plot.playhead(), Some(300.0));
+
+        // closed, the longest log leaves the end of the rest
+        app.close_compared(&ctx);
+        assert_eq!(app.plot.playhead(), Some(100.0));
+        assert_eq!(app.plot.cursor, Some(100.0));
+        // a playhead some log still covers stays where it is
+        app.plot.seek(33.25);
+        app.close(&ctx);
+        assert_eq!(app.plot.playhead(), None);
+        assert!(app.plot.timeline().is_empty());
+    }
+
+    #[test]
+    fn an_event_past_the_end_of_a_is_sought_and_highlighted() {
+        let dir = tempfile::tempdir().unwrap();
+        // armed at 5.3 s, a time no float holds exactly, 995 s later
+        let mut app = long_flight_beside(dir.path(), &[5.3, 35.0], 995.0);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("B's events").click();
+            harness.run();
+            harness.get_by_label_contains("B Armed").click();
+            harness.run();
+            let row = harness.get_by_label_contains("B Armed");
+            let selected = row.accesskit_node().toggled();
+            assert_eq!(selected, Some(egui::accesskit::Toggled::True));
+        });
+        assert_eq!(app.plot.playhead(), Some(5.3 + 995.0));
+    }
+
     #[test]
     fn a_widget_with_the_keyboard_keeps_space_and_the_arrows() {
         let dir = tempfile::tempdir().unwrap();
@@ -8909,7 +9196,7 @@ mod tests {
     #[test]
     #[ignore = "renders a README picture; run on demand"]
     fn hero_shot_compare() {
-        use crate::model::{SeriesKey, nearest_within};
+        use crate::model::{SeriesKey, nearest_in_reach};
 
         let out = hero_dir();
         let ctx = Context::default();
@@ -8942,7 +9229,8 @@ mod tests {
             .find(|&(&x, &y)| {
                 x > 150.0
                     && y > 6.0
-                    && nearest_within(&b_pitch.xs, x - offset).is_some_and(|i| b_pitch.ys[i] > 9.0)
+                    && nearest_in_reach(&b_pitch.xs, x, offset, None)
+                        .is_some_and(|i| b_pitch.ys[i] > 9.0)
             })
             .map(|(&x, _)| x)
             .expect("the flights share an eastbound leg");

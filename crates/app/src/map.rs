@@ -18,7 +18,7 @@ use walkers::{
 
 use crate::legend;
 use crate::letter::Letter;
-use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_within};
+use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_in_reach};
 use crate::pointer::clicked_at;
 use crate::settings::TimeAxis;
 use crate::timefmt;
@@ -208,12 +208,12 @@ fn in_order<'a>(view: &OnView<'a>) -> Vec<Shown<'a>> {
                 },
                 width: if is_a || compared { LINE } else { THIN_LINE },
                 marker: view.cursor.and_then(|cursor| {
-                    if is_a {
-                        Marker::of_a(on.log, cursor)
-                    } else if several {
-                        Marker::among_several(on.log, cursor - on.offset)
+                    if is_a && view.logs.len() == 1 {
+                        Marker::alone(on.log, cursor)
+                    } else if is_a || several {
+                        Marker::among_others(on.log, cursor, on.offset)
                     } else {
-                        Marker::of_pair(on.log, cursor - on.offset)
+                        Marker::of_pair(on.log, cursor, on.offset)
                     }
                 }),
             }
@@ -246,10 +246,11 @@ impl MapPanel {
 
     /// The map of the logs in `view`, each one's track with a marker at the
     /// cursor. A's is an arrow along the vehicle's heading where the log
-    /// gives one. A log compared with A alone has a ring, where its track
-    /// reaches. With more logs each has an arrow in its color, or outside
-    /// its log's time a hollow ring at the nearest end of its track, and a
-    /// row in the legend. Hover labels read each log's time through its own
+    /// gives one, or outside its log's time, where another log plays, a
+    /// hollow ring at the nearest end of its track. A log compared with A
+    /// alone has a ring, where its track reaches. With more logs each has
+    /// an arrow in its color, or a hollow ring as A has, and a row in the
+    /// legend. Hover labels read each log's time through its own
     /// clock. With `follow`, the map centers on A's marker, or on the
     /// compared log's when A has no track, when it nears the view's edge,
     /// and a drag, scroll or zoom of the map by hand turns `follow` off.
@@ -615,7 +616,8 @@ enum Look {
 }
 
 impl Marker {
-    fn of_a(log: &LoadedLog, time: f64) -> Option<Marker> {
+    /// The marker of the only log open.
+    fn alone(log: &LoadedLog, time: f64) -> Option<Marker> {
         Some(Marker {
             index: log.track.nearest(time)?,
             look: Look::Arrow(log.heading_at(time)),
@@ -623,18 +625,23 @@ impl Marker {
     }
 
     /// The marker of the log compared with A alone, only where its track
-    /// reaches, at `time` on its own clock.
-    fn of_pair(log: &LoadedLog, time: f64) -> Option<Marker> {
+    /// reaches, by [`nearest_in_reach`], at `time` on A's clock, `offset`
+    /// ahead of its own.
+    fn of_pair(log: &LoadedLog, time: f64, offset: f64) -> Option<Marker> {
+        let range = log.time_range_moved(offset);
         Some(Marker {
-            index: nearest_within(&log.track.times, time)?,
+            index: nearest_in_reach(&log.track.times, time, offset, range.as_ref())?,
             look: Look::Ring,
         })
     }
 
-    /// The marker of one of several logs beside A, at `time` on its own
-    /// clock.
-    fn among_several(log: &LoadedLog, time: f64) -> Option<Marker> {
-        let covered = log.time_range().is_some_and(|range| range.contains(&time));
+    /// The marker of A with another log open, or of one of several beside
+    /// it, at `time` on A's clock, `offset` ahead of its own.
+    fn among_others(log: &LoadedLog, time: f64, offset: f64) -> Option<Marker> {
+        let covered = log
+            .time_range_moved(offset)
+            .is_some_and(|range| range.contains(&time));
+        let time = time - offset;
         Some(Marker {
             index: log.track.nearest(time)?,
             look: if covered {
@@ -1338,23 +1345,73 @@ mod tests {
     fn a_vehicle_outside_its_logs_time_waits_at_the_end_of_its_track() {
         // the log starts at 0.5 s, before its track does
         let log = a_log();
-        let look = |time: f64| Marker::among_several(&log, time).unwrap();
+        let look = |time: f64| Marker::among_others(&log, time, 0.0).unwrap();
         assert_eq!((look(0.2).index, look(0.2).look), (0, Look::Hollow));
         assert_eq!(look(0.6).index, 0);
         assert!(matches!(look(0.6).look, Look::Arrow(Some(_))));
         assert_eq!(look(2.1).index, 1);
         assert!(matches!(look(2.1).look, Look::Arrow(Some(_))));
         assert_eq!((look(3.5).index, look(3.5).look), (2, Look::Hollow));
-        assert_eq!(Marker::among_several(&track_log(&[]), 0.5), None);
-        // in a pair B's is a ring, and only where its track is
-        let ring = |time: f64| Marker::of_pair(&log, time);
-        assert_eq!(ring(0.6), None);
+        assert_eq!(Marker::among_others(&track_log(&[]), 0.5, 0.0), None);
+        // in a pair B's is a ring, and only where its track is, or a point's
+        // time away while the log goes on
+        let ring = |time: f64| Marker::of_pair(&log, time, 0.0);
+        assert_eq!(ring(0.4), None);
+        assert_eq!(ring(0.6).map(|m| m.index), Some(0));
         let there = Marker {
             index: 1,
             look: Look::Ring,
         };
         assert_eq!(ring(2.1), Some(there));
         assert_eq!(ring(3.5), None);
+        // points 0.2 s apart: the log has started, its track has not
+        let quick = track_log(&[(1.0, 47.0, 8.0), (1.2, 47.001, 8.001), (1.4, 47.002, 8.002)]);
+        let ring = |time: f64| Marker::of_pair(&quick, time, 0.0).map(|m| m.index);
+        assert_eq!((ring(0.7), ring(0.9)), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_vehicle_is_there_at_the_very_ends_of_its_log_however_it_is_moved() {
+        let log = a_log();
+        let range = log.time_range().unwrap();
+        let times = &log.track.times;
+        // without a range nothing past the ends counts, to hide a rounding
+        let bare = |time: f64, offset: f64| nearest_in_reach(times, time, offset, None);
+        for i in 0..200 {
+            let offset = 995.0 + f64::from(i) * 0.137;
+            assert_eq!(bare(times[0] + offset, offset), Some(0), "{offset}");
+            assert_eq!(bare(times[2] + offset, offset), Some(2), "{offset}");
+            for time in [range.start() + offset, range.end() + offset] {
+                let look = Marker::among_others(&log, time, offset).unwrap().look;
+                assert!(matches!(look, Look::Arrow(_)), "{offset}: {time}");
+            }
+            for (index, time) in [(0, *range.start()), (0, times[0]), (2, times[2])] {
+                let marker = Marker::of_pair(&log, time + offset, offset);
+                assert_eq!(marker.map(|m| m.index), Some(index), "{offset}");
+            }
+        }
+    }
+
+    #[test]
+    fn past_its_end_as_marker_is_hollow_once_another_log_is_open() {
+        let of_a = |logs: &[(LoadedLog, f64)], cursor: f64| {
+            let logs = on_map(logs);
+            let shown = in_order(&on_view(&logs, 1, Some(cursor)));
+            assert_eq!(shown[0].on.letter, Letter::A);
+            shown[0].marker.unwrap()
+        };
+        let mut logs = vec![(a_log(), 0.0)];
+        assert!(matches!(of_a(&logs, 9.0).look, Look::Arrow(_)));
+        for _ in 0..2 {
+            logs.push((a_log(), 8.0));
+            let past = Marker {
+                index: 2,
+                look: Look::Hollow,
+            };
+            assert_eq!(of_a(&logs, 9.0), past);
+            assert_eq!(of_a(&logs, 0.2).look, Look::Hollow);
+            assert!(matches!(of_a(&logs, 2.1).look, Look::Arrow(Some(_))));
+        }
     }
 
     #[test]

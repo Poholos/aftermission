@@ -35,6 +35,7 @@ mod pointer;
 mod settings;
 mod style;
 mod timefmt;
+mod timeline;
 mod tracks;
 mod tree;
 mod worker;
