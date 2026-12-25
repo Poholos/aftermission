@@ -14,7 +14,7 @@ publish = false
 [workspace.dependencies]
 # Without its `mmap` feature: opening a map is `unsafe`, since another
 # program that cuts the file short can end this one.
-dflog = "0.3.1"
+dflog = "0.3.2"
 
 eframe = { version = "0.38", features = ["persistence"] }
 # The emoji fonts egui bundled by default before 0.37: the transport's
