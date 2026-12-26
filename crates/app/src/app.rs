@@ -21,7 +21,7 @@ use egui::{Align2, Color32, Context};
 
 use crate::align::{self, Align, Way};
 use crate::csv::{self, Column, Digits, Export};
-use crate::demo;
+use crate::demo::DemoSet;
 use crate::events::EventsPanel;
 use crate::filter::Filter;
 use crate::formats::Wanted;
@@ -108,11 +108,9 @@ enum Pending {
         /// are; None for one alone.
         place: Option<(usize, usize)>,
     },
-    /// The demo flight, generated once the scan starts, so that too runs
+    /// A demo's flights, generated once the scan starts, so that too runs
     /// under the label rather than in the frame that asked for it.
-    Demo,
-    /// The demo pair, both flights generated once the scan starts.
-    Pair,
+    Demo(DemoSet),
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -129,16 +127,15 @@ impl Pending {
                 let place = place.map_or_default(|(place, of)| format!(", {place} of {of}"));
                 worker::indexing_label(name, Some(bytes.len() as u64)) + &letter.suffix() + &place
             }
-            Self::Demo => demo::LABEL.to_string(),
-            Self::Pair => demo::PAIR_LABEL.to_string(),
+            Self::Demo(set) => set.label().to_string(),
         }
     }
 
-    /// The slot the scan opens into; a pair opens from A.
+    /// The slot the scan opens into; a demo opens from A.
     fn slot(&self) -> Slot {
         match self {
             Self::Bytes { letter, .. } => letter.slot(),
-            Self::Demo | Self::Pair => Slot::A,
+            Self::Demo(_) => Slot::A,
         }
     }
 }
@@ -172,10 +169,9 @@ struct Queue {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Startup {
     Nothing,
-    /// The demo flight, for `?demo`.
-    Demo,
-    /// The demo pair, for `?compare`.
-    Pair,
+    /// The demo flight for `?demo`, the pair for `?compare` and the fleet
+    /// for `?fleet`.
+    Demo(DemoSet),
 }
 
 /// What only B logs, worked out once for a pair, by the ids of its two
@@ -293,6 +289,30 @@ enum Beside {
     Asked(Option<Pane>),
 }
 
+/// Where a demo has the map in front of the pane that shows otherwise, by
+/// how much room there is; with room for every panel the settings say. It
+/// is apart from what the person asked for, which shows again once the
+/// demo closes or another log opens as A. It ends where they pick a pane,
+/// and everywhere when they put the map away from beside the plot.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct MapFirst {
+    /// Beside the plot, in [`Room::Two`].
+    beside: bool,
+    /// Alone, in [`Room::One`].
+    alone: bool,
+}
+
+impl MapFirst {
+    /// As the demo `set` opens.
+    fn of(set: DemoSet) -> Self {
+        let first = set.map_first();
+        Self {
+            beside: first,
+            alone: first,
+        }
+    }
+}
+
 /// Whether the window has the height for the events under the plot.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum Height {
@@ -332,6 +352,9 @@ pub struct AftermissionApp {
     /// none does. Apart from `beside`, so that a phone turned upright
     /// shows the plot and not the pane that was beside it.
     alone: Option<Pane>,
+    /// Where the demo fleet has the map in front of what `beside` and
+    /// `alone` have.
+    map_first: MapFirst,
     /// The window's height, as [`Self::measure_height`] last took it in.
     height: Height,
     /// Whose turn it is in a short window.
@@ -402,15 +425,13 @@ impl AftermissionApp {
     }
 
     /// The app with its saved settings; the page has no command line,
-    /// but its address can ask for the demo with `?demo`, or the demo
-    /// pair with `?compare`.
+    /// but its address can ask for one of the demos.
     #[cfg(target_arch = "wasm32")]
     pub fn new(cc: &eframe::CreationContext<'_>, startup: Startup) -> Self {
         let mut app = Self::with_settings(cc);
         match startup {
             Startup::Nothing => {}
-            Startup::Demo => app.arm_demo(&cc.egui_ctx),
-            Startup::Pair => app.arm(Pending::Pair, &cc.egui_ctx),
+            Startup::Demo(set) => app.arm(Pending::Demo(set), &cc.egui_ctx),
         }
         app
     }
@@ -482,27 +503,16 @@ impl AftermissionApp {
         true
     }
 
-    /// Start opening the demo flight: natively as a job, so the window
+    /// Start opening the demo `set`: natively as a job, so the window
     /// never waits for it; in the browser armed like a picked file, so
     /// its label paints before the page holds. Refused while a job runs.
-    fn open_demo(&mut self, ctx: &Context) {
+    fn open_demo(&mut self, set: DemoSet, ctx: &Context) {
         #[cfg(not(target_arch = "wasm32"))]
         if self.may_start() {
-            self.job = Some(Job::open_demo(ctx.clone()));
+            self.job = Some(Job::open_demo(set, ctx.clone()));
         }
         #[cfg(target_arch = "wasm32")]
-        self.arm_demo(ctx);
-    }
-
-    /// Start opening the demo pair, the demo flight as A and the second
-    /// sortie as B, as the demo is opened.
-    fn open_demo_pair(&mut self, ctx: &Context) {
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.may_start() {
-            self.job = Some(Job::open_demo_pair(ctx.clone()));
-        }
-        #[cfg(target_arch = "wasm32")]
-        self.arm(Pending::Pair, ctx);
+        self.arm(Pending::Demo(set), ctx);
     }
 
     /// Close the log compared with A, as the button above the plot and
@@ -562,6 +572,7 @@ impl AftermissionApp {
         self.others.close_all();
         self.only_in_b = None;
         self.start_over();
+        self.map_first = MapFirst::default();
         self.plot.unload();
         self.sync_timeline();
         // an error beside a log was about one beside it, or one that did
@@ -742,12 +753,6 @@ impl AftermissionApp {
             pending,
         });
         ctx.request_repaint();
-    }
-
-    /// Arm the demo flight, as the browser's menu item and `?demo` do.
-    #[cfg(any(target_arch = "wasm32", test))]
-    fn arm_demo(&mut self, ctx: &Context) {
-        self.arm(Pending::Demo, ctx);
     }
 
     /// One job at a time: while one runs, the next is refused with a
@@ -1001,8 +1006,7 @@ impl AftermissionApp {
                 letter,
                 ..
             } => Job::open_bytes(name, bytes, letter.slot(), label, ctx.clone()),
-            Pending::Demo => Job::open_demo(ctx.clone()),
-            Pending::Pair => Job::open_demo_pair(ctx.clone()),
+            Pending::Demo(set) => Job::open_demo(set, ctx.clone()),
         });
     }
 
@@ -1172,19 +1176,22 @@ impl AftermissionApp {
     }
 
     /// A new A, opened: every panel starts over on it, and the others
-    /// close, so the logs open were chosen together. The demo fills an
-    /// empty plot with its default picks, which the person's own log drops
-    /// again.
+    /// close, so the logs open were chosen together. A demo fills an empty
+    /// plot with its default picks, which the next log drops again, another
+    /// demo's as well as the person's own, and the fleet puts the map in
+    /// front where there is no room for every panel.
     fn land_a(&mut self, Opened { origin, path, log }: Opened) {
         tracing::info!(name = %log.name, records = log.records(), "log opened");
         self.start_over();
-        if origin == Origin::Person {
-            self.plot.drop_default();
-        }
+        self.plot.drop_default();
         self.plot.reload(&log);
-        if origin == Origin::Demo {
-            self.plot.pick_default(demo::default_picks(), &log);
-        }
+        self.map_first = match origin {
+            Origin::Demo(set) => {
+                self.plot.pick_default(set.picks(), &log);
+                MapFirst::of(set)
+            }
+            Origin::Person => MapFirst::default(),
+        };
         self.log = Some(Arc::from(log));
         self.log_path = path;
         self.others.close_all();
@@ -1194,7 +1201,8 @@ impl AftermissionApp {
 
     /// Every panel but the plot starts over on a new A: playback pauses,
     /// the map fits the tracks again, the events and the parameters forget
-    /// what they held, and an export set up before goes.
+    /// what they held, and an export set up before goes. Which panels show
+    /// stays, since the new A may be a log that was open beside the last.
     fn start_over(&mut self) {
         // the log that played is gone
         self.playback.pause();
@@ -1486,6 +1494,7 @@ impl AftermissionApp {
                 Pane::Side => settings.side_panel,
                 Pane::Map => settings.show_map,
             },
+            Room::Two if self.map_first.beside => pane == Pane::Map,
             Room::Two => match self.beside {
                 Beside::Asked(asked) => asked == Some(pane),
                 Beside::FromSettings => match pane {
@@ -1493,24 +1502,43 @@ impl AftermissionApp {
                     Pane::Map => settings.show_map && !settings.side_panel,
                 },
             },
-            Room::One => self.alone == Some(pane),
+            Room::One => self.has_window() == Some(pane),
+        }
+    }
+
+    /// The pane that has the window in [`Room::One`], None for the plot.
+    fn has_window(&self) -> Option<Pane> {
+        if self.map_first.alone {
+            Some(Pane::Map)
+        } else {
+            self.alone
         }
     }
 
     /// Show `pane` or put it away, as the person asks. With room for all,
     /// that is a choice to save. With less, the panes take turns, and
     /// which one shows is a way around the window: the settings keep what
-    /// the person chose for a wide one.
+    /// the person chose for a wide one, and the choice outlasts the demo
+    /// that put the map first.
     fn set_pane(&mut self, pane: Pane, shown: bool, room: Room) {
         let asked = shown.then_some(pane);
+        // a map put away from beside the plot is not wanted, however the
+        // window is turned; one that had the window made way for the plot
+        if pane == Pane::Map && !shown && room != Room::One {
+            self.map_first = MapFirst::default();
+        }
         match room {
             Room::All => match pane {
                 Pane::Side => self.settings.side_panel = shown,
                 Pane::Map => self.settings.show_map = shown,
             },
-            Room::Two => self.beside = Beside::Asked(asked),
+            Room::Two => {
+                self.beside = Beside::Asked(asked);
+                self.map_first.beside = false;
+            }
             Room::One => {
                 self.alone = asked;
+                self.map_first.alone = false;
                 self.turn = Turn::Plot;
             }
         }
@@ -1522,7 +1550,7 @@ impl AftermissionApp {
         match self.height {
             Height::Tall => self.settings.show_bottom,
             Height::Short => {
-                self.turn == Turn::Events && (room != Room::One || self.alone.is_none())
+                self.turn == Turn::Events && (room != Room::One || self.has_window().is_none())
             }
         }
     }
@@ -1537,6 +1565,7 @@ impl AftermissionApp {
                 self.turn = if shown { Turn::Events } else { Turn::Plot };
                 if room == Room::One {
                     self.alone = None;
+                    self.map_first.alone = false;
                 }
             }
         }
@@ -1729,16 +1758,21 @@ impl AftermissionApp {
                 .clicked()
             {
                 ui.close();
-                self.open_demo(ui.ctx());
+                self.open_demo(DemoSet::One, ui.ctx());
             }
-            if ui
-                .add_enabled(idle, egui::Button::new("Open demo pair"))
-                .on_hover_text(DEMO_PAIR_HINT)
-                .on_disabled_hover_text(WAIT_JOB)
-                .clicked()
-            {
-                ui.close();
-                self.open_demo_pair(ui.ctx());
+            for (item, hint, set) in [
+                ("Open demo pair", DEMO_PAIR_HINT, DemoSet::Pair),
+                ("Open demo fleet", DEMO_FLEET_HINT, DemoSet::Fleet),
+            ] {
+                if ui
+                    .add_enabled(idle, egui::Button::new(item))
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text(WAIT_JOB)
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_demo(set, ui.ctx());
+                }
             }
             // the browser has no path to offer again
             #[cfg(not(target_arch = "wasm32"))]
@@ -2138,10 +2172,16 @@ impl AftermissionApp {
             ui.add_space(8.0);
         }
 
-        // One main action, and the two demos side by side under it at
-        // the same width; in a window too narrow for that they stack.
+        // One main action, and the demos side by side under it at the
+        // same width; in a window too narrow for that they stack.
         let gap = ui.spacing().item_spacing.x;
-        let block = 2.0 * START_BUTTON_WIDTH + gap;
+        let demos = [
+            (DEMO_LABEL, DEMO_HINT, DemoSet::One),
+            (DEMO_PAIR_LABEL, DEMO_PAIR_HINT, DemoSet::Pair),
+            (DEMO_FLEET_LABEL, DEMO_FLEET_HINT, DemoSet::Fleet),
+        ];
+        let count = demos.len() as f32;
+        let block = count * START_BUTTON_WIDTH + (count - 1.0) * gap;
         let available = ui.available_width();
         let open_text = egui::RichText::new(OPEN_LABEL)
             .heading()
@@ -2165,32 +2205,29 @@ impl AftermissionApp {
             START_BUTTON_WIDTH.min(available),
             ui.spacing().interact_size.y,
         );
-        let (mut demo, mut pair) = (false, false);
-        let mut demos = |ui: &mut egui::Ui| {
-            demo = ui
-                .add_enabled(idle, egui::Button::new(DEMO_LABEL).min_size(size))
-                .on_hover_text(DEMO_HINT)
-                .on_disabled_hover_text(WAIT_JOB)
-                .clicked();
-            pair = ui
-                .add_enabled(idle, egui::Button::new(DEMO_PAIR_LABEL).min_size(size))
-                .on_hover_text(DEMO_PAIR_HINT)
-                .on_disabled_hover_text(WAIT_JOB)
-                .clicked();
+        let mut asked = None;
+        let mut buttons = |ui: &mut egui::Ui| {
+            for (label, hint, set) in demos {
+                if ui
+                    .add_enabled(idle, egui::Button::new(label).min_size(size))
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text(WAIT_JOB)
+                    .clicked()
+                {
+                    asked = Some(set);
+                }
+            }
         };
         if block <= available {
             ui.horizontal(|ui| {
                 ui.add_space((available - block) / 2.0);
-                demos(ui);
+                buttons(ui);
             });
         } else {
-            demos(ui);
+            buttons(ui);
         }
-        if demo {
-            self.open_demo(ui.ctx());
-        }
-        if pair {
-            self.open_demo_pair(ui.ctx());
+        if let Some(set) = asked {
+            self.open_demo(set, ui.ctx());
         }
         // The open under way shows here too, where the eyes are: the
         // status line is small and in a corner.
@@ -3470,6 +3507,12 @@ const DEMO_PAIR_LABEL: &str = "Try a comparison";
 /// The hover text of what opens the demo pair: [`DEMO_PAIR_LABEL`] and
 /// File > Open demo pair.
 const DEMO_PAIR_HINT: &str = "The demo flight as A, and a second sortie as B to compare it with";
+/// The start screen's button for the demo fleet.
+const DEMO_FLEET_LABEL: &str = "Try a fleet";
+/// The hover text of what opens the demo fleet: [`DEMO_FLEET_LABEL`] and
+/// File > Open demo fleet.
+const DEMO_FLEET_HINT: &str =
+    "Six invented vehicles on one mission, one of which turned back early";
 /// What Automatic does with several logs beside A, in the hover text of the
 /// alignment's box: on the choice itself it would cover the one under it.
 const AUTOMATIC_HINT: &str = "Automatic: logs that share time go by UTC, also through one another; \
@@ -3500,8 +3543,8 @@ const CLOSE_HINT: &str = "Close the log, and any beside it, and go back to the s
 /// 70 characters a line at the body size, past which a centered
 /// paragraph is hard to read.
 const START_WIDTH: f32 = 480.0;
-/// Width of each of the start screen's two demo buttons, in points. The
-/// main button spans both.
+/// Width of each of the start screen's demo buttons, in points. The main
+/// button spans them all.
 const START_BUTTON_WIDTH: f32 = 150.0;
 /// Height of the start screen's main button, in points: twice a menu row,
 /// so that it is the first thing seen.
@@ -3616,6 +3659,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
+    use crate::demo;
     use crate::picks::Picked;
     use crate::picks::testpicks::{chosen, dropped, files};
     use egui_kittest::{
@@ -3913,7 +3957,7 @@ mod tests {
             // in the status line and on the start screen
             let label = format!("Indexing held.bin{}", '\u{2026}');
             assert_eq!(harness.query_all_by_label(&label).count(), 2);
-            for button in [OPEN_LABEL, DEMO_LABEL, DEMO_PAIR_LABEL] {
+            for button in [OPEN_LABEL, DEMO_LABEL, DEMO_PAIR_LABEL, DEMO_FLEET_LABEL] {
                 assert!(
                     harness.get_by_label(button).accesskit_node().is_disabled(),
                     "{button} waits"
@@ -3934,18 +3978,49 @@ mod tests {
     }
 
     #[test]
-    fn the_start_screen_opens_the_demo_pair() {
+    fn the_start_screen_opens_the_demo_pair_and_the_fleet() {
         let ctx = Context::default();
-        let mut app = AftermissionApp::default();
-        app.settings.online_tiles = false;
-        with_ui(&mut app, |harness| {
-            harness.get_by_label(DEMO_PAIR_LABEL).click();
-            harness.run_ok();
-        });
-        wait(&mut app, &ctx);
-        assert!(app.error.is_none(), "{:?}", app.error);
-        assert_eq!(app.log().unwrap().name, "demo.bin");
-        assert_eq!(app.log_b().unwrap().name, "demo2.bin");
+        for (button, count, names) in [
+            (DEMO_PAIR_LABEL, 2, ["demo.bin", "demo2.bin"]),
+            (DEMO_FLEET_LABEL, 6, ["fleet1.bin", "fleet2.bin"]),
+        ] {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            with_ui(&mut app, |harness| {
+                harness.get_by_label(button).click();
+                harness.run_ok();
+            });
+            wait(&mut app, &ctx);
+            assert!(app.error.is_none(), "{:?}", app.error);
+            assert_eq!(1 + app.others.len(), count);
+            assert_eq!(app.log().unwrap().name, names[0]);
+            assert_eq!(app.log_b().unwrap().name, names[1]);
+        }
+    }
+
+    #[test]
+    fn the_start_screen_s_demos_are_side_by_side_or_stacked() {
+        for (width, stacked) in [(1280.0, false), (500.0, false), (375.0, true)] {
+            let mut harness = in_browser(AftermissionApp::default());
+            window(&mut harness, width, 700.0);
+            let buttons = [DEMO_LABEL, DEMO_PAIR_LABEL, DEMO_FLEET_LABEL]
+                .map(|label| harness.get_by_label(label).rect());
+            let open = harness.get_by_label(OPEN_LABEL).rect();
+            assert!(buttons.iter().all(|b| b.top() > open.bottom()));
+            for pair in buttons.windows(2) {
+                let what = format!("{width}: {pair:?}");
+                assert!((pair[0].width() - pair[1].width()).abs() < 1.0, "{what}");
+                if stacked {
+                    assert!(pair[1].top() >= pair[0].bottom(), "{what}");
+                    assert!((pair[0].left() - pair[1].left()).abs() < 1.0, "{what}");
+                } else {
+                    assert!(pair[1].left() >= pair[0].right(), "{what}");
+                    assert!((pair[0].top() - pair[1].top()).abs() < 1.0, "{what}");
+                }
+            }
+            let window = harness.ctx.content_rect();
+            assert!(buttons.iter().all(|b| window.contains_rect(*b)), "{width}");
+        }
     }
 
     #[test]
@@ -5139,6 +5214,82 @@ mod tests {
         assert!(app.settings.recent.is_empty());
     }
 
+    #[test]
+    fn the_menu_s_demos_wait_while_a_job_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = opened(dir.path());
+        let release = hold_job(&mut app, &ctx, dir.path().join("held.csv"));
+        with_busy_ui(&mut app, |harness| {
+            harness.get_by_label("File").click();
+            harness.run_ok();
+            for item in ["Open demo log", "Open demo pair", "Open demo fleet"] {
+                assert!(
+                    harness.get_by_label(item).accesskit_node().is_disabled(),
+                    "{item} waits"
+                );
+            }
+        });
+        release.send(()).unwrap();
+        wait(&mut app, &ctx);
+    }
+
+    #[test]
+    fn the_demo_fleet_opens_from_the_menu_in_the_order_it_launches() {
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("File").click();
+            harness.run();
+            harness.get_by_label("Open demo fleet").click();
+            harness.run_ok();
+        });
+        wait(&mut app, &ctx);
+        assert!(app.error.is_none(), "{:?}", app.error);
+        assert_eq!(
+            open_names(&app),
+            [
+                "fleet1.bin",
+                "[fleet2.bin]",
+                "fleet3.bin",
+                "fleet4.bin",
+                "fleet5.bin",
+                "fleet6.bin"
+            ]
+        );
+        assert!(app.settings.recent.is_empty(), "no path to offer again");
+
+        // by UTC they arm in turn, each 40 s after the one before it, though
+        // they were powered on at uneven times
+        assert_eq!(app.settings.align, Align::Automatic);
+        let armed = |log: &LoadedLog| log.armed.unwrap();
+        let mut armings = vec![armed(app.log().unwrap())];
+        for other in app.others.iter() {
+            armings.push(armed(&other.log) + other.offset());
+        }
+        assert!(
+            armings
+                .windows(2)
+                .all(|w| (w[1] - w[0] - 40.0).abs() < 1e-3),
+            "{armings:?}"
+        );
+
+        app.settings.bottom_tab = BottomTab::Parameters;
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("6 tracks");
+            for (id, letter) in (1..=6).zip('A'..='F') {
+                harness.get_by_label_contains(&format!("{letter} ID {id} fleet{id}.bin"));
+            }
+            harness.get_by_label("Differences").click();
+            harness.run();
+            // the calibration, the ID and the speed; the ground pressure
+            // and the hover throttle are learned
+            harness.get_by_label("7 differ");
+            harness.get_by_label("Learned values (2)");
+        });
+    }
+
     /// Open `path` beside A in `app` and wait until the job is done.
     fn compare(app: &mut AftermissionApp, path: &Path) {
         let ctx = Context::default();
@@ -6266,7 +6417,7 @@ mod tests {
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
         app.settings.time_axis = TimeAxis::Utc;
-        app.open_demo_pair(&ctx);
+        app.open_demo(DemoSet::Pair, &ctx);
         wait(&mut app, &ctx);
         // the armings put together: A's at 14:30:45 and B's two hours on
         with_ui(&mut app, |harness| {
@@ -6901,7 +7052,7 @@ mod tests {
         tx.send(chosen(pick, &["other.bin"])).unwrap();
         frame(&mut app, &ctx);
         assert!(app.picks.reading().is_some());
-        app.arm_demo(&ctx);
+        app.arm(Pending::Demo(DemoSet::One), &ctx);
         assert!(app.picks.reading().is_none());
         tx.send(files(pick, vec![("other.bin", Some(bytes))]))
             .unwrap();
@@ -6914,7 +7065,7 @@ mod tests {
         let (pick, tx) = app.picks.start(Slot::A, MAX_LOGS);
         tx.send(chosen(pick, &["flight.bin"])).unwrap();
         frame(&mut app, &ctx);
-        app.arm(Pending::Pair, &ctx);
+        app.arm(Pending::Demo(DemoSet::Pair), &ctx);
         assert!(app.picks.reading().is_none());
         tx.send(files(
             pick,
@@ -7364,7 +7515,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        app.job = Some(Job::open_demo(ctx.clone()));
+        app.job = Some(Job::open_demo(DemoSet::One, ctx.clone()));
         wait(&mut app, &ctx);
         // the scroll animates over a few frames
         let mut harness = Harness::builder()
@@ -7404,16 +7555,16 @@ mod tests {
         let ctx = Context::default();
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        app.arm_demo(&ctx);
+        app.arm(Pending::Demo(DemoSet::One), &ctx);
         assert!(app.armed.is_some() && app.job.is_none());
-        assert_eq!(app.running().as_deref(), Some(demo::LABEL));
+        assert_eq!(app.running().as_deref(), Some(DemoSet::One.label()));
         // a second request while the scan is armed is refused, with the
         // notice an open by path gets while a job runs
-        app.arm_demo(&ctx);
+        app.arm(Pending::Demo(DemoSet::One), &ctx);
         assert!(app.armed.is_some() && app.job.is_none());
         assert_eq!(
             app.notice.as_ref().map(|n| n.text.clone()),
-            Some(format!("Still busy: {}\u{2026}", demo::LABEL))
+            Some(format!("Still busy: {}\u{2026}", DemoSet::One.label()))
         );
         // armed between frames, the label is up for the next two, as a
         // pick's is: egui counts a frame at its end, so the first frame
@@ -7424,11 +7575,11 @@ mod tests {
                 app.armed.is_some() && app.job.is_none(),
                 "frame {painted} paints the label"
             );
-            assert_eq!(app.running().as_deref(), Some(demo::LABEL));
+            assert_eq!(app.running().as_deref(), Some(DemoSet::One.label()));
         }
         frame(&mut app, &ctx);
         assert!(app.armed.is_none() && app.job.is_some(), "the third starts");
-        assert_eq!(app.running().as_deref(), Some(demo::LABEL));
+        assert_eq!(app.running().as_deref(), Some(DemoSet::One.label()));
         frames_until_idle(&mut app, &ctx);
         assert!(app.error.is_none(), "{:?}", app.error);
         assert_eq!(app.log().unwrap().name, "demo.bin");
@@ -7441,8 +7592,8 @@ mod tests {
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
         // as the page's `?compare` asks
-        app.arm(Pending::Pair, &ctx);
-        assert_eq!(app.running().as_deref(), Some(demo::PAIR_LABEL));
+        app.arm(Pending::Demo(DemoSet::Pair), &ctx);
+        assert_eq!(app.running().as_deref(), Some(DemoSet::Pair.label()));
         frame(&mut app, &ctx);
         assert!(app.armed.is_some() && app.job.is_none());
         frames_until_idle(&mut app, &ctx);
@@ -7459,7 +7610,7 @@ mod tests {
     /// Open the demo in `app` and wait until the job is done.
     fn demo_opened(app: &mut AftermissionApp) {
         let ctx = Context::default();
-        app.open_demo(&ctx);
+        app.open_demo(DemoSet::One, &ctx);
         wait(app, &ctx);
         assert_eq!(app.log().unwrap().name, demo::NAME);
     }
@@ -7505,7 +7656,7 @@ mod tests {
 
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        app.open_demo_pair(&ctx);
+        app.open_demo(DemoSet::Pair, &ctx);
         wait(&mut app, &ctx);
         assert_eq!(picked(&app), DEMO_PICKS);
         let both = |s: &crate::plot::Selected| {
@@ -7601,6 +7752,34 @@ mod tests {
         assert!(picked(&app).is_empty());
         demo_opened(&mut app);
         assert_eq!(picked(&app), DEMO_PICKS);
+    }
+
+    #[test]
+    fn each_demo_plots_what_it_is_about() {
+        let ctx = Context::default();
+        let open = |app: &mut AftermissionApp, set: DemoSet| {
+            app.open_demo(set, &ctx);
+            wait(app, &ctx);
+        };
+        // one after the other, each with its own, whose lines both logs have
+        let mut app = demo_app();
+        for (set, picks) in [
+            (DemoSet::Fleet, &["BAT.Volt"][..]),
+            (DemoSet::Pair, &DEMO_PICKS[..]),
+            (DemoSet::Fleet, &["BAT.Volt"][..]),
+            (DemoSet::One, &DEMO_PICKS[..]),
+        ] {
+            open(&mut app, set);
+            assert_eq!(picked(&app), picks, "{set:?}");
+            for series in &app.plot().selected {
+                assert!(!series.data.ys.is_empty(), "{set:?}");
+                assert_eq!(series.data_b.is_some(), set != DemoSet::One, "{set:?}");
+            }
+        }
+        // the person's own stay
+        app.toggle_series(att("Pitch"));
+        open(&mut app, DemoSet::Fleet);
+        assert_eq!(picked(&app), ["ATT.DesRoll", "ATT.Roll", "ATT.Pitch"]);
     }
 
     #[test]
@@ -8035,7 +8214,7 @@ mod tests {
         for align in [Align::Automatic, Align::Utc] {
             let mut app = AftermissionApp::default();
             app.settings.online_tiles = false;
-            app.open_demo_pair(&ctx);
+            app.open_demo(DemoSet::Pair, &ctx);
             wait(&mut app, &ctx);
             app.apply(PairAction::Align(align), &ctx);
             app.settings.speed = Speed::from(7);
@@ -8361,7 +8540,7 @@ mod tests {
             let mut app = AftermissionApp::default();
             app.settings.online_tiles = false;
             app.settings.time_axis = axis;
-            app.open_demo(&ctx);
+            app.open_demo(DemoSet::One, &ctx);
             wait(&mut app, &ctx);
             let mut harness = Harness::builder()
                 .build_ui_state(|ui, app: &mut AftermissionApp| app.show(ui), app);
@@ -8470,6 +8649,207 @@ mod tests {
         assert!(settings.side_panel && !settings.show_map);
     }
 
+    /// A browser's window of `width` by `height` points with nothing open.
+    fn narrow<'a>(width: f32, height: f32) -> Harness<'a, AftermissionApp> {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        let mut harness = in_browser(app);
+        window(&mut harness, width, height);
+        harness
+    }
+
+    /// Open the demo `set` in the window, and whether the fields, the map
+    /// and the plot show then.
+    fn opens_on(harness: &mut Harness<'_, AftermissionApp>, set: DemoSet) -> (bool, bool, bool) {
+        let ctx = Context::default();
+        let app = harness.state_mut();
+        app.open_demo(set, &ctx);
+        wait(app, &ctx);
+        harness.run();
+        demo_panes(harness)
+    }
+
+    /// Whether the fields, the map and the plot show, with a demo open and
+    /// what it picks on the plot.
+    fn demo_panes(harness: &Harness<'_, AftermissionApp>) -> (bool, bool, bool) {
+        let has = |label: &str| harness.query_all_by_label(label).count() > 0;
+        let fields = harness.query_all_by_label_contains("BARO (").count() > 0;
+        (fields, has("Fit"), has("L"))
+    }
+
+    const FIELDS_ALONE: (bool, bool, bool) = (true, false, false);
+    const MAP_ALONE: (bool, bool, bool) = (false, true, false);
+    const PLOT_ALONE: (bool, bool, bool) = (false, false, true);
+    const FIELDS_BESIDE: (bool, bool, bool) = (true, false, true);
+    const MAP_BESIDE: (bool, bool, bool) = (false, true, true);
+
+    #[test]
+    fn the_fleet_opens_on_the_map_in_a_narrow_window_and_no_other_log_does() {
+        for (width, height, fleet, other) in [
+            (375.0, 740.0, MAP_ALONE, PLOT_ALONE),
+            (844.0, 390.0, MAP_BESIDE, FIELDS_BESIDE),
+        ] {
+            let mut harness = narrow(width, height);
+            for (set, shown) in [
+                (DemoSet::One, other),
+                (DemoSet::Fleet, fleet),
+                // again, over itself
+                (DemoSet::Fleet, fleet),
+                (DemoSet::Pair, other),
+                (DemoSet::Fleet, fleet),
+            ] {
+                assert_eq!(opens_on(&mut harness, set), shown, "{width} {set:?}");
+            }
+            // closed, it leaves nothing behind either
+            harness.state_mut().close(&Context::default());
+            assert_eq!(harness.state().map_first, MapFirst::default());
+            assert_eq!(opens_on(&mut harness, DemoSet::One), other, "{width}");
+            let settings = &harness.state().settings;
+            assert!(settings.side_panel && settings.show_map, "as they were");
+
+            // nor for a log of the person's own, opened over it
+            opens_on(&mut harness, DemoSet::Fleet);
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("flight.bin");
+            std::fs::write(&path, crate::model::testlog::bytes()).unwrap();
+            reopen(harness.state_mut(), &path);
+            harness.run();
+            assert_eq!(panes(&harness), other, "{width}");
+        }
+
+        // a wide window goes by the View menu alone
+        let mut harness = narrow(1280.0, 800.0);
+        assert_eq!(opens_on(&mut harness, DemoSet::Fleet), (true, true, true));
+        harness.state_mut().settings.show_map = false;
+        assert_eq!(opens_on(&mut harness, DemoSet::Fleet), FIELDS_BESIDE);
+    }
+
+    #[test]
+    fn a_pane_picked_with_the_fleet_open_stays_for_the_next_log() {
+        for (width, height, fields, toggled) in [
+            (375.0, 740.0, FIELDS_ALONE, PLOT_ALONE),
+            (844.0, 390.0, FIELDS_BESIDE, PLOT_ALONE),
+        ] {
+            let mut harness = narrow(width, height);
+            opens_on(&mut harness, DemoSet::Fleet);
+            press(&mut harness, FIELDS_LABEL);
+            assert_eq!(demo_panes(&harness), fields, "{width}");
+            assert_eq!(opens_on(&mut harness, DemoSet::One), fields, "{width}");
+            // the fleet has the map in front again, over the person's pick,
+            // which is back after it
+            opens_on(&mut harness, DemoSet::Fleet);
+            assert!(demo_panes(&harness).1, "{width}: the map");
+            assert_eq!(opens_on(&mut harness, DemoSet::One), fields, "{width}");
+
+            // Map is a toggle: over the fleet's it puts the map away
+            let mut harness = narrow(width, height);
+            opens_on(&mut harness, DemoSet::Fleet);
+            press(&mut harness, "Map");
+            assert_eq!(demo_panes(&harness), toggled, "{width}");
+            assert_eq!(opens_on(&mut harness, DemoSet::One), toggled, "{width}");
+        }
+
+        // in a short window too narrow for two, so does Events
+        let mut harness = narrow(500.0, 400.0);
+        assert_eq!(opens_on(&mut harness, DemoSet::Fleet), MAP_ALONE);
+        press_first(&mut harness, EVENTS_LABEL);
+        let events = |harness: &Harness<'_, AftermissionApp>| {
+            harness.state().events_shown(Room::One) && !demo_panes(harness).1
+        };
+        assert!(events(&harness));
+        opens_on(&mut harness, DemoSet::One);
+        assert!(events(&harness));
+    }
+
+    #[test]
+    fn make_a_leaves_the_panes_of_the_fleet_as_they_are() {
+        // held sideways, the button is beside the map
+        let mut harness = narrow(844.0, 390.0);
+        opens_on(&mut harness, DemoSet::Fleet);
+        for name in ["fleet2.bin", "fleet1.bin"] {
+            press(&mut harness, "Make A");
+            assert_eq!(harness.state().log().unwrap().name, name);
+            assert_eq!(demo_panes(&harness), MAP_BESIDE, "{name}");
+        }
+        // it is still the fleet's map: another log is without it
+        press(&mut harness, "Make A");
+        assert_eq!(opens_on(&mut harness, DemoSet::One), FIELDS_BESIDE);
+
+        // the person's pick stays as well
+        opens_on(&mut harness, DemoSet::Fleet);
+        press(&mut harness, FIELDS_LABEL);
+        press(&mut harness, "Make A");
+        assert_eq!(demo_panes(&harness), FIELDS_BESIDE);
+
+        // upright, the map has the window, and the swap is made elsewhere
+        let mut harness = narrow(375.0, 740.0);
+        opens_on(&mut harness, DemoSet::Fleet);
+        harness.state_mut().swap(&Context::default());
+        harness.run();
+        assert_eq!(harness.state().log().unwrap().name, "fleet2.bin");
+        assert_eq!(demo_panes(&harness), MAP_ALONE);
+    }
+
+    #[test]
+    fn a_map_put_away_in_a_wide_window_stays_away_in_a_narrow_one() {
+        let view = |harness: &mut Harness<'_, AftermissionApp>, item: &str| {
+            press(harness, "View");
+            press(harness, item);
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+        };
+        // a tablet turned upright, and a window made as narrow as a phone
+        for (width, first, away) in [
+            (820.0, MAP_BESIDE, FIELDS_BESIDE),
+            (375.0, MAP_ALONE, PLOT_ALONE),
+        ] {
+            let mut harness = narrow(1180.0, 820.0);
+            harness.state_mut().settings.show_map = false;
+            opens_on(&mut harness, DemoSet::Fleet);
+            // neither the map brought up nor the fields put away say that
+            // the map is not to be in front
+            view(&mut harness, "Map");
+            view(&mut harness, "Side panel");
+            assert_eq!(demo_panes(&harness), MAP_BESIDE, "{width}");
+            window(&mut harness, width, 1180.0);
+            assert_eq!(demo_panes(&harness), first, "{width}");
+
+            window(&mut harness, 1180.0, 820.0);
+            view(&mut harness, "Side panel");
+            view(&mut harness, "Map");
+            assert_eq!(demo_panes(&harness), FIELDS_BESIDE, "{width}");
+            window(&mut harness, width, 1180.0);
+            assert_eq!(demo_panes(&harness), away, "{width}");
+        }
+    }
+
+    #[test]
+    fn a_map_put_away_on_a_phone_held_sideways_stays_away_upright() {
+        let turned = |harness: &mut Harness<'_, AftermissionApp>, width: f32, height: f32| {
+            window(harness, width, height);
+            demo_panes(harness)
+        };
+        let mut harness = narrow(844.0, 390.0);
+        opens_on(&mut harness, DemoSet::Fleet);
+        press(&mut harness, "Map");
+        assert_eq!(demo_panes(&harness), PLOT_ALONE);
+        assert_eq!(turned(&mut harness, 390.0, 740.0), PLOT_ALONE);
+        assert_eq!(turned(&mut harness, 844.0, 390.0), PLOT_ALONE);
+
+        // the fields in its place say nothing about the map upright
+        opens_on(&mut harness, DemoSet::Fleet);
+        press(&mut harness, FIELDS_LABEL);
+        assert_eq!(demo_panes(&harness), FIELDS_BESIDE);
+        assert_eq!(turned(&mut harness, 390.0, 740.0), MAP_ALONE);
+
+        // upright, Map is the way to the plot, which has room beside the
+        // map once the phone is turned
+        opens_on(&mut harness, DemoSet::Fleet);
+        press(&mut harness, "Map");
+        assert_eq!(demo_panes(&harness), PLOT_ALONE);
+        assert_eq!(turned(&mut harness, 844.0, 390.0), MAP_BESIDE);
+    }
+
     /// `opened` with two series on the plot.
     fn plotted(dir: &Path) -> AftermissionApp {
         let mut app = opened(dir);
@@ -8521,17 +8901,12 @@ mod tests {
         }
     }
 
-    /// The demo, or the demo pair, as a browser shows it, with nothing on
-    /// the plot.
-    fn demo_in_browser<'a>(pair: bool) -> Harness<'a, AftermissionApp> {
+    /// The demo `set` as a browser shows it, with nothing on the plot.
+    fn demo_in_browser<'a>(set: DemoSet) -> Harness<'a, AftermissionApp> {
         let ctx = Context::default();
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        if pair {
-            app.open_demo_pair(&ctx);
-        } else {
-            app.open_demo(&ctx);
-        }
+        app.open_demo(set, &ctx);
         wait(&mut app, &ctx);
         app.plot.clear();
         in_browser(app)
@@ -8560,7 +8935,7 @@ mod tests {
         // the least height with the events under the plot, and one less:
         // the app reads the height with kittest's frame
         let cutoff = SHORT_HEIGHT - 2.0 * KITTEST_MARGIN;
-        let mut harness = demo_in_browser(true);
+        let mut harness = demo_in_browser(DemoSet::Pair);
         let start = *harness.state().log().unwrap().time_range().unwrap().start();
         let fields = [
             ("ATT", "Roll"),
@@ -8628,7 +9003,7 @@ mod tests {
 
     #[test]
     fn values_past_their_room_scroll() {
-        let mut harness = demo_in_browser(true);
+        let mut harness = demo_in_browser(DemoSet::Pair);
         for field in ["Roll", "DesRoll", "Pitch", "DesPitch"] {
             harness.state_mut().toggle_series(crate::model::SeriesKey {
                 type_name: "ATT".into(),
@@ -8676,7 +9051,7 @@ mod tests {
 
     #[test]
     fn the_events_back_in_sight_show_where_playback_got_to() {
-        let mut harness = demo_in_browser(false);
+        let mut harness = demo_in_browser(DemoSet::One);
         window(&mut harness, 740.0, 340.0);
         let range = harness.state().log().unwrap().time_range().unwrap();
         let (start, end) = (*range.start(), *range.end());
@@ -8892,7 +9267,7 @@ mod tests {
 
     #[test]
     fn beside_the_fields_the_events_in_the_plots_place_keep_their_filter() {
-        let mut harness = demo_in_browser(true);
+        let mut harness = demo_in_browser(DemoSet::Pair);
         for tab in [BottomTab::Events, BottomTab::Parameters] {
             harness.state_mut().settings.bottom_tab = tab;
             harness.state_mut().turn = Turn::Events;
@@ -9281,7 +9656,7 @@ mod tests {
         let ctx = Context::default();
         let mut app = AftermissionApp::default();
         app.settings.time_axis = TimeAxis::Utc;
-        app.open_demo(&ctx);
+        app.open_demo(DemoSet::One, &ctx);
         wait(&mut app, &ctx);
         // the shots pick their own series
         app.plot.clear();
@@ -9398,7 +9773,7 @@ mod tests {
         settings.side_panel = false;
         settings.show_map = false;
         settings.bottom_tab = BottomTab::Parameters;
-        app.open_demo_pair(&ctx);
+        app.open_demo(DemoSet::Pair, &ctx);
         wait(&mut app, &ctx);
         // the shot picks its own series
         app.plot.clear();
@@ -9490,12 +9865,12 @@ mod tests {
         let ctx = Context::default();
         let mut app = AftermissionApp::default();
         app.settings.online_tiles = false;
-        app.open_demo(&ctx);
+        app.open_demo(DemoSet::One, &ctx);
         wait(&mut app, &ctx);
         ten_series(&mut app, &demo_keys);
         measure_frames(&mut app, "demo, whole flight", None);
         // the series carry over to the pair
-        app.open_demo_pair(&ctx);
+        app.open_demo(DemoSet::Pair, &ctx);
         wait(&mut app, &ctx);
         assert!(app.log_b().is_some(), "{:?}", app.error);
         assert_eq!(app.plot.selected.len(), 10);

@@ -15,7 +15,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use dflog::{FMT_TYPE, Log};
 
-use crate::demo::{self, Flight};
+use crate::demo::{self, DemoSet, Flight};
 use crate::formats::Wanted;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::letter::Letter;
@@ -36,8 +36,8 @@ pub enum Kind {
 /// file the browser read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// One of the demo's flights.
-    Demo,
+    /// One of the flights a demo opened.
+    Demo(DemoSet),
     /// A log the person opened.
     Person,
 }
@@ -291,37 +291,21 @@ impl Job {
         })
     }
 
-    /// Generate the demo flight and model it, both under the one label,
-    /// since its size is not known before the work runs.
+    /// Generate the flights of the demo `set` and model them, the first as
+    /// A and the rest beside it, all under the one label, since their
+    /// sizes are not known before the work runs.
     #[must_use]
-    pub fn open_demo(ctx: egui::Context) -> Self {
-        let label = demo::LABEL.to_string();
-        Self::run(
-            Kind::Open(Slot::A),
-            demo::NAME.to_string(),
-            label,
-            ctx,
-            || Ok(Done::Opened(demo_flight(Flight::A).into())),
-        )
-    }
-
-    /// Generate and model the demo pair: the demo flight as A and the
-    /// second sortie as B.
-    #[must_use]
-    pub fn open_demo_pair(ctx: egui::Context) -> Self {
-        let label = demo::PAIR_LABEL.to_string();
-        Self::run(
-            Kind::Open(Slot::A),
-            demo::NAME.to_string(),
-            label,
-            ctx,
-            || {
-                Ok(Done::Opened(OpenedSet {
-                    logs: vec![demo_flight(Flight::A), demo_flight(Flight::B)],
-                    ..OpenedSet::default()
-                }))
-            },
-        )
+    pub fn open_demo(set: DemoSet, ctx: egui::Context) -> Self {
+        let flights = set.flights();
+        let subject = flights[0].name().to_string();
+        let label = set.label().to_string();
+        Self::run(Kind::Open(Slot::A), subject, label, ctx, move || {
+            let logs = flights.into_iter().map(|f| demo_flight(f, set)).collect();
+            Ok(Done::Opened(OpenedSet {
+                logs,
+                ..OpenedSet::default()
+            }))
+        })
     }
 
     /// Run `work`, which reads or writes `subject`, on a worker thread.
@@ -463,11 +447,11 @@ fn not_a_log(name: &str, data: &[u8]) -> Failure {
     .into()
 }
 
-/// Generate one of the demo's flights and model it.
-fn demo_flight(flight: Flight) -> Opened {
+/// Generate one of the flights of the demo `set` and model it.
+fn demo_flight(flight: Flight, set: DemoSet) -> Opened {
     let log = Log::from_source(demo::bytes(flight).into());
     Opened {
-        origin: Origin::Demo,
+        origin: Origin::Demo(set),
         path: None,
         log: Box::new(LoadedLog::build(log, flight.name().to_string())),
     }
@@ -573,30 +557,49 @@ mod tests {
 
     #[test]
     fn the_demo_opens_without_a_path() {
-        let mut job = Job::open_demo(egui::Context::default());
+        let mut job = Job::open_demo(DemoSet::One, egui::Context::default());
         assert_eq!(job.kind, Kind::Open(Slot::A));
         assert_eq!(job.label, "Generating the demo log");
         assert_eq!(job.subject, "demo.bin");
         let logs = all_opened(&mut job);
         assert_eq!(logs.len(), 1);
-        assert_eq!((logs[0].origin, &logs[0].path), (Origin::Demo, &None));
+        let origin = Origin::Demo(DemoSet::One);
+        assert_eq!((logs[0].origin, &logs[0].path), (origin, &None));
         assert_eq!(logs[0].log.name, "demo.bin");
         let records = logs[0].log.records();
         assert!(records > 50_000, "{records}");
     }
 
     #[test]
-    fn the_demo_pair_opens_both_flights_in_one_job() {
-        let mut job = Job::open_demo_pair(egui::Context::default());
-        assert_eq!(job.kind, Kind::Open(Slot::A));
-        assert_eq!(job.label, "Generating the demo pair");
-        let logs = all_opened(&mut job);
-        let names: Vec<&str> = logs.iter().map(|opened| opened.log.name.as_str()).collect();
-        assert_eq!(names, ["demo.bin", "demo2.bin"]);
-        assert!(
-            logs.iter()
-                .all(|opened| opened.origin == Origin::Demo && opened.path.is_none())
-        );
+    fn a_demo_of_several_opens_its_flights_in_one_job() {
+        let fleet = [
+            "fleet1.bin",
+            "fleet2.bin",
+            "fleet3.bin",
+            "fleet4.bin",
+            "fleet5.bin",
+            "fleet6.bin",
+        ];
+        for (set, label, expected) in [
+            (
+                DemoSet::Pair,
+                "Generating the demo pair",
+                &["demo.bin", "demo2.bin"][..],
+            ),
+            (DemoSet::Fleet, "Generating the demo fleet", &fleet[..]),
+        ] {
+            let mut job = Job::open_demo(set, egui::Context::default());
+            assert_eq!(job.kind, Kind::Open(Slot::A));
+            assert_eq!(job.label, label);
+            assert_eq!(job.subject, expected[0]);
+            let logs = all_opened(&mut job);
+            let names: Vec<&str> = logs.iter().map(|opened| opened.log.name.as_str()).collect();
+            assert_eq!(names, expected);
+            assert!(
+                logs.iter()
+                    .all(|opened| opened.origin == Origin::Demo(set) && opened.path.is_none())
+            );
+        }
     }
 
     #[test]

@@ -9,8 +9,8 @@ at what a vehicle did after the flight, drive or dive: plotting any field
 of any message against time, over the flight modes, with the values under
 the cursor read out, the track on a map, the log's events in a list and
 its parameters in a table, the whole flight played back across them, a
-second flight compared beside it, and the data out again as CSV, a
-`.param` file or Parquet.
+second flight compared beside it, several vehicles' logs on one map and
+one timeline, and the data out again as CSV, a `.param` file or Parquet.
 
 ![The whole window at the demo flight's GPS fault: roll against desired
 roll and altitude over the flight mode bands with the playhead at the
@@ -31,8 +31,20 @@ on it. File > Open demo pair, or the start screen's Try a comparison
 button, opens it beside a second sortie from the same field two hours
 later, flown on retuned gains in a stronger wind with PID logging on,
 which the first does not have, to try comparing two logs: [the pair in
-the browser](https://aftermission.poholos.com/?compare). Map tiles ©
-[OpenStreetMap](https://www.openstreetmap.org/copyright) contributors.
+the browser](https://aftermission.poholos.com/?compare).
+
+File > Open demo fleet, or the start screen's Try a fleet button, opens
+six more flights, as invented as the rest: six quadcopters launched 40
+seconds apart to survey one field, a strip each. See [the fleet in the
+browser](https://aftermission.poholos.com/?fleet). Two of them are worth
+a look. The first turned back early, which leaves a hole in its strip on
+the map; the plot opens with its battery's voltage beside the second
+one's, and a click where its mode turns to RTL brings up the failsafe in
+the events. The second flew slower than the rest and landed last; the
+setting is under Parameters > Differences.
+
+Map tiles © [OpenStreetMap](https://www.openstreetmap.org/copyright)
+contributors.
 
 | | |
 |---|---|
@@ -97,13 +109,14 @@ The tool is early. What works today:
   [`.tlog`](https://github.com/Poholos/aftermission/issues/2),
   [`.ulg`](https://github.com/Poholos/aftermission/issues/3).
   File > Open demo log opens the demo flight above, to try the tool
-  without a log at hand. File > Close closes the log, and any others
-  open beside it, and goes back to the start screen, as Ctrl+W does in
-  the desktop app while no text field has the keyboard and neither an
-  export window nor About is open; the series on the plot stay picked
-  for the next log, except the two the demo opens with, if you left them
-  as they were. The items that open a log or close one wait while
-  another is being indexed or an export written.
+  without a log at hand, and the two items under it the demo pair and the
+  demo fleet. File > Close closes the log, and any others open beside it,
+  and goes back to the start screen, as Ctrl+W does in the desktop app
+  while no text field has the keyboard and neither an export window nor
+  About is open; the series on the plot stay picked for the next log,
+  except those a demo opens with, if you left them as they were. The
+  items that open a log or close one wait while another is being indexed
+  or an export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,
@@ -259,7 +272,9 @@ page. What differs there:
   plot, and on a phone each takes the plot's place. Fields and Map beside
   the menus switch between them. In a short one, such as a phone held
   sideways, the events and parameters take turns with the plot, by an
-  Events button in the same place.
+  Events button in the same place. The demo fleet opens with the map in
+  front in a narrow window; any other log leaves the window as you had
+  it.
 - **The log stays in the browser.** A file chosen through File > Open, or
   dropped on the page, is read into memory and indexed there; nothing is
   uploaded anywhere. The page holds while a log is indexed, longer for a
@@ -298,6 +313,9 @@ page. What differs there:
 - **`?compare`** opens the demo pair instead, the two flights side by
   side, and wins over `?demo`; File > Open demo pair opens it later. The
   page holds about twice as long, for two flights.
+- **`?fleet`** opens the demo fleet, six vehicles on one mission, and wins
+  over both; File > Open demo fleet opens it later. The page holds longer
+  again, for six flights.
 
 ## Building and running
 

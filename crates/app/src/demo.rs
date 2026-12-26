@@ -1,6 +1,6 @@
-//! The demo flights: invented quadcopter surveys of about eight and a
-//! half minutes each, written as logs through dflog's writer when asked,
-//! so the repository holds no binary and the page downloads none.
+//! The demo flights: invented quadcopter surveys of six to eleven
+//! minutes each, written as logs through dflog's writer when asked, so
+//! the repository holds no binary and the page downloads none.
 //! Every value comes from the formulas here and a seeded noise generator;
 //! nothing was read from a real log.
 //!
@@ -21,6 +21,14 @@
 //! retune, PID logging is back on, which A had turned off, so B logs the
 //! rate controllers' and the vertical acceleration's PID loops, `PIDR`,
 //! `PIDP`, `PIDY` and `PIDA`, which A does not.
+//!
+//! The demo fleet is six vehicles on one mission, a day later: each takes
+//! off from a pad of its own and surveys a strip of the field at a height
+//! of its own, 40 s after the one before it. The first was launched on a
+//! battery that was not full. Its voltage falls under the limit in the
+//! third of its four legs, and the battery failsafe brings it home with
+//! the rest of its strip not flown. The second was left on a slower survey
+//! speed, and lands last.
 //!
 //! The flight path is integrated with sums, products, quotients and
 //! square roots only, which every platform rounds the same way, so the
@@ -43,20 +51,65 @@ pub const NAME: &str = "demo.bin";
 /// What the second sortie, flight B, is called: no slot's letter in it,
 /// since a swap opens it as A.
 pub const NAME_SECOND: &str = "demo2.bin";
-/// What the status line says while the log is generated and indexed.
-pub const LABEL: &str = "Generating the demo log";
-/// What it says while the pair is.
-pub const PAIR_LABEL: &str = "Generating the demo pair";
 
-/// What the plot shows when the demo opens on an empty one: the roll the
-/// controller asked for against the roll flown. Both flights log them.
-#[must_use]
-pub fn default_picks() -> [SeriesKey; 2] {
-    ["DesRoll", "Roll"].map(|field| SeriesKey {
-        type_name: "ATT".into(),
-        field: field.into(),
-        instance: None,
-    })
+/// The flights a demo opens together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoSet {
+    /// The demo flight alone.
+    One,
+    /// The demo flight, and the second sortie to compare with it.
+    Pair,
+    /// Six vehicles on one mission.
+    Fleet,
+}
+
+impl DemoSet {
+    /// What the status line says while the logs are generated and indexed.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::One => "Generating the demo log",
+            Self::Pair => "Generating the demo pair",
+            Self::Fleet => "Generating the demo fleet",
+        }
+    }
+
+    /// The flights, the one that opens as A first.
+    #[must_use]
+    pub fn flights(self) -> Vec<Flight> {
+        match self {
+            Self::One => vec![Flight::A],
+            Self::Pair => vec![Flight::A, Flight::B],
+            Self::Fleet => (0..FLEET.len()).map(Flight::Fleet).collect(),
+        }
+    }
+
+    /// What the plot shows when the demo opens on an empty one, which
+    /// every flight of it logs: the roll the controller asked for against
+    /// the roll flown, and for the fleet the battery's voltage, which
+    /// tells why the first vehicle turned back.
+    #[must_use]
+    pub fn picks(self) -> Vec<SeriesKey> {
+        let (type_name, fields): (&str, &[&str]) = match self {
+            Self::One | Self::Pair => ("ATT", &["DesRoll", "Roll"]),
+            Self::Fleet => ("BAT", &["Volt"]),
+        };
+        fields
+            .iter()
+            .map(|&field| SeriesKey {
+                type_name: type_name.into(),
+                field: field.into(),
+                instance: None,
+            })
+            .collect()
+    }
+
+    /// Whether the map comes first where the window has no room for every
+    /// panel: the fleet's is what there is to see.
+    #[must_use]
+    pub fn map_first(self) -> bool {
+        self == Self::Fleet
+    }
 }
 
 /// Home: a field about 5 km south of Morrison in Grundy County, Iowa,
@@ -71,6 +124,9 @@ const M_PER_DEG: f64 = 111_320.0;
 /// UTC, with GPS time's 18 seconds ahead of UTC.
 const GPS_WEEK: u64 = 2418;
 const GPS_MS_AT_BOOT: u64 = 397_818_000;
+/// A day in milliseconds; the day after the demo flight is still in its
+/// GPS week.
+const DAY_MS: u64 = 86_400_000;
 const G: f64 = 9.806_65;
 
 /// The simulation's step: 100 Hz.
@@ -92,9 +148,7 @@ const CLIMB_DOWN: f64 = 1.5;
 /// The Land mode's rates above and below 10 m.
 const LAND_FAST: f64 = 1.5;
 const LAND_SLOW: f64 = 0.5;
-/// The survey's height above home and the height at which the pilot
-/// switches RTL's descent to Land.
-const SURVEY_ALT: f64 = 50.0;
+/// The height at which the pilot switches RTL's descent to Land.
 const LAND_SWITCH_ALT: f64 = 20.0;
 /// How close to a waypoint counts as reaching it.
 const WP_RADIUS: f64 = 1.0;
@@ -114,11 +168,16 @@ const HOVER: f64 = 0.42;
 const SPIN_ARM: f64 = 0.10;
 /// The battery's capacity, mAh.
 const CAPACITY: f64 = 5200.0;
+/// The voltage of a full battery at rest, a 4S pack.
+const FULL_PACK: f64 = 16.6;
+/// The voltage under which the battery is low, `BATT_LOW_VOLT`, and how
+/// long it stays there before the failsafe: `BATT_LOW_TIMER`'s default.
+const LOW_VOLT: f64 = 14.0;
+const LOW_TICKS: u64 = ticks(10.0);
 
-/// The survey: six legs east and west, 40 m apart, flown as a lawnmower.
+/// The length of the survey's legs, which run east and west and are flown
+/// as a lawnmower.
 const LEG: f64 = 400.0;
-const SPACING: f64 = 40.0;
-const WAYPOINTS: usize = 12;
 
 /// Copter mode numbers and mode-change reasons.
 const STABILIZE: u64 = 0;
@@ -127,8 +186,12 @@ const LOITER: u64 = 5;
 const RTL: u64 = 6;
 const LAND: u64 = 9;
 const REASON_RC: u64 = 1;
+const REASON_BATTERY_FAILSAFE: u64 = 4;
 const REASON_MISSION_END: u64 = 8;
 const REASON_INITIALIZED: u64 = 26;
+/// The battery failsafe's error subsystem and its code for one that came.
+const BATTERY_SUBSYSTEM: u64 = 6;
+const CODE_OCCURRED: u64 = 1;
 /// The GPS error subsystem and its unhealthy and resolved codes.
 const GPS_SUBSYSTEM: u64 = 11;
 const CODE_UNHEALTHY: u64 = 4;
@@ -365,7 +428,7 @@ const PARAMS: [(&str, f64, f64); 107] = [
     ("BARO1_GND_PRESS", 97_682.0, f64::NAN),
     ("BATT_MONITOR", 4.0, 0.0),
     ("BATT_CAPACITY", CAPACITY, 3300.0),
-    ("BATT_LOW_VOLT", 14.0, 10.5),
+    ("BATT_LOW_VOLT", LOW_VOLT, 10.5),
     ("BATT_FS_LOW_ACT", 2.0, 0.0),
     ("BRD_SAFETYOPTION", 3.0, 3.0),
     ("COMPASS_DEC", 0.0, 0.0),
@@ -462,30 +525,34 @@ pub enum Flight {
     A,
     /// The second sortie, which the demo pair compares with the first.
     B,
+    /// A vehicle of the demo fleet, by its place in [`FLEET`].
+    Fleet(usize),
 }
 
 impl Flight {
     /// What the opened log is called.
     #[must_use]
     pub fn name(self) -> &'static str {
-        match self {
-            Flight::A => NAME,
-            Flight::B => NAME_SECOND,
-        }
+        self.variant().name
     }
 
     fn variant(self) -> &'static Variant {
         match self {
             Flight::A => &VARIANT_A,
             Flight::B => &VARIANT_B,
+            Flight::Fleet(place) => &FLEET[place],
         }
     }
 }
 
-/// What sets the two flights apart, the knobs the script reads. Flight
-/// A's are the script's own constants, so a knob added for B leaves A's
-/// arithmetic, and its log, as they were.
+/// What sets the flights apart, the knobs the script reads. Flight A's
+/// are the script's own constants, so a knob added for another flight
+/// leaves A's arithmetic, and its log, as they were.
 struct Variant {
+    /// What the opened log is called.
+    name: &'static str,
+    /// The vehicle's `MAV_SYSID`.
+    system_id: u8,
     /// The milliseconds into the GPS week at boot.
     gps_ms_at_boot: u64,
     /// Arming, the takeoff and Auto, in ticks; the script from arming on
@@ -497,16 +564,27 @@ struct Variant {
     /// fault, each where the flight has one.
     speed_change: Option<u64>,
     fault: Option<u64>,
+    /// Meters east of the demo's home the vehicle's pad lies, which is
+    /// its home.
+    pad: f64,
     /// Meters north of home the survey's first leg lies; with `transit`,
     /// the mission flies there first, as a waypoint of its own.
     north: f64,
     transit: bool,
+    /// How many legs the survey has, how many meters lie between them, and
+    /// its height above home.
+    legs: usize,
+    spacing: f64,
+    height: f64,
     /// The speed over the legs from the start, meters per second.
     cruise: f64,
     /// The west wind's lean and its two gusts', meters per second squared.
     wind: [f64; 3],
     /// The throttle that hovers.
     hover: f64,
+    /// The battery's voltage at rest before the flight: a full one's, or
+    /// less.
+    pack: f64,
     /// The PID loops are logged, and the dump's `LOG_BITMASK` has the
     /// PID bit set: see [`Variant::param`].
     pid_logging: bool,
@@ -520,15 +598,17 @@ struct Variant {
 impl Variant {
     /// The mission's waypoints, home included.
     fn waypoints(&self) -> usize {
-        WAYPOINTS + usize::from(self.transit)
+        2 * self.legs + usize::from(self.transit)
     }
 
-    /// The dump's value for `name` where the flight sets it: the
-    /// mission's items, home, the waypoints and the RTL after them, its
-    /// speed, its hover throttle and the logging bitmask, as the flight
-    /// flies and logs them; else where `params` sets it apart from A's.
+    /// The dump's value for `name` where the flight sets it: its system
+    /// ID, the mission's items, home, the waypoints and the RTL after
+    /// them, its speed, its hover throttle and the logging bitmask, as the
+    /// flight flies and logs them; else where `params` sets it apart from
+    /// A's.
     fn param(&self, name: &str) -> Option<f64> {
         match name {
+            "MAV_SYSID" => return Some(f64::from(self.system_id)),
             "MIS_TOTAL" => return Some((self.waypoints() + 1) as f64),
             "WP_SPD" => return Some(self.cruise),
             "MOT_THST_HOVER" => return Some(self.hover),
@@ -541,6 +621,14 @@ impl Variant {
         self.params
             .iter()
             .find_map(|&(n, value)| (n == name).then_some(value))
+    }
+
+    /// Degrees of latitude and longitude of a point `north` and `east`
+    /// meters from the vehicle's home.
+    fn position(&self, north: f64, east: f64) -> (f64, f64) {
+        let lat = HOME_LAT + north / M_PER_DEG;
+        let lon = HOME_LON + (self.pad + east) / (M_PER_DEG * HOME_LAT.to_radians().cos());
+        (lat, lon)
     }
 
     /// The value the flight's dump logs for `name`, one of [`PARAMS`].
@@ -556,17 +644,24 @@ impl Variant {
 
 /// The demo flight.
 const VARIANT_A: Variant = Variant {
+    name: NAME,
+    system_id: 1,
     gps_ms_at_boot: GPS_MS_AT_BOOT,
     arm: T_ARM,
     takeoff: T_TAKEOFF,
     auto: T_AUTO,
     speed_change: Some(T_SPEED),
     fault: Some(T_FAULT),
+    pad: 0.0,
     north: 0.0,
     transit: false,
+    legs: 6,
+    spacing: 40.0,
+    height: 50.0,
     cruise: 8.0,
     wind: [0.8, 0.25, 0.15],
     hover: HOVER,
+    pack: FULL_PACK,
     pid_logging: false,
     params: &[],
     seed: 0x9E37_79B9_7F4A_7C15,
@@ -579,6 +674,8 @@ const B_HOVER: f64 = 0.44;
 
 /// The second sortie.
 const VARIANT_B: Variant = Variant {
+    name: NAME_SECOND,
+    system_id: 1,
     // two hours after A's boot
     gps_ms_at_boot: GPS_MS_AT_BOOT + 7_200_000,
     arm: T_ARM - B_SOONER,
@@ -586,11 +683,16 @@ const VARIANT_B: Variant = Variant {
     auto: T_AUTO - B_SOONER,
     speed_change: None,
     fault: None,
+    pad: 0.0,
     north: 250.0,
     transit: true,
+    legs: 6,
+    spacing: 40.0,
+    height: 50.0,
     cruise: 10.0,
     wind: [1.4, 0.35, 0.25],
     hover: B_HOVER,
+    pack: FULL_PACK,
     pid_logging: true,
     params: &[
         ("ATC_RAT_PIT_P", 0.15),
@@ -599,6 +701,168 @@ const VARIANT_B: Variant = Variant {
     ],
     seed: 0xD1B5_4A32_D192_ED03,
 };
+
+/// What sets a vehicle of the fleet apart besides its place in it.
+struct Airframe {
+    name: &'static str,
+    /// When it is powered on, seconds after the first one.
+    boot: u64,
+    cruise: f64,
+    hover: f64,
+    pack: f64,
+    /// Its compass offsets, level trims and ground pressure.
+    params: &'static [(&'static str, f64)],
+}
+
+/// The vehicles of the demo fleet, in the order they launch.
+static FLEET: [Variant; 6] = [
+    in_fleet(
+        0,
+        &Airframe {
+            name: "fleet1.bin",
+            boot: 0,
+            cruise: 10.0,
+            hover: 0.42,
+            // not full: it comes home early
+            pack: 14.8,
+            params: &[
+                ("COMPASS_OFS_X", 3.2),
+                ("COMPASS_OFS_Y", -6.4),
+                ("COMPASS_OFS_Z", 11.0),
+                ("AHRS_TRIM_X", 0.0021),
+                ("AHRS_TRIM_Y", -0.0013),
+                ("BARO1_GND_PRESS", 97_660.0),
+            ],
+        },
+    ),
+    in_fleet(
+        1,
+        &Airframe {
+            name: "fleet2.bin",
+            boot: 8,
+            // left on another speed than the rest
+            cruise: 6.0,
+            hover: 0.43,
+            pack: FULL_PACK,
+            params: &[
+                ("COMPASS_OFS_X", 4.1),
+                ("COMPASS_OFS_Y", -10.2),
+                ("COMPASS_OFS_Z", 7.7),
+                ("AHRS_TRIM_X", -0.002),
+                ("AHRS_TRIM_Y", 0.0044),
+                ("BARO1_GND_PRESS", 97_671.0),
+            ],
+        },
+    ),
+    in_fleet(
+        2,
+        &Airframe {
+            name: "fleet3.bin",
+            boot: 31,
+            cruise: 10.0,
+            hover: 0.41,
+            pack: FULL_PACK,
+            params: &[
+                ("COMPASS_OFS_X", -7.3),
+                ("COMPASS_OFS_Y", 2.5),
+                ("COMPASS_OFS_Z", 14.1),
+                ("AHRS_TRIM_X", 0.0034),
+                ("AHRS_TRIM_Y", 0.0008),
+                ("BARO1_GND_PRESS", 97_652.0),
+            ],
+        },
+    ),
+    in_fleet(
+        3,
+        &Airframe {
+            name: "fleet4.bin",
+            boot: 40,
+            cruise: 10.0,
+            hover: 0.42,
+            pack: FULL_PACK,
+            params: &[
+                ("COMPASS_OFS_X", 12.6),
+                ("COMPASS_OFS_Y", -3.9),
+                ("COMPASS_OFS_Z", 5.2),
+                ("AHRS_TRIM_X", -0.0011),
+                ("AHRS_TRIM_Y", -0.0027),
+                ("BARO1_GND_PRESS", 97_668.0),
+            ],
+        },
+    ),
+    in_fleet(
+        4,
+        &Airframe {
+            name: "fleet5.bin",
+            boot: 62,
+            cruise: 10.0,
+            hover: 0.44,
+            pack: FULL_PACK,
+            params: &[
+                ("COMPASS_OFS_X", -2.8),
+                ("COMPASS_OFS_Y", 8.8),
+                ("COMPASS_OFS_Z", 9.4),
+                ("AHRS_TRIM_X", 0.0007),
+                ("AHRS_TRIM_Y", 0.0031),
+                ("BARO1_GND_PRESS", 97_649.0),
+            ],
+        },
+    ),
+    in_fleet(
+        5,
+        &Airframe {
+            name: "fleet6.bin",
+            boot: 71,
+            cruise: 10.0,
+            hover: 0.40,
+            pack: FULL_PACK,
+            params: &[
+                ("COMPASS_OFS_X", 6.9),
+                ("COMPASS_OFS_Y", -14.0),
+                ("COMPASS_OFS_Z", 3.6),
+                ("AHRS_TRIM_X", -0.0036),
+                ("AHRS_TRIM_Y", 0.0012),
+                ("BARO1_GND_PRESS", 97_675.0),
+            ],
+        },
+    ),
+];
+
+/// The flight of the fleet's vehicle at `place`, 0 the first to launch.
+/// The pads run west from the field's south-west corner, the first
+/// nearest to it, and the first to launch has the farthest strip, so none
+/// passes another on the way out. Each flies 5 m above the one before it,
+/// so where paths cross they cross at different heights.
+const fn in_fleet(place: u8, airframe: &Airframe) -> Variant {
+    // each strip is four legs, 25 m apart
+    const STRIP: f64 = 100.0;
+    let after = place as f64;
+    // 40 s after the one before it, on a clock that starts at its own boot
+    let arm = ticks(60.0 + 40.0 * after) - ticks(airframe.boot as f64);
+    Variant {
+        name: airframe.name,
+        system_id: place + 1,
+        gps_ms_at_boot: GPS_MS_AT_BOOT + DAY_MS + airframe.boot * 1000,
+        arm,
+        takeoff: arm + (T_TAKEOFF - T_ARM),
+        auto: arm + (T_AUTO - T_ARM),
+        speed_change: None,
+        fault: None,
+        pad: -10.0 - 25.0 * after,
+        north: 20.0 + STRIP * (5.0 - after),
+        transit: true,
+        legs: 4,
+        spacing: 25.0,
+        height: 40.0 + 5.0 * after,
+        cruise: airframe.cruise,
+        wind: [1.1, 0.3, 0.2],
+        hover: airframe.hover,
+        pack: airframe.pack,
+        pid_logging: false,
+        params: airframe.params,
+        seed: VARIANT_A.seed ^ (0x1234_5678_9ABC_DEF1 * (place as u64 + 1)),
+    }
+}
 
 /// One of the demo's flights as the bytes of a log.
 #[must_use]
@@ -614,17 +878,17 @@ const fn ticks(seconds: f64) -> u64 {
 }
 
 /// Waypoint `index` of the flight's mission, meters north and east of
-/// home: the legs run east and back, each 40 m north of the last, the
-/// first `v.north` of home, and with `v.transit` the mission flies to its
-/// start first. Index 0 is home, where the mission starts; it is not
-/// flown to.
+/// home, the vehicle's pad: the legs run east from the field's west edge
+/// and back, each `v.spacing` north of the last, the first `v.north` of
+/// home, and with `v.transit` the mission flies to its start first. Index
+/// 0 is home, where the mission starts; it is not flown to.
 fn waypoint(index: usize, v: &Variant) -> [f64; 2] {
     let Some(index) = index.checked_sub(usize::from(v.transit)) else {
         return [0.0, 0.0];
     };
     let leg = (index / 2) as f64;
     let east = if matches!(index % 4, 1 | 2) { LEG } else { 0.0 };
-    [v.north + leg * SPACING, east]
+    [v.north + leg * v.spacing, east - v.pad]
 }
 
 /// A PID loop's gains and its integrator's limit.
@@ -843,6 +1107,10 @@ struct Demo {
     /// the flight's other records keep their values.
     pids: [PidLoop; 4],
     pid_noise: Noise,
+    /// The voltage `BAT` logged last, and since when each one logged was
+    /// under [`LOW_VOLT`].
+    logged_volt: f64,
+    low_since: Option<u64>,
 }
 
 impl Demo {
@@ -877,6 +1145,8 @@ impl Demo {
             msg_id: 0,
             pids: pid_loops_of(v),
             pid_noise: Noise(0xA076_1D64_78BD_642F),
+            logged_volt: v.pack,
+            low_since: None,
         }
     }
 
@@ -1061,7 +1331,7 @@ impl Demo {
             }
             t if t == v.takeoff => {
                 self.phase = Phase::Takeoff;
-                self.target_alt = SURVEY_ALT;
+                self.target_alt = v.height;
             }
             t if t == v.auto => {
                 self.mode(AUTO, REASON_RC, 0);
@@ -1087,6 +1357,7 @@ impl Demo {
             }
             _ => {}
         }
+        self.watch_battery();
         if let Some(landed) = self.landed_at {
             match self.tick - landed {
                 AFTER_LAND_EVENT => self.event(EV_LAND_COMPLETE, 0),
@@ -1098,6 +1369,31 @@ impl Demo {
                 AFTER_LAND_MODE => self.mode(STABILIZE, REASON_RC, 0),
                 _ => {}
             }
+        }
+    }
+
+    /// The battery failsafe, as 4.7.0 has it: the voltage under the limit
+    /// for longer than the timer brings the copter home, and one reading
+    /// at the limit or above starts the time again. It goes by the voltage
+    /// the log shows, so the log bears it out. Watched over the survey
+    /// alone, since before it the copter climbs over its pad and after it
+    /// the copter is on its way there.
+    fn watch_battery(&mut self) {
+        if self.phase != Phase::Survey || self.logged_volt >= LOW_VOLT {
+            self.low_since = None;
+            return;
+        }
+        let since = *self.low_since.get_or_insert(self.tick);
+        if self.tick - since > LOW_TICKS {
+            let text = format!(
+                "Battery 1 is low {:.2}V used {:.0} mAh",
+                self.logged_volt, self.used_mah
+            );
+            self.msg(&text, 0);
+            self.error(BATTERY_SUBSYSTEM, CODE_OCCURRED, 20);
+            self.msg("Battery Failsafe", 40);
+            self.mode(RTL, REASON_BATTERY_FAILSAFE, 60);
+            self.phase = Phase::Return;
         }
     }
 
@@ -1327,7 +1623,7 @@ impl Demo {
     /// The pack's voltage: 4S, sagging with the charge drawn and the
     /// current.
     fn volt(&self) -> f64 {
-        16.6 - 1.4 * self.used_mah / CAPACITY - 0.04 * self.current
+        self.v.pack - 1.4 * self.used_mah / CAPACITY - 0.04 * self.current
     }
 
     /// The sensor and controller records at their rates, timed after
@@ -1584,16 +1880,8 @@ impl Demo {
         }
     }
 
-    /// Degrees of latitude and longitude of a point `north` and `east`
-    /// meters from home.
-    fn position(north: f64, east: f64) -> (f64, f64) {
-        let lat = HOME_LAT + north / M_PER_DEG;
-        let lon = HOME_LON + east / (M_PER_DEG * HOME_LAT.to_radians().cos());
-        (lat, lon)
-    }
-
     fn pos_record(&mut self, offset: u64) {
-        let (lat, lon) = Self::position(self.pos[0], self.pos[1]);
+        let (lat, lon) = self.v.position(self.pos[0], self.pos[1]);
         self.record(
             "POS",
             &[
@@ -1633,7 +1921,9 @@ impl Demo {
         };
         let n = &mut self.noise;
         let (lat, lon) = if fixed {
-            Self::position(self.pos[0] + n.gauss() * 0.4, self.pos[1] + n.gauss() * 0.4)
+            let north = self.pos[0] + n.gauss() * 0.4;
+            let east = self.pos[1] + n.gauss() * 0.4;
+            self.v.position(north, east)
         } else {
             (0.0, 0.0)
         };
@@ -1684,6 +1974,7 @@ impl Demo {
 
     fn bat(&mut self, offset: u64) {
         let volt = self.volt() + self.noise.gauss() * 0.01;
+        self.logged_volt = volt;
         let resting = volt + 0.04 * self.current;
         let remaining = (100.0 - 100.0 * self.used_mah / CAPACITY).max(0.0);
         self.record(
@@ -1769,8 +2060,24 @@ mod tests {
     use crate::modes::Vehicle;
     use dflog::Log;
 
+    /// The demo flight's waypoints, home included.
+    const WAYPOINTS: usize = 12;
+
     fn loaded() -> LoadedLog {
         flight(Flight::A)
+    }
+
+    /// The fleet's logs, in the order they launch.
+    fn fleet() -> Vec<LoadedLog> {
+        DemoSet::Fleet.flights().into_iter().map(flight).collect()
+    }
+
+    /// Every flight there is.
+    fn all_flights() -> Vec<Flight> {
+        [DemoSet::Pair, DemoSet::Fleet]
+            .into_iter()
+            .flat_map(DemoSet::flights)
+            .collect()
     }
 
     fn flight(flight: Flight) -> LoadedLog {
@@ -1783,15 +2090,16 @@ mod tests {
 
     #[test]
     fn the_demo_is_the_same_log_every_time() {
-        for flight in [Flight::A, Flight::B] {
+        for flight in all_flights() {
             let first = bytes(flight);
             let again = bytes(flight);
             assert!(first.iter().eq(again.iter()), "the bytes differ");
-            // both log ANG and RATE, about 3.1 MB for A; B's PID loops
-            // take it past A's bound
+            // every one logs ANG and RATE, about 3.1 MB for A; B's PID
+            // loops take it past A's bound, and the fleet's second, slower
+            // than the rest, flies for longer
             let most = match flight {
                 Flight::A => 3_500_000,
-                Flight::B => 4_500_000,
+                Flight::B | Flight::Fleet(_) => 4_500_000,
             };
             assert!(
                 (2_000_000..most).contains(&first.len()),
@@ -1838,6 +2146,31 @@ mod tests {
         for (b, a) in b[1..].iter().zip(&points) {
             assert!(close(b[0], a[0] + 250.0) && close(b[1], a[1]), "{b:?}");
         }
+    }
+
+    #[test]
+    fn the_fleet_s_strips_cover_the_field_side_by_side() {
+        let mut legs: Vec<f64> = Vec::new();
+        for v in &FLEET {
+            let points: Vec<[f64; 2]> = (1..v.waypoints()).map(|i| waypoint(i, v)).collect();
+            assert_eq!(points.len(), 8, "both ends of four legs");
+            for leg in points.chunks(2) {
+                assert!(close(leg[0][0], leg[1][0]), "a leg runs east or west");
+                assert!(close((leg[0][1] - leg[1][1]).abs(), LEG));
+                // from the pad, the field's west edge is as far east as the
+                // pad is west of it
+                assert!(leg.iter().any(|end| close(end[1], -v.pad)));
+                legs.push(leg[0][0]);
+            }
+        }
+        // the first to launch has the farthest, and no leg is flown twice
+        assert!(close(legs[0], 520.0), "{}", legs[0]);
+        legs.sort_by(f64::total_cmp);
+        assert_eq!(legs.len(), 24);
+        assert!(
+            legs.windows(2).all(|w| close(w[1] - w[0], 25.0)),
+            "{legs:?}"
+        );
     }
 
     #[test]
@@ -2112,6 +2445,236 @@ mod tests {
         assert!(motor.iter().any(|&pwm| pwm > 1350.0));
         let unused = series("RCOU", "C5", None).ys;
         assert!(unused.iter().all(|&pwm| close(pwm, 0.0)));
+    }
+
+    #[test]
+    fn the_fleet_s_values_are_in_range() {
+        for (log, v) in fleet().iter().zip(&FLEET) {
+            let name = v.name;
+            let extent = |type_name: &str, field: &str| {
+                field_series(log, type_name, field)
+                    .ys
+                    .iter()
+                    .fold((f64::MAX, f64::MIN), |(lo, hi), &y| (lo.min(y), hi.max(y)))
+            };
+            assert_eq!(log.name, name);
+            assert_eq!(log.vehicle, Vehicle::Copter);
+            assert_eq!(log.sysid(), Some(v.system_id));
+            // up to its own height, there before Auto starts
+            let alt = field_series(log, "CTUN", "Alt");
+            let at_auto = alt.xs.partition_point(|&x| x < v.auto as f64 * DT);
+            assert!((alt.ys[at_auto] - v.height).abs() < 0.5, "{name} at Auto");
+            let (low, high) = extent("CTUN", "Alt");
+            assert!(
+                low >= 0.0 && (high - v.height).abs() < 0.5,
+                "{name}: {low} to {high}"
+            );
+            // over the legs at its own speed
+            let (_, peak) = extent("GPS", "Spd");
+            assert!((peak - v.cruise).abs() < 0.3, "{name}: {peak}");
+            // a receiver with no fault
+            let (low, high) = extent("GPS", "NSats");
+            assert!(close(low, 3.0) && close(high, 14.0), "{name}: {low}");
+            let faults = log.events.iter().filter(|e| e.text.starts_with("GPS:"));
+            assert_eq!(faults.count(), 0, "{name}");
+            // its battery starts where it rests and sags in the air
+            let volt = field_series(log, "BAT", "Volt").ys;
+            let (low, _) = extent("BAT", "Volt");
+            assert!((volt[0] - v.pack).abs() < 0.1, "{name}: {}", volt[0]);
+            assert!(low < volt[0] - 0.8, "{name}: {low}");
+            let (low, high) = extent("ATT", "Roll");
+            assert!(low > -20.0 && high < 20.0, "{name}: {low} to {high}");
+            assert!(log.timeline.windows(2).all(|w| w[1] >= w[0]), "{name}");
+        }
+    }
+
+    /// Meters north and east of the demo's home, and up, each tenth of a
+    /// second on the clock of the fleet's first log.
+    type Path = std::collections::BTreeMap<i64, [f64; 3]>;
+
+    fn paths(logs: &[LoadedLog]) -> Vec<Path> {
+        let boot = |log: &LoadedLog| {
+            let base = log.time_base.unwrap();
+            base.gps_start_unix_ms - base.ms_offset
+        };
+        let first = boot(&logs[0]);
+        logs.iter()
+            .map(|log| {
+                let after = (boot(log) - first) as f64 / 1000.0;
+                let [lat, lng, up] =
+                    ["Lat", "Lng", "RelHomeAlt"].map(|field| field_series(log, "POS", field));
+                lat.xs
+                    .iter()
+                    .zip(lat.ys.iter().zip(&lng.ys).zip(&up.ys))
+                    .map(|(x, ((lat, lng), up))| {
+                        let north = (lat - HOME_LAT) * M_PER_DEG;
+                        let east = (lng - HOME_LON) * M_PER_DEG * HOME_LAT.to_radians().cos();
+                        (((x + after) * 10.0).round() as i64, [north, east, *up])
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_fleet_keeps_apart_and_lands_where_it_took_off() {
+        let paths = paths(&fleet());
+        for (path, v) in paths.iter().zip(&FLEET) {
+            for end in [path.values().next(), path.values().next_back()] {
+                let [north, east, up] = end.unwrap();
+                assert!(
+                    north.abs() < 0.5 && (east - v.pad).abs() < 0.5 && *up < 0.1,
+                    "{}: {end:?} off its pad",
+                    v.name
+                );
+            }
+        }
+        // on the ground or in the air, no two within 24 m
+        for (i, path) in paths.iter().enumerate() {
+            for (j, other) in paths.iter().enumerate().skip(i + 1) {
+                let mut shared = 0;
+                for (at, a) in path {
+                    let Some(b) = other.get(at) else {
+                        continue;
+                    };
+                    shared += 1;
+                    let apart = a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>();
+                    assert!(
+                        apart.sqrt() > 24.0,
+                        "{} and {} are {} m apart at {} s",
+                        FLEET[i].name,
+                        FLEET[j].name,
+                        apart.sqrt(),
+                        *at as f64 / 10.0
+                    );
+                }
+                assert!(shared > 1000, "{shared} moments of both");
+            }
+        }
+        // one lands at a time, the first to launch first and the slow one
+        // last
+        let landed = |path: &Path| {
+            let air = path.iter().rev().find(|(_, p)| p[2] > 0.5);
+            *air.unwrap().0 as f64 / 10.0
+        };
+        let landings: Vec<f64> = paths.iter().map(landed).collect();
+        let mut order: Vec<usize> = (0..landings.len()).collect();
+        order.sort_by(|&a, &b| landings[a].total_cmp(&landings[b]));
+        assert_eq!(order, [0, 2, 3, 4, 5, 1], "{landings:?}");
+        assert!(
+            order
+                .windows(2)
+                .all(|w| landings[w[1]] - landings[w[0]] > 20.0),
+            "{landings:?}"
+        );
+    }
+
+    #[test]
+    fn the_first_of_the_fleet_turns_back_on_a_low_battery() {
+        let logs = fleet();
+        let missions = |log: &LoadedLog| {
+            let lines = log
+                .events
+                .iter()
+                .filter(|e| e.text.starts_with("Mission:"))
+                .map(|e| e.text.clone());
+            lines.collect::<Vec<String>>()
+        };
+        let modes =
+            |log: &LoadedLog| -> Vec<String> { log.modes.iter().map(|m| m.name.clone()).collect() };
+        for (log, v) in logs[1..].iter().zip(&FLEET[1..]) {
+            let said = missions(log);
+            assert_eq!(said.len(), 9, "{}: every waypoint, then home", v.name);
+            assert_eq!(said[8], "Mission: 9 RTL", "{}", v.name);
+            let errors = log.events.iter().filter(|e| e.kind == EventKind::Error);
+            assert_eq!(errors.count(), 0, "{}", v.name);
+            assert_eq!(modes(log), modes(&logs[0]), "{}", v.name);
+        }
+
+        // turned back on the way to the sixth, the third leg's far end
+        let log = &logs[0];
+        assert_eq!(missions(log).last().unwrap(), "Mission: 6 WP");
+        let failsafe = log
+            .events
+            .iter()
+            .position(|e| e.kind == EventKind::Error)
+            .expect("the failsafe");
+        let around: Vec<(EventKind, &str)> = log.events[failsafe - 1..failsafe + 3]
+            .iter()
+            .map(|e| (e.kind, e.text.as_str()))
+            .collect();
+        assert!(
+            around[0].1.starts_with("Battery 1 is low 13."),
+            "{around:?}"
+        );
+        assert_eq!(
+            around[1..],
+            [
+                (EventKind::Error, "Battery failsafe: occurred"),
+                (EventKind::Message, "Battery Failsafe"),
+                (EventKind::Mode, "RTL"),
+            ]
+        );
+        let reason = field_series(log, "MODE", "Rsn").ys;
+        assert!(close(reason[3], REASON_BATTERY_FAILSAFE as f64));
+
+        // every voltage logged over the timer's ten seconds is under the
+        // limit, and the one before them is not: the time starts there
+        let at = log.events[failsafe].time;
+        let volt = field_series(log, "BAT", "Volt");
+        let before = volt.xs.partition_point(|&x| x < at);
+        let low = volt.ys[..before]
+            .iter()
+            .rev()
+            .take_while(|&&y| y < LOW_VOLT)
+            .count();
+        let since = volt.xs[before - low];
+        assert!((10.0..10.1).contains(&(at - since)), "{since} to {at}");
+        // the reading the message gives is the last one logged
+        let said = format!("Battery 1 is low {:.2}V", volt.ys[before - 1]);
+        assert!(around[0].1.starts_with(&said), "{around:?}, not {said}");
+    }
+
+    #[test]
+    fn the_fleet_differs_as_six_vehicles_do() {
+        let logs = fleet();
+        let differ = |a: &LoadedLog, b: &LoadedLog| -> Vec<String> {
+            assert_eq!(a.params.len(), b.params.len());
+            a.params
+                .iter()
+                .zip(&b.params)
+                .filter(|(a, b)| a.initial.to_bits() != b.initial.to_bits())
+                .map(|(a, _)| a.name.clone())
+                .collect()
+        };
+        let own = [
+            "AHRS_TRIM_X",
+            "AHRS_TRIM_Y",
+            "BARO1_GND_PRESS",
+            "COMPASS_OFS_X",
+            "COMPASS_OFS_Y",
+            "COMPASS_OFS_Z",
+            "MAV_SYSID",
+            "MOT_THST_HOVER",
+        ];
+        // the first and the second, the pair compared: the speed as well
+        assert_eq!(differ(&logs[0], &logs[1]), [&own[..], &["WP_SPD"]].concat());
+        // every one's calibration is its own, and the second alone has
+        // another speed; two hover throttles are alike
+        for (i, a) in logs.iter().enumerate() {
+            for (j, b) in logs.iter().enumerate().skip(i + 1) {
+                let names = differ(a, b);
+                let of = |name: &str| names.iter().any(|n| n == name);
+                assert!(own[..7].iter().all(|name| of(name)), "{i} {j}: {names:?}");
+                assert_eq!(of("WP_SPD"), i == 1 || j == 1, "{i} {j}");
+            }
+        }
+        // and each has noise of its own
+        let mut seeds: Vec<u64> = FLEET.iter().map(|v| v.seed).collect();
+        seeds.sort_unstable();
+        seeds.dedup();
+        assert_eq!(seeds.len(), FLEET.len());
+        assert!(!seeds.contains(&0), "a generator stuck at zero");
     }
 
     /// The mean of `|ATT.Pitch|` while `log` flies Auto.
@@ -2430,8 +2993,8 @@ mod tests {
     }
 
     #[test]
-    fn both_flights_log_their_attitude_as_4_7_0_does() {
-        for which in [Flight::A, Flight::B] {
+    fn every_flight_logs_its_attitude_as_4_7_0_does() {
+        for which in all_flights() {
             let log = flight(which);
             let series = |type_name: &str, field: &str| field_series(&log, type_name, field);
             let duration = log.duration().unwrap();

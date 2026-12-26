@@ -158,14 +158,17 @@ fn query_has(search: &str, key: &str) -> bool {
         .any(|pair| pair.split('=').next() == Some(key))
 }
 
-/// What the page opens as it starts: the demo pair for `?compare`,
-/// which wins over `?demo`, the demo for `?demo`, else nothing.
+/// What the page opens as it starts: the demo fleet for `?fleet`, which
+/// wins over `?compare`, the demo pair for `?compare`, which wins over
+/// `?demo`, the demo flight for `?demo`, else nothing.
 #[cfg(any(target_arch = "wasm32", test))]
 fn startup(search: &str) -> app::Startup {
-    if query_has(search, "compare") {
-        app::Startup::Pair
+    if query_has(search, "fleet") {
+        app::Startup::Demo(demo::DemoSet::Fleet)
+    } else if query_has(search, "compare") {
+        app::Startup::Demo(demo::DemoSet::Pair)
     } else if query_has(search, "demo") {
-        app::Startup::Demo
+        app::Startup::Demo(demo::DemoSet::One)
     } else {
         app::Startup::Nothing
     }
@@ -221,7 +224,7 @@ mod web_log {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{app::Startup, full_path, icon, query_has, startup};
+    use super::{app::Startup, demo::DemoSet, full_path, icon, query_has, startup};
 
     #[test]
     fn the_window_icon_is_the_painted_png() {
@@ -258,14 +261,22 @@ mod tests {
     }
 
     #[test]
-    fn the_address_opens_the_demo_or_the_pair() {
-        assert_eq!(startup(""), Startup::Nothing);
-        assert_eq!(startup("?webgl"), Startup::Nothing);
-        assert_eq!(startup("?demo"), Startup::Demo);
-        assert_eq!(startup("?compare"), Startup::Pair);
-        // the pair wins, whatever the order
-        assert_eq!(startup("?demo&compare"), Startup::Pair);
-        assert_eq!(startup("?compare&demo"), Startup::Pair);
-        assert_eq!(startup("?comparison"), Startup::Nothing);
+    fn the_address_opens_one_of_the_demos() {
+        for nothing in ["", "?webgl", "?comparison", "?fleets"] {
+            assert_eq!(startup(nothing), Startup::Nothing, "{nothing}");
+        }
+        // the more flights win, whatever the order
+        for (search, set) in [
+            ("?demo", DemoSet::One),
+            ("?compare", DemoSet::Pair),
+            ("?demo&compare", DemoSet::Pair),
+            ("?compare&demo", DemoSet::Pair),
+            ("?fleet", DemoSet::Fleet),
+            ("?fleet&webgl", DemoSet::Fleet),
+            ("?demo&compare&fleet", DemoSet::Fleet),
+            ("?fleet&compare&demo", DemoSet::Fleet),
+        ] {
+            assert_eq!(startup(search), Startup::Demo(set), "{search}");
+        }
     }
 }
