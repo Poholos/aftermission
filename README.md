@@ -18,11 +18,11 @@ fault and the playback controls under the plot, the vehicle's arrow on
 the survey track on the map, and the fault's rows in the events
 list](assets/hero/overview.png)
 
-The pictures are of the demo log, which the app generates on the spot:
-a quadcopter arms on a field in Iowa, climbs to 50 m, flies six survey
-legs of 400 m in a crosswind, has its speed raised from the ground
-station and its GPS fail for two seconds on the way, and returns to
-land, eight and a half minutes in all. Every value in it is invented,
+The first three pictures are of the demo log, which the app generates on
+the spot: a quadcopter arms on a field in Iowa, climbs to 50 m, flies
+six survey legs of 400 m in a crosswind, has its speed raised from the
+ground station and its GPS fail for two seconds on the way, and returns
+to land, eight and a half minutes in all. Every value in it is invented,
 the date included. File > Open demo log opens it, as do the start
 screen's Try the demo button and `?demo` on the web page's address: [the
 demo in the browser](https://aftermission.poholos.com/?demo). It opens
@@ -59,6 +59,16 @@ The demo pair compared: both flights' pitch lined up at arming, the second
 sortie's lighter line leaning further into its stronger wind, read out
 with the difference at the cursor, over the five parameters whose values
 differ between the two.
+
+![The demo fleet: six tracks on the map in six colors with an arrow for
+each vehicle, the first one's cut short, beside the battery voltage of
+the first two over the events list with the battery failsafe in
+it](assets/hero/fleet.png)
+
+The demo fleet 20 seconds after the first vehicle turned back, all six in
+the air. It is on its way home across the other strips, with the rest of
+its own not flown. On the plot its battery's voltage is well under the
+second one's, and the events list has the failsafe.
 
 ## Downloads
 

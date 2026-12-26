@@ -9645,9 +9645,9 @@ mod tests {
     /// Ignored in the ordinary run since it needs a GPU and writes files:
     /// `cargo test --release -p aftermission -- --ignored hero_shots`
     /// writes them to `assets/hero/`, or to `$HERO_DIR`. One harness serves
-    /// every shot: a texture belongs to the context that made it. Unlike
-    /// every other test, this one has the map's tiles on, so it needs the
-    /// network; the few dozen it takes go through the app's tile cache,
+    /// every shot: a texture belongs to the context that made it. The
+    /// map's tiles are on here and in [`hero_shot_fleet`], so the two need
+    /// the network; the few dozen tiles go through the app's tile cache,
     /// with its user agent, as the app's own would.
     #[test]
     #[ignore = "renders the README pictures; run on demand"]
@@ -9814,6 +9814,54 @@ mod tests {
         harness.get_by_label("5 differ");
         harness.get_by_label_contains("LOG_BITMASK");
         shoot(&mut harness, &out, "compare");
+    }
+
+    /// The README's picture of the demo fleet, as [`hero_shots`] renders
+    /// the others and into the same folder, the map's tiles included: the
+    /// window as the fleet opens in it, 20 seconds after the first vehicle
+    /// turned back, with all six in the air:
+    /// `cargo test --release -p aftermission -- --ignored hero_shot_fleet`
+    #[test]
+    #[ignore = "renders a README picture; run on demand"]
+    fn hero_shot_fleet() {
+        use crate::model::{SeriesKey, nearest_in_reach};
+
+        let out = hero_dir();
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.time_axis = TimeAxis::Utc;
+        app.open_demo(DemoSet::Fleet, &ctx);
+        wait(&mut app, &ctx);
+        let failsafe = event_time(&app, "Battery failsafe: occurred");
+        let moment = failsafe + 20.0;
+        let height = SeriesKey {
+            type_name: "CTUN".into(),
+            field: "Alt".into(),
+            instance: None,
+        };
+        let a = app.log().unwrap();
+        let others = app.others.iter().map(|o| (&*o.log, o.offset()));
+        for (log, offset) in std::iter::once((a, 0.0)).chain(others) {
+            let alt = log.series(&height).unwrap();
+            let at = nearest_in_reach(&alt.xs, moment, offset, None);
+            assert!(at.is_some_and(|i| alt.ys[i] > 10.0), "{} flies", log.name);
+        }
+        let mut harness = Harness::builder()
+            .with_pixels_per_point(1.0)
+            .with_max_steps(60)
+            .wgpu()
+            .build_ui_state(|ui, app: &mut AftermissionApp| app.show(ui), app);
+        window(&mut harness, 1440.0, 900.0);
+        // the side panel dragged a third narrower, for the plot's sake
+        let wide = panel_rect(&harness, "side_panel").width();
+        drag_side_panel(&mut harness, -wide / 3.0);
+        harness.state_mut().plot.seek(moment);
+        harness.run();
+        harness.get_by_label("6 tracks");
+        for text in ["Battery 1 is low", "Battery failsafe: occurred"] {
+            harness.get_by_label_contains(text);
+        }
+        shoot(&mut harness, &out, "fleet");
     }
 
     /// A pair of logs for a check by hand of what only B logs: the test

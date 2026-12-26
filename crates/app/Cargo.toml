@@ -47,7 +47,7 @@ parquet = ["dflog/parquet"]
 winresource.workspace = true
 
 [dev-dependencies]
-# wgpu renders the README's pictures in the ignored `hero_shots` test
+# wgpu renders the README's pictures in the ignored `hero_shot*` tests
 egui_kittest = { workspace = true, features = ["wgpu"] }
 image.workspace = true
 ron.workspace = true
