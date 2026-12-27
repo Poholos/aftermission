@@ -41,9 +41,9 @@ winresource = "0.1.34"
 # Browser build only. The file input, the files it yields and their
 # bytes, and the tab's title; for downloads, the blob, its URL and the
 # link that saves it.
-wasm-bindgen-futures = "0.4.80"
-js-sys = "0.3.107"
-web-sys = { version = "0.3.107", features = [
+wasm-bindgen-futures = "0.4.81"
+js-sys = "0.3.108"
+web-sys = { version = "0.3.108", features = [
     "Blob",
     "BlobPropertyBag",
     "Document",
