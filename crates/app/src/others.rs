@@ -35,12 +35,40 @@ impl Other {
     }
 }
 
-/// The log compared with A, as a panel is given it each frame.
+/// A log open, A or one beside it, as the panels that show every log are
+/// given it each frame. It borrows nothing from the app, which a panel can
+/// so change while it draws.
+#[derive(Debug, Clone)]
+pub struct OpenLog {
+    pub log: Arc<LoadedLog>,
+    /// Seconds added to its times to put them on A's clock; none for A.
+    pub offset: f64,
+    /// What it is called on screen.
+    pub letter: Letter,
+    /// Its name, with a folder where names repeat.
+    pub name: String,
+    /// The file it came from; None in the browser and for the demo.
+    pub path: Option<PathBuf>,
+}
+
+#[cfg(test)]
+impl OpenLog {
+    /// `log` as it is given at `place`, A's being 0, from no file.
+    pub(crate) fn at(place: usize, log: Arc<LoadedLog>, offset: f64) -> OpenLog {
+        OpenLog {
+            offset,
+            letter: place.checked_sub(1).map_or(Letter::A, Letter::of_other),
+            name: log.name.clone(),
+            path: None,
+            log,
+        }
+    }
+}
+
+/// The log compared with A, as the parameter table is given it each frame.
 #[derive(Debug, Clone, Copy)]
 pub struct Compared<'a> {
     pub log: &'a LoadedLog,
-    /// Seconds added to its times to put them on A's clock.
-    pub offset: f64,
     /// What it is called on screen.
     pub letter: Letter,
 }

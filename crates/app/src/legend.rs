@@ -2,7 +2,10 @@
 //! each, with its letter in its track's color, its vehicle's ID and its
 //! file. A click on a row compares that log. It folds to a row of letters.
 
-use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Role, Sense, Ui, Vec2, WidgetInfo};
+use egui::{
+    Align2, Color32, FontId, Painter, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo,
+};
 
 use crate::letter::Letter;
 use crate::model::LogId;
@@ -15,6 +18,7 @@ const CREDIT_ROOM: f32 = 28.0;
 const MOST_WIDTH: f32 = 0.5;
 /// The side of the square a letter is on.
 const CHIP: f32 = 15.0;
+const CHIP_CORNER: f32 = 3.0;
 const ROW_HEIGHT: f32 = 20.0;
 const GAP: f32 = 6.0;
 const NO_TRACK: &str = "no track";
@@ -90,11 +94,12 @@ pub fn show(ui: &mut Ui, map: Rect, rows: &[Row<'_>], folded: &mut bool) -> Show
 }
 
 /// A square in the color of `letter` with the letter on it, its middle at
-/// `at`: the log's mark in the legend and beside its marker on the map.
+/// `at`: the log's mark in the legend, beside its marker on the map and in
+/// its rows of the events list.
 pub fn chip(painter: &Painter, at: Pos2, letter: Letter) {
     let color = letter.color();
     let rect = Rect::from_center_size(at, Vec2::splat(CHIP));
-    painter.rect_filled(rect, 3.0, color);
+    painter.rect_filled(rect, CHIP_CORNER, color);
     let text = if egui::Rgba::from(color).intensity() > 0.3 {
         Color32::BLACK
     } else {
@@ -106,6 +111,19 @@ pub fn chip(painter: &Painter, at: Pos2, letter: Letter) {
         letter,
         FontId::proportional(11.0),
         text,
+    );
+}
+
+/// The same on a highlighted row, whose fill some of the letters' colors
+/// come close to: with a thin line around it in the row's text color,
+/// `edge`.
+pub fn chip_on_highlight(painter: &Painter, at: Pos2, letter: Letter, edge: Color32) {
+    chip(painter, at, letter);
+    painter.rect_stroke(
+        Rect::from_center_size(at, Vec2::splat(CHIP)),
+        CHIP_CORNER,
+        Stroke::new(1.0, edge),
+        StrokeKind::Outside,
     );
 }
 

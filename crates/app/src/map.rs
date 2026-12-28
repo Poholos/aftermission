@@ -6,8 +6,6 @@
 //! each has a color of its own, an arrow with its letter, and a row in the
 //! legend.
 
-use std::path::Path;
-
 use dflog::time::TimeBase;
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
 use walkers::sources::OpenStreetMap;
@@ -19,30 +17,17 @@ use walkers::{
 use crate::legend;
 use crate::letter::Letter;
 use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_in_reach};
+use crate::others::OpenLog;
 use crate::pointer::clicked_at;
 use crate::settings::TimeAxis;
 use crate::timefmt;
 use crate::tracks::{OnScreen, Tracks, View};
 
-/// A log as the map draws it.
-#[derive(Debug, Clone, Copy)]
-pub struct OnMap<'a> {
-    pub log: &'a LoadedLog,
-    /// Seconds added to its times to put them on A's clock.
-    pub offset: f64,
-    /// What it is called on screen.
-    pub letter: Letter,
-    /// Its name, with a folder where names repeat.
-    pub name: &'a str,
-    /// The file it came from; None in the browser and for the demo.
-    pub path: Option<&'a Path>,
-}
-
 /// What the map shows this frame.
 #[derive(Debug, Clone, Copy)]
 pub struct OnView<'a> {
     /// The logs open, A first.
-    pub logs: &'a [OnMap<'a>],
+    pub logs: &'a [OpenLog],
     /// The one compared with A.
     pub compared: Option<LogId>,
     /// The playhead or the pointer on the plot, on A's clock.
@@ -165,7 +150,7 @@ const FOLLOW_REACH: f32 = 0.45;
 /// its hover labels read through.
 #[derive(Debug, Clone, Copy)]
 struct Shown<'a> {
-    on: OnMap<'a>,
+    on: &'a OpenLog,
     clock: Option<TimeBase>,
     color: Color32,
     width: f32,
@@ -195,7 +180,7 @@ fn in_order<'a>(view: &OnView<'a>) -> Vec<Shown<'a>> {
     let mut shown: Vec<Shown<'a>> = view
         .logs
         .iter()
-        .map(|&on| {
+        .map(|on| {
             let is_a = on.letter == Letter::A;
             let compared = view.compared == Some(on.log.id);
             Shown {
@@ -209,11 +194,11 @@ fn in_order<'a>(view: &OnView<'a>) -> Vec<Shown<'a>> {
                 width: if is_a || compared { LINE } else { THIN_LINE },
                 marker: view.cursor.and_then(|cursor| {
                     if is_a && view.logs.len() == 1 {
-                        Marker::alone(on.log, cursor)
+                        Marker::alone(&on.log, cursor)
                     } else if is_a || several {
-                        Marker::among_others(on.log, cursor, on.offset)
+                        Marker::among_others(&on.log, cursor, on.offset)
                     } else {
-                        Marker::of_pair(on.log, cursor, on.offset)
+                        Marker::of_pair(&on.log, cursor, on.offset)
                     }
                 }),
             }
@@ -362,7 +347,7 @@ impl MapPanel {
     /// The line above the map, what each track came from, or how many there
     /// are with three or more logs, and the Fit button; and the bounds that
     /// take in the tracks. With none to draw, the reason why, and None.
-    fn header(&mut self, ui: &mut egui::Ui, logs: &[OnMap<'_>]) -> Option<Bounds> {
+    fn header(&mut self, ui: &mut egui::Ui, logs: &[OpenLog]) -> Option<Bounds> {
         let bounds = logs
             .iter()
             .filter_map(|on| on.log.track.bounds())
@@ -489,7 +474,8 @@ fn legend_rows<'a>(view: &OnView<'a>) -> Vec<legend::Row<'a>> {
             let track = &on.log.track;
             let file = on
                 .path
-                .map_or_else(|| on.name.to_string(), |path| path.display().to_string());
+                .as_ref()
+                .map_or_else(|| on.name.clone(), |path| path.display().to_string());
             let from = if track.is_empty() {
                 "No POS records, and no GPS records with a fix".to_string()
             } else {
@@ -499,7 +485,7 @@ fn legend_rows<'a>(view: &OnView<'a>) -> Vec<legend::Row<'a>> {
                 log: on.log.id,
                 letter: on.letter,
                 vehicle: on.log.sysid(),
-                name: on.name,
+                name: &on.name,
                 track: !track.is_empty(),
                 compared: view.compared == Some(on.log.id),
                 about: format!("{file}\n{from}"),
@@ -846,6 +832,7 @@ mod tests {
     use super::*;
     use crate::pointer::finger;
     use egui_kittest::kittest::Queryable as _;
+    use std::sync::Arc;
 
     #[test]
     fn the_view_fits_the_track() {
@@ -908,7 +895,7 @@ mod tests {
     struct Bench {
         map: MapPanel,
         /// A first, each with its offset.
-        logs: Vec<(LoadedLog, f64)>,
+        logs: Vec<(Arc<LoadedLog>, f64)>,
         /// The place of the one compared, B's being 1.
         compared: usize,
         cursor: Option<f64>,
@@ -918,7 +905,7 @@ mod tests {
     }
 
     impl Bench {
-        fn new(logs: Vec<(LoadedLog, f64)>) -> Self {
+        fn new(logs: Vec<(Arc<LoadedLog>, f64)>) -> Self {
             Self {
                 map: MapPanel::default(),
                 logs,
@@ -935,25 +922,15 @@ mod tests {
         }
     }
 
-    fn letter(place: usize) -> Letter {
-        place.checked_sub(1).map_or(Letter::A, Letter::of_other)
-    }
-
-    fn on_map(logs: &[(LoadedLog, f64)]) -> Vec<OnMap<'_>> {
+    fn on_map(logs: &[(Arc<LoadedLog>, f64)]) -> Vec<OpenLog> {
         logs.iter()
             .enumerate()
-            .map(|(place, (log, offset))| OnMap {
-                log,
-                offset: *offset,
-                letter: letter(place),
-                name: &log.name,
-                path: None,
-            })
+            .map(|(place, (log, offset))| OpenLog::at(place, Arc::clone(log), *offset))
             .collect()
     }
 
     /// `logs` as the map is given them, with the one at `compared`.
-    fn on_view<'a>(logs: &'a [OnMap<'a>], compared: usize, cursor: Option<f64>) -> OnView<'a> {
+    fn on_view(logs: &[OpenLog], compared: usize, cursor: Option<f64>) -> OnView<'_> {
         OnView {
             logs,
             compared: logs.get(compared).map(|on| on.log.id),
@@ -1037,7 +1014,7 @@ mod tests {
         };
         let mut harness = harness(Bench {
             follow: true,
-            ..Bench::new(vec![(log, 0.0)])
+            ..Bench::new(vec![(Arc::new(log), 0.0)])
         });
         // the whole track fitted in view, its ends inside Follow's reach:
         // the cursor on either end moves nothing
@@ -1087,20 +1064,25 @@ mod tests {
 
     /// A log whose track is `POS` points at `(seconds, latitude,
     /// longitude)`.
-    fn track_log(points: &[(f64, f64, f64)]) -> LoadedLog {
+    fn track_log(points: &[(f64, f64, f64)]) -> Arc<LoadedLog> {
+        named_track("t.bin", points)
+    }
+
+    fn named_track(name: &str, points: &[(f64, f64, f64)]) -> Arc<LoadedLog> {
         let bytes = crate::model::testlog::track_bytes(points);
-        LoadedLog::build(dflog::Log::from_bytes(&bytes), "t.bin".into())
+        let log = dflog::Log::from_bytes(&bytes);
+        Arc::new(LoadedLog::build(log, name.into()))
     }
 
     /// A's three points going north-east from 47 N 8 E, a second apart
     /// from 1 s.
-    fn a_log() -> LoadedLog {
+    fn a_log() -> Arc<LoadedLog> {
         track_log(&[(1.0, 47.0, 8.0), (2.0, 47.001, 8.001), (3.0, 47.002, 8.002)])
     }
 
     /// B's three points 0.01 degrees north of A's, from 10 s; its first
     /// on A's last.
-    fn b_log() -> LoadedLog {
+    fn b_log() -> Arc<LoadedLog> {
         track_log(&[
             (10.0, 47.002, 8.002),
             (11.0, 47.011, 8.001),
@@ -1109,13 +1091,15 @@ mod tests {
     }
 
     /// C's three points 0.01 degrees south of A's, from 20 s.
-    fn c_log() -> LoadedLog {
-        track_log(&[
-            (20.0, 46.99, 8.0),
-            (21.0, 46.991, 8.001),
-            (22.0, 46.992, 8.002),
-        ])
+    fn c_log() -> Arc<LoadedLog> {
+        track_log(&C_TRACK)
     }
+
+    const C_TRACK: [(f64, f64, f64); 3] = [
+        (20.0, 46.99, 8.0),
+        (21.0, 46.991, 8.001),
+        (22.0, 46.992, 8.002),
+    ];
 
     fn pair() -> Bench {
         Bench::new(vec![(a_log(), 0.0), (b_log(), -8.0)])
@@ -1394,7 +1378,7 @@ mod tests {
 
     #[test]
     fn past_its_end_as_marker_is_hollow_once_another_log_is_open() {
-        let of_a = |logs: &[(LoadedLog, f64)], cursor: f64| {
+        let of_a = |logs: &[(Arc<LoadedLog>, f64)], cursor: f64| {
             let logs = on_map(logs);
             let shown = in_order(&on_view(&logs, 1, Some(cursor)));
             assert_eq!(shown[0].on.letter, Letter::A);
@@ -1425,7 +1409,7 @@ mod tests {
         assert_eq!(letters, "ACB");
         assert_eq!(
             shown.iter().map(|s| s.color).collect::<Vec<_>>(),
-            [0, 2, 1].map(|place| letter(place).color())
+            [Letter::A, Letter::of_other(1), Letter::B].map(Letter::color)
         );
         assert_eq!(
             shown.iter().map(|s| s.width).collect::<Vec<_>>(),
@@ -1467,7 +1451,7 @@ mod tests {
             "ground.bin".into(),
         );
         let mut bench = three();
-        bench.logs.push((vehicle, 0.0));
+        bench.logs.push((Arc::new(vehicle), 0.0));
         bench.cursor = Some(2.0);
         let mut harness = harness(bench);
         harness.get_by_label("3 tracks");
@@ -1521,8 +1505,7 @@ mod tests {
         let named = "a-log-with-a-name-as-long-as-some-ground-stations-make-them.bin";
         let mut bench = three();
         for place in 3..12 {
-            let mut log = c_log();
-            log.name = format!("{place}-{named}");
+            let log = named_track(&format!("{place}-{named}"), &C_TRACK);
             bench.logs.push((log, 0.0));
         }
         let mut harness = harness(bench);
@@ -1623,7 +1606,7 @@ mod tests {
                 f.name().into(),
             )
         };
-        let logs = [Flight::A, Flight::B].map(|f| (flight(f), 0.0));
+        let logs = [Flight::A, Flight::B].map(|f| (Arc::new(flight(f)), 0.0));
         let logs = on_map(&logs);
         let view = OnView {
             axis: TimeAxis::Utc,
@@ -1640,7 +1623,8 @@ mod tests {
 
     #[test]
     fn follow_takes_the_compared_log_where_a_has_no_track() {
-        let track = b_log().track;
+        let b = b_log();
+        let track = &b.track;
         let mut bench = pair();
         bench.logs[0].0 = track_log(&[]);
         bench.cursor = Some(2.0);
@@ -1700,7 +1684,7 @@ mod tests {
                     .collect();
                 (track_log(&points), 0.0)
             };
-            let logs: Vec<(LoadedLog, f64)> = (0..12).map(survey).collect();
+            let logs: Vec<(Arc<LoadedLog>, f64)> = (0..12).map(survey).collect();
             let logs = on_map(&logs);
             let mut map = MapPanel::default();
             let ctx = egui::Context::default();

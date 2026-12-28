@@ -26,11 +26,11 @@ use crate::events::EventsPanel;
 use crate::filter::Filter;
 use crate::formats::Wanted;
 use crate::letter::{Letter, Slot};
-use crate::map::{self, Fit, MapPanel, OnMap, OnView};
+use crate::map::{self, Fit, MapPanel, OnView};
 use crate::model::{LoadedLog, LogId, Scale};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::order;
-use crate::others::{self, Compared, MAX_LOGS, Other, Others};
+use crate::others::{self, Compared, MAX_LOGS, OpenLog, Other, Others};
 use crate::paramfile::{self, ParamFile};
 use crate::params::ParamsPanel;
 #[cfg(feature = "parquet")]
@@ -544,15 +544,13 @@ impl AftermissionApp {
 
     /// Compare the log at `place` beside A, open already, with it. The
     /// person flips from one log to the next, so the screen stays as it
-    /// is: the map's view, the series and what the legend hides. The events
-    /// list forgets its highlight, which would name an event of the log
-    /// before. It waits for no job, since nothing opens or closes.
+    /// is: the map's view, the series and what the legend hides. It waits
+    /// for no job, since nothing opens or closes.
     fn pick(&mut self, place: usize, ctx: &Context) {
         if self.others.pick(place)
             && let Some(b) = self.plot_b()
         {
             self.plot.pick_b(b);
-            self.events.reload();
             self.retitle(ctx);
         }
     }
@@ -583,13 +581,11 @@ impl AftermissionApp {
 
     /// What follows a log's arrival beside A or its departure, which sets
     /// up afresh the pair compared: each series takes B's side or loses it,
-    /// the events list forgets its highlight, which would name another
-    /// event of this B, the map's view takes in the tracks there are now, as
-    /// `fit` says, and the list of what only B logs is worked out anew for
-    /// the pair, or goes.
+    /// the map's view takes in the tracks there are now, as `fit` says, and
+    /// the list of what only B logs is worked out anew for the pair, or
+    /// goes.
     fn b_changed(&mut self, fit: Fit) {
         self.sync_b();
-        self.events.reload();
         self.map.refit(fit);
         self.only_in_b = None;
     }
@@ -1200,15 +1196,15 @@ impl AftermissionApp {
     }
 
     /// Every panel but the plot starts over on a new A: playback pauses,
-    /// the map fits the tracks again, the events and the parameters forget
-    /// what they held, and an export set up before goes. Which panels show
-    /// stays, since the new A may be a log that was open beside the last.
+    /// the map fits the tracks again, the parameters forget what they held,
+    /// and an export set up before goes. The events list sees by itself
+    /// that the logs it lists are others. Which panels show stays, since
+    /// the new A may be a log that was open beside the last.
     fn start_over(&mut self) {
         // the log that played is gone
         self.playback.pause();
         self.map.reload();
         self.params.reload();
-        self.events.reload();
         // an export set up on the log before would write the wrong one
         self.csv_dialog = None;
         self.param_dialog = None;
@@ -1245,6 +1241,7 @@ impl AftermissionApp {
         tracing::info!(name = %log.name, records = log.records(), "a log opened beside A");
         self.others
             .add(a, Arc::from(log), path, self.settings.align);
+        self.events.opened(self.others.len() + 1);
     }
 
     /// Review the log compared as A, and A in its place, as the row's Swap
@@ -2255,29 +2252,33 @@ impl AftermissionApp {
         }
     }
 
-    /// The map, for `log` and those beside it, moved onto its clock. The
-    /// log asked for in the legend is returned, to compare once the panels
-    /// have drawn.
-    fn map_ui(&mut self, ui: &mut egui::Ui, log: &LoadedLog, room: Room) -> Option<PairAction> {
-        let names = self.names();
-        let a = OnMap {
-            log,
+    /// The logs open, `log` as A first, each with how far it is moved onto
+    /// A's clock, for the panels that show them all.
+    fn every_log(&self, log: &Arc<LoadedLog>) -> Vec<OpenLog> {
+        let mut names = self.names().into_iter();
+        let a = OpenLog {
+            log: Arc::clone(log),
             offset: 0.0,
             letter: Letter::A,
-            name: names.first().map_or("", String::as_str),
-            path: self.log_path.as_deref(),
+            name: names.next().unwrap_or_default(),
+            path: self.log_path.clone(),
         };
-        let others = self.others.iter().zip(names.iter().skip(1));
-        let others = others.enumerate().map(|(place, (other, name))| OnMap {
-            log: &other.log,
+        let others = self.others.iter().zip(names).enumerate();
+        let others = others.map(|(place, (other, name))| OpenLog {
+            log: Arc::clone(&other.log),
             offset: other.offset(),
             letter: Letter::of_other(place),
             name,
-            path: other.path.as_deref(),
+            path: other.path.clone(),
         });
-        let logs: Vec<OnMap<'_>> = std::iter::once(a).chain(others).collect();
+        std::iter::once(a).chain(others).collect()
+    }
+
+    /// The map of `logs`. The log asked for in the legend is returned, to
+    /// compare once the panels have drawn.
+    fn map_ui(&mut self, ui: &mut egui::Ui, logs: &[OpenLog], room: Room) -> Option<PairAction> {
         let view = OnView {
-            logs: &logs,
+            logs,
             compared: self.others.compared().map(|b| b.log.id),
             cursor: self.plot.cursor,
             axis: self.settings.time_axis,
@@ -2318,17 +2319,8 @@ impl AftermissionApp {
             self.start_ui(ui);
             return;
         };
-        let log = &log;
-        let b = self
-            .others
-            .compared()
-            .map(|b| (Arc::clone(&b.log), b.offset()));
-        let letter = self.others.letter();
-        let b = b.as_ref().map(|(log, offset)| Compared {
-            log,
-            offset: *offset,
-            letter,
-        });
+        let logs = self.every_log(&log);
+        let (log, logs) = (&log, logs.as_slice());
         let playing = self.playback.is_playing();
         // The map to the right and the events or parameters below share
         // the width and height with the plot, which takes what is left;
@@ -2342,7 +2334,7 @@ impl AftermissionApp {
             from_map = egui::Panel::right(pane_id(room, "map_panel", "map_panel_narrow"))
                 .default_size(MAP_WIDTH)
                 .max_size(pane_limit(room, ui.available_width()))
-                .show(ui, |ui| self.map_ui(ui, log, room))
+                .show(ui, |ui| self.map_ui(ui, logs, room))
                 .inner;
             // A toolbar or a time too long for the column widens its panel,
             // whose edge, to see and to drag, would reach over the map.
@@ -2361,7 +2353,7 @@ impl AftermissionApp {
                     } else {
                         ToolbarRows::One
                     };
-                    self.events_ui(ui, log, b, rows);
+                    self.events_ui(ui, logs, rows);
                 });
         }
         egui::Panel::bottom("transport")
@@ -2374,9 +2366,9 @@ impl AftermissionApp {
             self.plot.out_of_sight();
             let action = self.open_logs(log).menu_alone(ui);
             if map_alone {
-                from_map = self.map_ui(ui, log, room);
+                from_map = self.map_ui(ui, logs, room);
             } else {
-                self.events_ui(ui, log, b, ToolbarRows::Wrapped);
+                self.events_ui(ui, logs, ToolbarRows::Wrapped);
             }
             if let Some(action) = action.or(from_map) {
                 self.apply(action, ui.ctx());
@@ -2397,37 +2389,48 @@ impl AftermissionApp {
         }
     }
 
-    /// The events or the parameters of `log` and B, under their tabs.
-    fn events_ui(
-        &mut self,
-        ui: &mut egui::Ui,
-        log: &LoadedLog,
-        b: Option<Compared<'_>>,
-        rows: ToolbarRows,
-    ) {
+    /// The events of `logs`, or the parameters of A and the log compared
+    /// with it, under their tabs. Whose events are listed is chosen on the
+    /// tabs' row, where three logs or more are open: the row of the kinds
+    /// of event, where a pair has its toggle, has no room for the menu in a
+    /// window of the size the app opens at.
+    fn events_ui(&mut self, ui: &mut egui::Ui, logs: &[OpenLog], rows: ToolbarRows) {
+        let compared = self.others.compared().map(|b| b.log.id);
         let tab = &mut self.settings.bottom_tab;
         ui.horizontal(|ui| {
             ui.selectable_value(tab, BottomTab::Events, EVENTS_LABEL);
             ui.selectable_value(tab, BottomTab::Parameters, "Parameters");
+            if *tab == BottomTab::Events {
+                self.events.whose_menu(ui, logs, compared);
+            }
         });
         match *tab {
             BottomTab::Events => {
                 let cursor = self.plot.cursor;
                 let playing = self.playback.is_playing();
                 let follow = self.plot.follow_mut();
-                let seek =
-                    self.events
-                        .show(ui, log, b, &self.settings, cursor, follow, playing, rows);
-                if let Some((slot, time)) = seek {
+                let settings = &self.settings;
+                let seek = self
+                    .events
+                    .show(ui, logs, compared, settings, cursor, follow, playing, rows);
+                if let Some((id, time)) = seek {
                     // the clicked row is in view: the list does not follow
                     // its own click, which would scroll to the last of rows
                     // sharing its time
-                    self.seek_to(slot, time);
+                    self.seek_to(id, time);
                     *self.plot.follow_mut() = false;
                 }
             }
             BottomTab::Parameters => {
-                if let Some(time) = self.params.show(ui, log, b, &self.settings, rows) {
+                let Some(a) = logs.first() else {
+                    return;
+                };
+                let b = logs.iter().find(|open| compared == Some(open.log.id));
+                let b = b.map(|b| Compared {
+                    log: &b.log,
+                    letter: b.letter,
+                });
+                if let Some(time) = self.params.show(ui, &a.log, b, &self.settings, rows) {
                     self.plot.seek(time);
                 }
             }
@@ -5405,8 +5408,6 @@ mod tests {
         });
     }
 
-    /// The row's alignment box, showing `shown`: a combo box carries its
-    /// text as its value, not its label.
     /// The row's offset field, the one spin button on screen; being
     /// edited, a text box, the one with text in it.
     fn offset_field<'h>(harness: &'h Harness<'_>) -> egui_kittest::Node<'h> {
@@ -5424,11 +5425,14 @@ mod tests {
             .expect("the row's offset field")
     }
 
-    fn align_box<'h>(harness: &'h Harness<'_>, shown: &str) -> egui_kittest::Node<'h> {
+    /// The box of a menu that shows what is chosen in it, `shown`: how the
+    /// logs line up, or whose events are listed. A combo box carries that
+    /// as its value, not its label.
+    fn menu_box<'h, S>(harness: &'h Harness<'_, S>, shown: &str) -> egui_kittest::Node<'h> {
         harness
             .get_all_by_role(egui::accesskit::Role::ComboBox)
             .find(|node| node.accesskit_node().value().as_deref() == Some(shown))
-            .unwrap_or_else(|| panic!("no alignment box showing {shown:?}"))
+            .unwrap_or_else(|| panic!("no menu showing {shown:?}"))
     }
 
     #[test]
@@ -5456,11 +5460,11 @@ mod tests {
         assert_eq!(lineup.took, Way::Arming);
         assert!((offset(&app) + 7.97).abs() < 1e-9, "{}", offset(&app));
         with_ui(&mut app, |harness| {
-            align_box(harness, "At arming");
+            menu_box(harness, "At arming");
             harness.get_by_label("A 0:02.03 with B 0:10.00");
             harness.get_by_label("No arming in B; its start stands in");
             // with one log beside A, no word of groups
-            align_box(harness, "At arming").hover();
+            menu_box(harness, "At arming").hover();
             harness.run();
             let hint = format!("How B lines up with A on the time axis\n{AUTOMATIC_PAIR_HINT}");
             harness.get_by_role_and_label(egui::accesskit::Role::Label, &hint);
@@ -5476,7 +5480,7 @@ mod tests {
         app.apply(PairAction::ByHand(-7.9), &ctx);
         assert_eq!(app.plot().readout[0].b, Some((10.0, 5.0)));
         with_ui(&mut app, |harness| {
-            align_box(harness, "By hand");
+            menu_box(harness, "By hand");
             assert!(harness.query_by_label("A 0:02.03 with B 0:10.00").is_none());
         });
         // typed into the row's field, the same; a value that is no number
@@ -5501,7 +5505,7 @@ mod tests {
         // at the start, picked in the box: A's 1 s with B's 10 s, kept in
         // the settings
         with_ui(&mut app, |harness| {
-            align_box(harness, "At arming").click();
+            menu_box(harness, "At arming").click();
             harness.run();
             harness.get_by_label("At the start").click();
             harness.run();
@@ -5779,7 +5783,10 @@ mod tests {
         app.apply(PairAction::Pick(2), &Context::default());
         with_ui(&mut app, |harness| {
             harness.get_by_label("Make A");
-            harness.get_by_label("D's events");
+            menu_box(harness, "Every log's events").click();
+            harness.run();
+            harness.get_by_label("A's and D's events").click();
+            harness.run();
             assert!(harness.query_all_by_label("ATT.Roll (deg) (D)").count() > 0);
             harness.get_by_label("D d.bin \u{23f7}").click();
             harness.run();
@@ -5796,15 +5803,269 @@ mod tests {
             harness.run();
             assert!(harness.query_by_label("A          flight.bin").is_none());
             harness.get_by_label("C c.bin \u{23f7}");
-            harness.get_by_label("C's events");
+            menu_box(harness, "A's and C's events");
             harness.get_by_label("C starts 58 s after A ends; nothing overlaps");
-            // the table's column
+            // the table's column, and whose events are listed is not asked
+            // over the parameters
             harness.get_by_label("Parameters").click();
             harness.run();
             harness.get_by_label("C");
+            let boxes = harness.get_all_by_role(egui::accesskit::Role::ComboBox);
+            assert!(boxes.into_iter().all(|node| {
+                let shown = node.accesskit_node().value().unwrap_or_default();
+                !shown.contains("events")
+            }));
         });
         assert_eq!(places(&app), ["b.bin", "[c.bin]", "d.bin"]);
         assert_eq!(app.title(), "flight.bin vs c.bin and 2 more - Aftermission");
+    }
+
+    #[test]
+    fn a_third_log_lists_every_log_s_events_and_one_that_closes_takes_its_own() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let logs = [("b.bin", testlog::bytes()), ("c.bin", testlog::bytes())];
+        let mut app = beside(dir.path(), &logs[..1]);
+        // how many logs' arming is listed, whose toggle or menu is `named`;
+        // 10 more where that is a toggle that is off
+        let armed = |app: &mut AftermissionApp, named: &str| {
+            app.events.set_filter("Armed");
+            let mut found = 0;
+            with_ui(app, |harness| {
+                if named.starts_with("Every") {
+                    menu_box(harness, named);
+                } else {
+                    // the toggle alone: the menu is for three logs or more
+                    let mut boxes = harness.query_all_by_role(egui::accesskit::Role::ComboBox);
+                    assert!(boxes.all(|node| {
+                        let shown = node.accesskit_node().value().unwrap_or_default();
+                        !shown.contains("events")
+                    }));
+                    let on = harness.get_by_label(named).accesskit_node().toggled();
+                    let on = on == Some(egui::accesskit::Toggled::True);
+                    found = if on { 0 } else { 10 };
+                }
+                found += harness.query_all_by_label_contains("Armed").count();
+            });
+            found
+        };
+        assert_eq!(armed(&mut app, "B's events"), 11, "off, and A's alone");
+        std::fs::write(dir.path().join("c.bin"), &logs[1].1).unwrap();
+        compare(&mut app, &dir.path().join("c.bin"));
+        assert_eq!(armed(&mut app, "Every log's events"), 3);
+        // C closes: B's events stay, and the toggle is on
+        app.close_compared(&ctx);
+        assert_eq!(armed(&mut app, "B's events"), 2);
+        // a new A and one beside it start afresh
+        reopen(&mut app, &dir.path().join("flight.bin"));
+        compare(&mut app, &dir.path().join("b.bin"));
+        assert_eq!(armed(&mut app, "B's events"), 11);
+
+        // turned on by hand, it holds for a third log and for a new A
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("B's events").click();
+            harness.run();
+        });
+        compare(&mut app, &dir.path().join("c.bin"));
+        assert_eq!(armed(&mut app, "Every log's events"), 3);
+        reopen(&mut app, &dir.path().join("flight.bin"));
+        compare(&mut app, &dir.path().join("b.bin"));
+        assert_eq!(armed(&mut app, "B's events"), 2);
+    }
+
+    /// The rows of the events list drawn, by their text and their tops,
+    /// without the tip on the one hovered.
+    fn event_rows(harness: &Harness<'_, AftermissionApp>) -> Vec<(String, i32)> {
+        harness
+            .query_all_by_label_contains("0:")
+            .filter_map(|node| {
+                let label = node.accesskit_node().label()?;
+                let is_row = label.contains("  ");
+                is_row.then(|| (label, node.rect().top().round() as i32))
+            })
+            .collect()
+    }
+
+    /// Scroll the events list to its top by the wheel. The rows then drawn
+    /// are returned, which are others than before.
+    fn scroll_events_up(harness: &mut Harness<'_, AftermissionApp>) -> Vec<(String, i32)> {
+        let before = event_rows(harness);
+        let list = panel_rect(harness, "bottom_panel");
+        harness.hover_at(list.center());
+        harness.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            source: egui::MouseWheelSource::Wheel,
+            delta: egui::vec2(0.0, 2000.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.run_steps(20);
+        let scrolled = event_rows(harness);
+        assert_ne!(scrolled, before);
+        scrolled
+    }
+
+    #[test]
+    fn another_log_compared_leaves_a_list_of_every_log_s_events_in_its_place() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = beside(
+            dir.path(),
+            &[("b.bin", testlog::bytes()), ("c.bin", testlog::bytes())],
+        );
+        app.plot.seek(3.0);
+        let mut harness = in_browser(app);
+        window(&mut harness, 1280.0, 800.0);
+        harness.run_steps(10);
+        let scrolled = scroll_events_up(&mut harness);
+        // in sight and out of it
+        press(&mut harness, "B b.bin");
+        harness.run_steps(10);
+        assert_eq!(places(harness.state()), ["[b.bin]", "c.bin"]);
+        assert_eq!(event_rows(&harness), scrolled);
+        press(&mut harness, "Parameters");
+        press(&mut harness, "C c.bin");
+        press(&mut harness, "Events");
+        harness.run_steps(10);
+        assert_eq!(places(harness.state()), ["b.bin", "[c.bin]"]);
+        assert_eq!(event_rows(&harness), scrolled);
+    }
+
+    #[test]
+    fn a_log_that_opens_or_closes_leaves_a_list_of_a_s_events_in_its_place() {
+        use dflog::access::Value;
+        use dflog::write::LogWriter;
+
+        // A has more messages than the list shows, one a second
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = LogWriter::new();
+        w.define(1, "MSG", "QZ", &["TimeUS", "Message"]).unwrap();
+        for second in 1..=30u64 {
+            let note = Value::Str(format!("note {second}"));
+            w.record("MSG", &[Value::U64(second * 1_000_000), note])
+                .unwrap();
+        }
+        let [a, b] = ["a.bin", "b.bin"].map(|name| dir.path().join(name));
+        std::fs::write(&a, w.into_bytes()).unwrap();
+        std::fs::write(&b, crate::model::testlog::bytes()).unwrap();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        reopen(&mut app, &a);
+        app.plot.seek(20.5);
+        let mut harness = in_browser(app);
+        window(&mut harness, 1280.0, 800.0);
+        harness.run_steps(10);
+        let scrolled = scroll_events_up(&mut harness);
+        for out_of_sight in [false, true] {
+            for opens in [true, false] {
+                if out_of_sight {
+                    press(&mut harness, "Parameters");
+                }
+                if opens {
+                    compare(harness.state_mut(), &b);
+                } else {
+                    harness.state_mut().close_compared(&Context::default());
+                }
+                harness.run_steps(4);
+                if out_of_sight {
+                    press(&mut harness, "Events");
+                }
+                harness.run_steps(10);
+                assert_eq!(harness.state().others.len(), usize::from(opens));
+                assert_eq!(
+                    event_rows(&harness),
+                    scrolled,
+                    "out of sight {out_of_sight}, opens {opens}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn whose_events_are_listed_can_be_chosen_in_any_window() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = beside(
+            dir.path(),
+            &[("b.bin", testlog::bytes()), ("c.bin", testlog::bytes())],
+        );
+        let mut harness = in_browser(app);
+        let menu =
+            |harness: &Harness<'_, AftermissionApp>| menu_box(harness, "Every log's events").rect();
+        // the size the app opens at: whole, beside the map
+        window(&mut harness, 1280.0, 800.0);
+        let whole = menu(&harness);
+        let map = panel_rect(&harness, "map_panel");
+        assert!(whole.right() <= map.left(), "{whole:?} {map:?}");
+        // a phone's, upright
+        window(&mut harness, 375.0, 640.0);
+        let phone = menu(&harness);
+        assert!(phone.right() <= 375.0 + KITTEST_MARGIN, "{phone:?}");
+        assert!((phone.width() - whole.width()).abs() < 0.5, "{phone:?}");
+        // the narrowest the plot gets beside a pane: its words cut short
+        window(&mut harness, 560.0, 800.0);
+        press(&mut harness, "Map");
+        let map = panel_rect(&harness, "map_panel_narrow");
+        let edge = egui::pos2(map.left(), map.center().y);
+        drag(&mut harness, edge, egui::vec2(-300.0, 0.0));
+        let map = panel_rect(&harness, "map_panel_narrow");
+        assert!(map.left() < PLOT_WIDTH + 20.0, "{map:?}");
+        let cut = menu(&harness);
+        assert!(cut.right() <= map.left(), "{cut:?} {map:?}");
+        assert!(cut.width() < whole.width(), "{cut:?}");
+        // and it opens there
+        menu_box(&harness, "Every log's events").click();
+        harness.run();
+        press(&mut harness, "A's events");
+        menu_box(&harness, "A's events");
+    }
+
+    #[test]
+    fn any_log_s_event_is_sought_and_reached_and_compares_nothing() {
+        // A is 1 s to 100 s; B, C and D arm at 40.5, 50.5 and 60.5 s on
+        // A's clock
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = long_flight(dir.path());
+        for (name, armed) in [("b.bin", 40.5), ("c.bin", 50.5), ("d.bin", 60.5)] {
+            let path = dir.path().join(name);
+            let bytes = crate::model::testlog::timed_bytes(&[5.0, 15.0], Some(5.0), None);
+            std::fs::write(&path, bytes).unwrap();
+            compare(&mut app, &path);
+            app.apply(PairAction::ByHand(armed - 5.0), &ctx);
+        }
+        app.pick(1, &ctx);
+        let mut harness = player(app);
+        harness.run_steps(8);
+        harness.get_by_label_contains("D Armed").click();
+        harness.run_steps(4);
+        assert!((playhead(&harness) - 60.5).abs() < 1e-9);
+        assert_eq!(places(harness.state()), ["b.bin", "[c.bin]", "d.bin"]);
+
+        // playing reaches B's, then C's, and highlights each
+        let lit = |harness: &Harness<'_, AftermissionApp>, row: &str| {
+            let row = harness.get_by_label_contains(row);
+            row.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+        };
+        harness.state_mut().settings.speed = Speed::from(5);
+        harness.state_mut().plot.seek(40.0);
+        harness.run_steps(4);
+        assert!(!lit(&harness, "B Armed"));
+        harness.key_press(egui::Key::Space);
+        for (row, before) in [("B Armed", 50.5), ("C Armed", 60.5)] {
+            for _ in 0..100 {
+                if lit(&harness, row) {
+                    break;
+                }
+                harness.step();
+            }
+            assert!(lit(&harness, row), "{row}");
+            assert!(playhead(&harness) < before);
+        }
     }
 
     #[test]
@@ -5824,10 +6085,14 @@ mod tests {
             // starts open there; its rows say what the menu's do
             harness.get_by_label("2 tracks");
             harness.get_by_label("C c.bin no track");
-            harness.get_by_label("C's events");
-            harness.get_by_label("B b.bin").click();
+            menu_box(harness, "Every log's events").click();
             harness.run();
-            harness.get_by_label("B's events");
+            harness.get_by_label("A's and C's events").click();
+            harness.run();
+            harness.get_by_label("B b.bin").click();
+            // the list, which has other rows now, scrolls to its place
+            harness.run_steps(10);
+            menu_box(harness, "A's and B's events");
             harness.get_by_label("B b.bin \u{23f7}");
         });
         assert_eq!(places(&app), ["[b.bin]", "c.bin"]);
@@ -5839,10 +6104,14 @@ mod tests {
         window(&mut harness, 375.0, 640.0);
         press(&mut harness, "Map");
         press(&mut harness, "Open the legend");
-        press(&mut harness, "C c.bin no track");
-        assert_eq!(places(harness.state()), ["b.bin", "[c.bin]"]);
-        press(&mut harness, "B b.bin");
-        assert_eq!(places(harness.state()), ["[b.bin]", "c.bin"]);
+        for (row, compared) in [
+            ("C c.bin no track", ["b.bin", "[c.bin]"]),
+            ("B b.bin", ["[b.bin]", "c.bin"]),
+        ] {
+            harness.get_by_label(row).click();
+            harness.run_steps(10);
+            assert_eq!(places(harness.state()), compared);
+        }
         let mut app = harness.into_state();
 
         // a seek by a log that is not the one compared goes by its own clock
@@ -5889,12 +6158,10 @@ mod tests {
         app.plot.seek(2.1);
         with_ui(&mut app, |_| {});
         assert!(!app.map.fits());
-        assert!(app.events.highlights());
 
         // B logs no VIBE: the series stays, empty, and says so
         app.pick(0, &ctx);
         assert!(!app.map.fits(), "the map's view stays");
-        assert!(!app.events.highlights(), "it may name an event of C's");
         assert_eq!(filled(&app), [false]);
         assert_eq!(app.unplotted(), "Plot a series first", "B has no line");
         with_ui(&mut app, |harness| {
@@ -6021,13 +6288,13 @@ mod tests {
         // the box says how the log compared went, and marks what was asked
         app.pick(0, &Context::default());
         with_ui(&mut app, |harness| {
-            align_box(harness, "By UTC").hover();
+            menu_box(harness, "By UTC").hover();
             harness.run();
             // the box goes by its hover text too, so the text itself is asked
             let hint =
                 format!("How the logs beside A line up with it on the time axis\n{AUTOMATIC_HINT}");
             harness.get_by_role_and_label(egui::accesskit::Role::Label, &hint);
-            align_box(harness, "By UTC").click();
+            menu_box(harness, "By UTC").click();
             harness.run();
             let choice = harness.get_by_label("Automatic");
             assert_eq!(
@@ -6039,7 +6306,7 @@ mod tests {
         // the arming of C, 50 s after its boot, is 20 s after D's
         app.pick(2, &Context::default());
         with_ui(&mut app, |harness| {
-            align_box(harness, "By group");
+            menu_box(harness, "By group");
             harness.get_by_label("A 0:50.00 with D 0:20.00");
         });
 
@@ -6213,7 +6480,7 @@ mod tests {
     fn marked(app: &mut AftermissionApp) -> Vec<&'static str> {
         let mut marked = Vec::new();
         with_ui(app, |harness| {
-            align_box(harness, "By hand").click();
+            menu_box(harness, "By hand").click();
             harness.run();
             let on = |align: &Align| {
                 harness
@@ -9855,6 +10122,11 @@ mod tests {
         // the side panel dragged a third narrower, for the plot's sake
         let wide = panel_rect(&harness, "side_panel").width();
         drag_side_panel(&mut harness, -wide / 3.0);
+        // and the events dragged taller: with every vehicle's in the list,
+        // the failsafe is ten rows up from the moment's
+        let events = panel_rect(&harness, "bottom_panel");
+        let edge = egui::pos2(events.center().x, events.top());
+        drag(&mut harness, edge, egui::vec2(0.0, events.height() - 300.0));
         harness.state_mut().plot.seek(moment);
         harness.run();
         harness.get_by_label("6 tracks");
