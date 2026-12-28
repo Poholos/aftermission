@@ -11,7 +11,8 @@ use std::hash::Hash;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use egui::{Align2, Color32, Id, Pos2, Rect, Shape, Stroke, pos2};
+use egui::text::{LayoutJob, TextWrapping};
+use egui::{Color32, Id, Pos2, Rect, Shape, Stroke, pos2};
 use egui_plot::{
     AxisHints, Corner, GridMark, HPlacement, ItemId, Legend, Line, Plot, PlotBounds, PlotGeometry,
     PlotItem, PlotItemBase, PlotMemory, PlotPoint, PlotPoints, PlotTransform, Span,
@@ -2482,35 +2483,77 @@ fn beside_chip(left: f32, names: Rect) -> (Pos2, Rect) {
     (pos2(inside, y), after)
 }
 
+/// The place of a mode's name in a lane.
+#[derive(Debug)]
+struct LabelSpot<'a> {
+    mode: &'a ModeChange,
+    /// The name's top left corner.
+    at: Pos2,
+    /// The width up to the next change, or any width for the last mode,
+    /// which has nothing after it.
+    room: f32,
+}
+
+/// `name` in one line, shortened with an ellipsis where it is wider than
+/// `room`, or nothing where fewer than three of its letters would be left.
+fn fitted_name(
+    painter: &egui::Painter,
+    name: &str,
+    font: egui::FontId,
+    color: Color32,
+    room: f32,
+) -> Option<Arc<egui::Galley>> {
+    /// How far a whole name may reach past its band: the next name starts
+    /// two points after the change.
+    const PAST: f32 = 1.0;
+    /// How much wider than its limit the layout lets a line be.
+    const LAYOUT_SLACK: f32 = 0.5;
+    const LEAST_LETTERS: usize = 3;
+    let whole = painter.layout_no_wrap(name.to_owned(), font.clone(), color);
+    if whole.size().x <= room + PAST {
+        return Some(whole);
+    }
+    let mut job = LayoutJob::simple_singleline(name.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width((room - LAYOUT_SLACK).max(0.0));
+    let galley = painter.layout_job(job);
+    // the ellipsis is one of the glyphs
+    let glyphs: usize = galley.rows.iter().map(|row| row.glyphs.len()).sum();
+    (!galley.elided || glyphs > LEAST_LETTERS).then_some(galley)
+}
+
 /// Where each visible band's mode name goes in `names`, the lane of `lane`
 /// above the plot's frame: over the band's start, or at the lane's left
 /// edge for a band that starts off it.
-fn label_spots<'a>(
-    lane: Lane<'a>,
-    transform: &PlotTransform,
-    names: Rect,
-) -> Vec<(Pos2, &'a ModeChange)> {
+fn label_spots<'a>(lane: Lane<'a>, transform: &PlotTransform, names: Rect) -> Vec<LabelSpot<'a>> {
     let Lane { log, offset, .. } = lane;
     let view = transform.bounds().range_x();
     let back = view.start() - offset..=view.end() - offset;
     visible_bands(log, &back)
         .into_iter()
-        .map(|(mode, _)| {
+        .map(|(mode, end)| {
             let x = transform
                 .position_from_point_x(mode.time + offset)
                 .max(names.left() + 2.0);
-            (pos2(x + 2.0, names.top() + 2.0), mode)
+            let at = pos2(x + 2.0, names.top() + 2.0);
+            let last = log.modes.last().is_some_and(|m| std::ptr::eq(m, mode));
+            let room = if last {
+                f32::INFINITY
+            } else {
+                transform.position_from_point_x(end + offset) - at.x
+            };
+            LabelSpot { mode, at, room }
         })
         .collect()
 }
 
 /// Each visible band's mode name in `names`, the lane of `lane`, clipped
-/// to it; with a short line at each change in view for a log other than A,
-/// in place of bands.
+/// to it, and shortened or left out where it would run into the next; with
+/// a short line at each change in view for a log other than A, in place of
+/// bands.
 fn mode_labels(ui: &egui::Ui, lane: Lane<'_>, transform: &PlotTransform, names: Rect) {
     let painter = ui.painter().with_clip_rect(names);
     let font = egui::TextStyle::Small.resolve(ui.style());
-    for (at, mode) in label_spots(lane, transform, names) {
+    for LabelSpot { mode, at, room } in label_spots(lane, transform, names) {
         let color = mode_text_color(mode.number, ui.visuals().dark_mode);
         if lane.letter != Letter::A {
             let x = transform.position_from_point_x(mode.time + lane.offset);
@@ -2519,7 +2562,9 @@ fn mode_labels(ui: &egui::Ui, lane: Lane<'_>, transform: &PlotTransform, names: 
                 Stroke::new(1.5, color),
             );
         }
-        painter.text(at, Align2::LEFT_TOP, &mode.name, font.clone(), color);
+        if let Some(name) = fitted_name(&painter, &mode.name, font.clone(), color, room) {
+            painter.galley(at, name, color);
+        }
     }
 }
 
@@ -3402,13 +3447,13 @@ mod tests {
             letter,
         };
         let spots = label_spots(lane_of(&log, 0.0, Letter::A), &view, strip);
-        let names: Vec<&str> = spots.iter().map(|(_, m)| m.name.as_str()).collect();
+        let names: Vec<&str> = spots.iter().map(|s| s.mode.name.as_str()).collect();
         // Stabilize began before the view, so it is named at its left edge
         assert_eq!(names, ["Stabilize", "Loiter"]);
-        assert!(spots.iter().all(|(at, _)| at.y < frame.top()));
-        assert!((spots[0].0.x - (frame.left() + 4.0)).abs() < 1e-3);
+        assert!(spots.iter().all(|s| s.at.y < frame.top()));
+        assert!((spots[0].at.x - (frame.left() + 4.0)).abs() < 1e-3);
         let loiter = view.position_from_point_x(2.25) + 2.0;
-        assert!((spots[1].0.x - loiter).abs() < 1e-3);
+        assert!((spots[1].at.x - loiter).abs() < 1e-3);
 
         // B's names at their moved places, in a second lane, only with B
         // open and the bands on: the same log 0.05 s later
@@ -3418,7 +3463,7 @@ mod tests {
         ));
         let spots = label_spots(lane_of(&b_log, 0.05, Letter::B), &view, strip);
         let moved = view.position_from_point_x(2.3) + 2.0;
-        assert!((spots[1].0.x - moved).abs() < 1e-3);
+        assert!((spots[1].at.x - moved).abs() < 1e-3);
         let b = [OpenLog::at(1, Arc::clone(&b_log), 0.05)];
         let two_lanes = |settings: &Settings| {
             let harness = roll_plot_beside(&log, &b, settings, 500.0);
@@ -3433,6 +3478,97 @@ mod tests {
         let b = [OpenLog::at(1, no_modes(), 0.0)];
         let harness = roll_plot_beside(&log, &b, &with, 500.0);
         assert!((transform(&harness).frame().top() - frame.top()).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_mode_without_room_for_its_name_goes_unnamed() {
+        let mut log = test_log();
+        let end = *log.timeline.last().unwrap();
+        let mode = |time, number, name: &str| ModeChange {
+            time,
+            number,
+            name: name.into(),
+        };
+        log.modes = vec![
+            mode(1.5, 0, "Stabilize"),
+            mode(2.1, 5, "Loiter"),
+            mode(2.105, 3, "Auto"),
+            mode(end - 0.001, 6, "RTL"),
+        ];
+        // the names drawn over the plot, from the left
+        let named = |harness: &egui_kittest::Harness<'_, (PlotPanel, bool)>| -> Vec<String> {
+            let frame = *transform(harness).frame();
+            let mut names: Vec<(f32, String)> = Vec::new();
+            for clipped in &harness.output().shapes {
+                if let Shape::Text(text) = &clipped.shape
+                    && log.modes.iter().any(|m| m.name == text.galley.text())
+                    && text.pos.y < frame.top()
+                {
+                    names.push((text.pos.x, text.galley.text().to_owned()));
+                }
+            }
+            names.sort_by(|a, b| a.0.total_cmp(&b.0));
+            names.into_iter().map(|(_, name)| name).collect()
+        };
+        let settings = Settings::default();
+        let mut harness = roll_plot(&log, &settings);
+        // Loiter is a few points wide; RTL is too, but nothing follows it
+        assert_eq!(named(&harness), ["Stabilize", "Auto", "RTL"]);
+
+        // closer in, Loiter has room, and what is left of Stabilize has none
+        PlotPanel::zoom_to(&harness.ctx, 2.0995..=2.12);
+        harness.run();
+        assert_eq!(named(&harness), ["Loiter", "Auto"]);
+    }
+
+    #[test]
+    fn a_name_that_nearly_fits_stays_whole_or_is_shortened() {
+        let settings = Settings::default();
+        let whole = "Stabilize";
+        // the first name as laid out, with the next change `room` points
+        // after its start
+        let first = |room: f32| -> Option<Arc<egui::Galley>> {
+            let mut log = test_log();
+            let view = transform(&roll_plot(&log, &settings));
+            let left = view.frame().left() + 20.0;
+            let time = |x: f32| view.value_from_position(pos2(x, 0.0)).x;
+            log.modes = [(left, whole), (left + 2.0 + room, "Loiter")]
+                .map(|(x, name)| ModeChange {
+                    time: time(x),
+                    number: 0,
+                    name: name.into(),
+                })
+                .into();
+            let harness = roll_plot(&log, &settings);
+            let shapes = &harness.output().shapes;
+            shapes.iter().find_map(|clipped| match &clipped.shape {
+                Shape::Text(text) if text.galley.text() == whole => Some(Arc::clone(&text.galley)),
+                _ => None,
+            })
+        };
+        let shown = |galley: &egui::Galley| -> String {
+            let glyphs = &galley.rows[0].glyphs;
+            glyphs.iter().map(|glyph| glyph.chr).collect()
+        };
+        let full = first(200.0).unwrap();
+        assert_eq!(shown(&full), whole);
+        let width = full.size().x;
+        // it may reach a point into the gap before the next name
+        assert_eq!(shown(&first(width - 0.9).unwrap()), whole);
+        for step in 0..30 {
+            let over = 1.5 + step as f32 * 0.25;
+            let galley = first(width - over).unwrap();
+            let shown = shown(&galley);
+            let letters = shown.strip_suffix('…').expect("it is shortened");
+            assert!(whole.starts_with(letters), "{shown}");
+            assert!(letters.len() >= 3, "{shown}");
+            // within its band, by its last letter, since the galley's width
+            // is cut to its limit
+            let end = galley.rows[0].glyphs.last().unwrap().max_x();
+            assert!(end <= width - over, "{shown} ends at {end}");
+        }
+        // two letters and the ellipsis would have room
+        assert_eq!(first(width * 0.6), None);
     }
 
     #[test]

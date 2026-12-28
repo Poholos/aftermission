@@ -147,7 +147,8 @@ The tool is early. What works today:
   says how, so `TimeUS` plots in seconds.
 - **Flight modes** from the `MODE` records show as colored bands behind
   the plot, named per vehicle (Copter, Plane, Rover, Sub, AntennaTracker
-  and Blimp mode tables), the vehicle read from the firmware banner.
+  and Blimp mode tables), the vehicle read from the firmware banner. A
+  name too long for its band is shortened or left out; zoom in to see it.
 - **The map** draws the vehicle's track from the EKF's `POS` records, or
   from `GPS` when a log has none, over OpenStreetMap tiles, with the
   plot's cursor marked on it by an arrow along the vehicle's heading: the
