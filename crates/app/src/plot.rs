@@ -17,10 +17,13 @@ use egui_plot::{
     PlotItem, PlotItemBase, PlotMemory, PlotPoint, PlotPoints, PlotTransform, Span,
 };
 
+use crate::legend;
 use crate::letter::Letter;
 use crate::model::{
-    LoadedLog, ModeChange, Series, SeriesKey, extent, key_in, nearest_in_reach, nearest_index,
+    LoadedLog, LogId, ModeChange, Series, SeriesKey, extent, key_in, nearest_in_reach,
+    nearest_index,
 };
+use crate::others::OpenLog;
 use crate::pointer::clicked_at;
 use crate::settings::Settings;
 use crate::style::line_color;
@@ -934,15 +937,17 @@ impl PlotPanel {
             .sum()
     }
 
-    /// The series chips, the lane of flight mode names, the plot and the
-    /// cursor readout. The readout takes a panel at the bottom sized to its
-    /// lines, and the plot the rest. While `playing`, the pointer leaves
-    /// the cursor alone and a zoomed view pages to keep the playhead on
-    /// screen.
+    /// The series chips, the lanes of flight mode names, the plot and the
+    /// cursor readout, for `log` as A, with the logs `beside` it, whose
+    /// modes have lanes too. The readout takes a panel at the bottom sized
+    /// to its lines, and the plot the rest. While `playing`, the pointer
+    /// leaves the cursor alone and a zoomed view pages to keep the playhead
+    /// on screen.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         log: &LoadedLog,
+        beside: &[OpenLog],
         settings: &Settings,
         playing: bool,
         hints: Hints<'_>,
@@ -980,12 +985,13 @@ impl PlotPanel {
         // nor over the values: neither the mode names nor the legend shrink
         // with the plot
         clip_to_room(ui);
-        // a second line for B's mode names while B is open, and has some
-        let lanes = if self.b_modes().is_some() { 2 } else { 1 };
-        let strip = settings.show_modes.then(|| mode_strip(ui, lanes));
+        let compared = self.b.as_ref().map(|b| b.log.id);
+        let modes = settings
+            .show_modes
+            .then(|| ModeLanes::take(ui, log, beside, compared));
         // with no room it is laid out all the same, for the state it keeps
         let height = ui.available_height().max(MIN_SIZE.y);
-        self.plot(ui, log, settings, height, playing, strip);
+        self.plot(ui, log, settings, height, playing, modes);
     }
 
     /// One chip per series: its color, name, axis and a way off the plot.
@@ -1045,17 +1051,19 @@ impl PlotPanel {
         settings: &Settings,
         height: f32,
         playing: bool,
-        strip: Option<Rect>,
+        modes: Option<ModeLanes<'_>>,
     ) {
         let reset = self.ready_memory(ui.ctx());
         self.fit_b_extents();
         let map = AxisMap::new(&self.selected);
         let beyond_a = self.beyond_a();
+        // with no line to fit, the view would be a moment at zero
+        let flight = log.time_range().filter(|_| !self.shows_a_line());
         // the grid stays behind the lines: in the text's color, its
         // default, it would stand out as much as they do
         let mut plot = new_plot(log, settings, map, height, playing, reset)
             .grid_color(ui.visuals().weak_text_color());
-        if let Some(stretch) = &beyond_a {
+        if let Some(stretch) = beyond_a.as_ref().or(flight.as_ref()) {
             // the whole of it, though no line may reach its ends, or any
             // of it where only a log not compared has data
             plot = plot.include_x(*stretch.start()).include_x(*stretch.end());
@@ -1148,8 +1156,8 @@ impl PlotPanel {
             }
         });
 
-        if let Some(strip) = strip {
-            self.mode_lanes(ui, log, &response.transform, strip);
+        if let Some(modes) = modes {
+            modes.draw(ui, &response.transform);
         }
         let found = response.inner;
         self.misses += found.misses;
@@ -1236,6 +1244,14 @@ impl PlotPanel {
         memory.store(ctx, id);
     }
 
+    /// Whether any line has samples to draw and is not hidden through the
+    /// legend.
+    fn shows_a_line(&self) -> bool {
+        let of_b = |b: &PlotB| full_range_b(&self.selected, &self.hidden, b.offset);
+        full_range(&self.selected, &self.hidden).is_some()
+            || self.b.as_ref().and_then(of_b).is_some()
+    }
+
     /// The stretch of the timeline the whole view shows in place of A's
     /// lines: the one the playhead is in while it is outside A's own time.
     fn beyond_a(&self) -> Option<RangeInclusive<f64>> {
@@ -1267,25 +1283,6 @@ impl PlotPanel {
     /// What B is called; with none open, nothing asks.
     fn b_letter(&self) -> Letter {
         self.b.as_ref().map_or(Letter::B, |b| b.letter)
-    }
-
-    /// B, while it is open and logs mode changes to name.
-    fn b_modes(&self) -> Option<&PlotB> {
-        self.b.as_ref().filter(|b| !b.log.modes.is_empty())
-    }
-
-    /// The mode names in their own lane above the plot, where neither the
-    /// legend nor the data covers them, painted rather than plot items, so
-    /// they do not enter the bounds the plot fits its data in; B's in a
-    /// lane under A's, the two sharing `strip`.
-    fn mode_lanes(&self, ui: &egui::Ui, log: &LoadedLog, transform: &PlotTransform, strip: Rect) {
-        let Some(b) = self.b_modes() else {
-            mode_labels(ui, log, 0.0, transform, strip, false);
-            return;
-        };
-        let (lane, lane_b) = strip.split_top_bottom_at_fraction(0.5);
-        mode_labels(ui, log, 0.0, transform, lane, false);
-        mode_labels(ui, &b.log, b.offset, transform, lane_b, true);
     }
 
     /// Take the lines hidden through the legend from the plot's memory, to
@@ -2383,25 +2380,117 @@ impl PlotItem for TimeMark {
     }
 }
 
-/// The lanes above the plot that the flight modes' names go in, `lanes`
-/// lines of small text high, taken from the top of `ui`'s room.
-fn mode_strip(ui: &mut egui::Ui, lanes: u8) -> Rect {
-    let height = egui::TextStyle::Small.resolve(ui.style()).size + 4.0;
-    ui.allocate_space(egui::vec2(ui.available_width(), height * f32::from(lanes)))
-        .1
+/// The most of the height left for the plot and the lanes over it that a
+/// lane for every log may take.
+const LANES_MOST: f32 = 0.25;
+
+/// A log whose mode names have a lane.
+#[derive(Debug, Clone, Copy)]
+struct Lane<'a> {
+    log: &'a LoadedLog,
+    /// Seconds added to its times to put them on the plot's clock, A's.
+    offset: f64,
+    letter: Letter,
 }
 
-/// Where each visible band's mode name goes in `strip`, a lane above the
-/// plot's frame: over the band's start, or at the frame's left edge for a
-/// band that starts off it. The log's times are moved onto the plot's
-/// clock by `offset`, B's by its own, A's by none.
-fn label_spots<'a>(
-    log: &'a LoadedLog,
-    offset: f64,
-    transform: &PlotTransform,
+/// The lanes of mode names above the plot, where neither the legend nor
+/// the data covers them. They are painted, not plot items, so they do not
+/// enter the bounds the plot fits its data in.
+#[derive(Debug)]
+struct ModeLanes<'a> {
+    /// From the top, in the order of their letters.
+    lanes: Vec<Lane<'a>>,
+    /// Whether each starts with its log's letter in its color.
+    lettered: bool,
+    /// Where they go, all of the same height.
     strip: Rect,
+}
+
+impl<'a> ModeLanes<'a> {
+    /// Take the lanes from the top of `ui`'s room. With one log `beside` A,
+    /// `log`, or none, A has a lane, and the other one under it where it
+    /// has mode changes. With more, every log that has some gets a lane
+    /// with its letter, or, where so many would leave the plot too little,
+    /// only A and the log `compared` with it.
+    fn take(
+        ui: &mut egui::Ui,
+        log: &'a LoadedLog,
+        beside: &'a [OpenLog],
+        compared: Option<LogId>,
+    ) -> Self {
+        let height = egui::TextStyle::Small.resolve(ui.style()).size + 4.0;
+        let a = Lane {
+            log,
+            offset: 0.0,
+            letter: Letter::A,
+        };
+        let others = beside.iter().map(|open| Lane {
+            log: &open.log,
+            offset: open.offset,
+            letter: open.letter,
+        });
+        let lettered = beside.len() > 1;
+        // A's stays without mode changes, as with no other log open, but
+        // not among lanes with letters
+        let mut lanes: Vec<Lane<'a>> = std::iter::once(a)
+            .chain(others)
+            .filter(|lane| !lane.log.modes.is_empty() || (lane.letter == Letter::A && !lettered))
+            .collect();
+        if height * lanes.len() as f32 > ui.available_height() * LANES_MOST {
+            lanes.retain(|lane| lane.letter == Letter::A || compared == Some(lane.log.id));
+        }
+        let size = egui::vec2(ui.available_width(), height * lanes.len() as f32);
+        Self {
+            lanes,
+            lettered,
+            strip: ui.allocate_space(size).1,
+        }
+    }
+
+    /// Draw the names over the plot last drawn with `transform`, with a
+    /// tick at each change of a log other than A, whose bands show its own.
+    fn draw(&self, ui: &egui::Ui, transform: &PlotTransform) {
+        let height = self.strip.height() / self.lanes.len() as f32;
+        for (place, lane) in self.lanes.iter().enumerate() {
+            let top = self.strip.top() + height * place as f32;
+            let mut names = Rect::from_x_y_ranges(transform.frame().x_range(), top..=top + height);
+            if self.lettered {
+                let at;
+                (at, names) = beside_chip(self.strip.left(), names);
+                legend::small_chip(ui.painter(), at, lane.letter);
+            }
+            mode_labels(ui, *lane, transform, names);
+        }
+    }
+}
+
+/// Where the middle of a lane's letter goes, and what of the lane is left
+/// for its names: the letter in the margin that the axis' labels leave
+/// between `left` and the lane, `names`, which is as wide as the plot's
+/// frame; or, where that is too narrow, at the start of the lane, and the
+/// names after it.
+fn beside_chip(left: f32, names: Rect) -> (Pos2, Rect) {
+    const GAP: f32 = 3.0;
+    let half = legend::SMALL_CHIP / 2.0;
+    let y = names.center().y;
+    let beside = names.left() - GAP - half;
+    if beside - half >= left {
+        return (pos2(beside, y), names);
+    }
+    let inside = names.left() + GAP + half;
+    let after = names.with_min_x(inside + half);
+    (pos2(inside, y), after)
+}
+
+/// Where each visible band's mode name goes in `names`, the lane of `lane`
+/// above the plot's frame: over the band's start, or at the lane's left
+/// edge for a band that starts off it.
+fn label_spots<'a>(
+    lane: Lane<'a>,
+    transform: &PlotTransform,
+    names: Rect,
 ) -> Vec<(Pos2, &'a ModeChange)> {
-    let frame = transform.frame();
+    let Lane { log, offset, .. } = lane;
     let view = transform.bounds().range_x();
     let back = view.start() - offset..=view.end() - offset;
     visible_bands(log, &back)
@@ -2409,32 +2498,24 @@ fn label_spots<'a>(
         .map(|(mode, _)| {
             let x = transform
                 .position_from_point_x(mode.time + offset)
-                .max(frame.left() + 2.0);
-            (pos2(x + 2.0, strip.top() + 2.0), mode)
+                .max(names.left() + 2.0);
+            (pos2(x + 2.0, names.top() + 2.0), mode)
         })
         .collect()
 }
 
-/// Each visible band's mode name in `strip`, clipped to the width of the
-/// plot's frame, the log's times moved by `offset`; with `ticks`, a short
-/// line at each change in view, as B's lane has in place of bands.
-fn mode_labels(
-    ui: &egui::Ui,
-    log: &LoadedLog,
-    offset: f64,
-    transform: &PlotTransform,
-    strip: Rect,
-    ticks: bool,
-) {
-    let lane = Rect::from_x_y_ranges(transform.frame().x_range(), strip.y_range());
-    let painter = ui.painter().with_clip_rect(lane);
+/// Each visible band's mode name in `names`, the lane of `lane`, clipped
+/// to it; with a short line at each change in view for a log other than A,
+/// in place of bands.
+fn mode_labels(ui: &egui::Ui, lane: Lane<'_>, transform: &PlotTransform, names: Rect) {
+    let painter = ui.painter().with_clip_rect(names);
     let font = egui::TextStyle::Small.resolve(ui.style());
-    for (at, mode) in label_spots(log, offset, transform, strip) {
+    for (at, mode) in label_spots(lane, transform, names) {
         let color = mode_text_color(mode.number, ui.visuals().dark_mode);
-        if ticks {
-            let x = transform.position_from_point_x(mode.time + offset);
+        if lane.letter != Letter::A {
+            let x = transform.position_from_point_x(mode.time + lane.offset);
             painter.line_segment(
-                [pos2(x, strip.top() + 2.0), pos2(x, strip.bottom())],
+                [pos2(x, names.top() + 2.0), pos2(x, names.bottom())],
                 Stroke::new(1.5, color),
             );
         }
@@ -2847,6 +2928,16 @@ mod tests {
         log: &'a LoadedLog,
         settings: &'a Settings,
     ) -> egui_kittest::Harness<'a, (PlotPanel, bool)> {
+        roll_plot_beside(log, &[], settings, 500.0)
+    }
+
+    /// The same with the logs `beside` it, in a window `height` high.
+    fn roll_plot_beside<'a>(
+        log: &'a LoadedLog,
+        beside: &'a [OpenLog],
+        settings: &'a Settings,
+        height: f32,
+    ) -> egui_kittest::Harness<'a, (PlotPanel, bool)> {
         let mut plot = PlotPanel::default();
         plot.toggle(
             SeriesKey {
@@ -2860,11 +2951,11 @@ mod tests {
         // a twentieth of a second a frame, so two clicks a frame or two
         // apart make a double-click
         let mut harness = egui_kittest::Harness::builder()
-            .with_size(egui::vec2(800.0, 500.0))
+            .with_size(egui::vec2(800.0, height))
             .with_step_dt(0.05)
             .build_ui_state(
-                |ui, (plot, playing): &mut (PlotPanel, bool)| {
-                    plot.show(ui, log, settings, *playing, HINTS);
+                move |ui, (plot, playing): &mut (PlotPanel, bool)| {
+                    plot.show(ui, log, beside, settings, *playing, HINTS);
                 },
                 (plot, false),
             );
@@ -3247,7 +3338,7 @@ mod tests {
         let mut plot = PlotPanel::default();
         plot.toggle(roll.clone(), &log);
         let mut harness = egui_kittest::Harness::new_ui_state(
-            |ui, plot: &mut PlotPanel| plot.show(ui, &log, &settings, false, HINTS),
+            |ui, plot: &mut PlotPanel| plot.show(ui, &log, &[], &settings, false, HINTS),
             plot,
         );
         harness.run();
@@ -3305,7 +3396,12 @@ mod tests {
 
         let view = transform(&roll_plot(&log, &with));
         let strip = Rect::from_x_y_ranges(frame.x_range(), frame.top() - lane..=frame.top());
-        let spots = label_spots(&log, 0.0, &view, strip);
+        let lane_of = |log, offset, letter| Lane {
+            log,
+            offset,
+            letter,
+        };
+        let spots = label_spots(lane_of(&log, 0.0, Letter::A), &view, strip);
         let names: Vec<&str> = spots.iter().map(|(_, m)| m.name.as_str()).collect();
         // Stabilize began before the view, so it is named at its left edge
         assert_eq!(names, ["Stabilize", "Loiter"]);
@@ -3320,16 +3416,13 @@ mod tests {
             dflog::Log::from_bytes(&crate::model::testlog::bytes()),
             "b.bin".into(),
         ));
-        let spots = label_spots(&b_log, 0.05, &view, strip);
+        let spots = label_spots(lane_of(&b_log, 0.05, Letter::B), &view, strip);
         let moved = view.position_from_point_x(2.3) + 2.0;
         assert!((spots[1].0.x - moved).abs() < 1e-3);
+        let b = [OpenLog::at(1, Arc::clone(&b_log), 0.05)];
         let two_lanes = |settings: &Settings| {
-            let mut harness = roll_plot(&log, settings);
-            harness
-                .state_mut()
-                .0
-                .set_b(Some(b_at(Arc::clone(&b_log), 0.05)));
-            harness.run();
+            let harness = roll_plot_beside(&log, &b, settings, 500.0);
+            assert_eq!(chips(&harness), [], "a pair has no letters");
             *transform(&harness).frame()
         };
         // a line of small text more, without the spacing the first brings
@@ -3337,17 +3430,233 @@ mod tests {
         assert!(added > 10.0 && added < lane, "{added} against {lane}");
         assert!((two_lanes(&without).top() - bare.top()).abs() < 1.0);
         // and none for a B that logs no mode changes
-        let mut harness = roll_plot(&log, &with);
-        let b_without_modes = Arc::new(LoadedLog::build(
-            dflog::Log::from_bytes(&crate::model::testlog::b_bytes()),
-            "b.bin".into(),
-        ));
-        harness
-            .state_mut()
-            .0
-            .set_b(Some(b_at(b_without_modes, 0.0)));
-        harness.run();
+        let b = [OpenLog::at(1, no_modes(), 0.0)];
+        let harness = roll_plot_beside(&log, &b, &with, 500.0);
         assert!((transform(&harness).frame().top() - frame.top()).abs() < 1.0);
+    }
+
+    #[test]
+    fn a_log_without_modes_keeps_an_empty_lane_alone_and_in_a_pair() {
+        let with = Settings::default();
+        let without = Settings {
+            show_modes: false,
+            ..Settings::default()
+        };
+        let top = |log: &LoadedLog, beside: &[OpenLog], settings: &Settings, height| {
+            let harness = roll_plot_beside(log, beside, settings, height);
+            transform(&harness).frame().top()
+        };
+        let bare_b = [OpenLog::at(1, no_modes(), 0.0)];
+        let bare = no_modes();
+        for others in [&[], &bare_b[..]] {
+            let lane = top(&bare, others, &with, 500.0) - top(&bare, others, &without, 500.0);
+            assert!(lane > 10.0, "{lane} with {} beside it", others.len());
+        }
+    }
+
+    /// A log with no mode changes.
+    fn no_modes() -> Arc<LoadedLog> {
+        let log = dflog::Log::from_bytes(&crate::model::testlog::b_bytes());
+        let log = LoadedLog::build(log, "b.bin".into());
+        assert!(log.modes.is_empty());
+        Arc::new(log)
+    }
+
+    /// The letters drawn at the lanes, by their color and the square they
+    /// are on, from the top.
+    fn chips(harness: &egui_kittest::Harness<'_, (PlotPanel, bool)>) -> Vec<(Color32, Rect)> {
+        let shapes = &harness.output().shapes;
+        let mut chips: Vec<(Color32, Rect)> = shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(shape)
+                    if shape.rect.size() == egui::Vec2::splat(legend::SMALL_CHIP) =>
+                {
+                    Some((shape.fill, shape.rect))
+                }
+                _ => None,
+            })
+            .collect();
+        chips.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        chips
+    }
+
+    /// The logs beside A, `n` of them, with the test log's mode changes.
+    fn beside(n: usize) -> Vec<OpenLog> {
+        (1..=n)
+            .map(|place| OpenLog::at(place, Arc::new(test_log()), 0.01 * place as f64))
+            .collect()
+    }
+
+    #[test]
+    fn from_three_logs_on_each_has_a_lane_with_its_letter() {
+        let log = test_log();
+        let settings = Settings::default();
+        let bare = Settings {
+            show_modes: false,
+            ..Settings::default()
+        };
+        let mut logs = beside(3);
+        // C has no mode changes to name
+        logs[1] = OpenLog::at(2, no_modes(), 0.0);
+        let one = transform(&roll_plot(&log, &settings)).frame().top();
+        let mut harness = roll_plot_beside(&log, &logs, &settings, 500.0);
+        let frame = *transform(&harness).frame();
+        let drawn = chips(&harness);
+        let colors: Vec<Color32> = drawn.iter().map(|(color, _)| *color).collect();
+        let letters = [Letter::A, Letter::B, Letter::of_other(2)];
+        assert_eq!(colors, letters.map(Letter::color));
+        // in the margin beside the plot, a line of small text apart
+        for (_, chip) in &drawn {
+            assert!(
+                chip.right() < frame.left() && chip.left() >= 0.0,
+                "{chip:?}"
+            );
+            assert!(chip.bottom() <= frame.top());
+        }
+        let style = harness.ctx.global_style();
+        let line = egui::TextStyle::Small.resolve(&style).size + 4.0;
+        for pair in drawn.windows(2) {
+            let step = pair[1].1.top() - pair[0].1.top();
+            assert!((step - line).abs() < 0.1, "{step}");
+        }
+        assert!((frame.top() - one - 2.0 * line).abs() < 1.0);
+        // each log's names are at its own places, the ticks at its changes
+        let ticks: Vec<f32> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::LineSegment { points, .. }
+                    if (points[0].x - points[1].x).abs() < 0.01 && points[1].y <= frame.top() =>
+                {
+                    Some(points[0].x)
+                }
+                _ => None,
+            })
+            .collect();
+        let view = transform(&harness);
+        for moved in [2.26, 2.28] {
+            let x = view.position_from_point_x(moved);
+            assert!(ticks.iter().any(|tick| (tick - x).abs() < 0.6), "{moved}");
+        }
+
+        // another log compared moves none
+        for open in [&logs[2], &logs[0]] {
+            let b = b_at(Arc::clone(&open.log), open.offset);
+            harness.state_mut().0.set_b(Some(b));
+            harness.run();
+            assert_eq!(chips(&harness), drawn);
+        }
+        // and they go with the bands
+        let hidden = roll_plot_beside(&log, &logs, &bare, 500.0);
+        assert_eq!(chips(&hidden), []);
+
+        // A has none either without mode changes
+        let harness = roll_plot_beside(&logs[1].log, &logs, &settings, 500.0);
+        let colors: Vec<Color32> = chips(&harness).iter().map(|(color, _)| *color).collect();
+        assert_eq!(
+            colors,
+            letters[1..].iter().map(|l| l.color()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn a_plot_with_nothing_on_it_shows_a_s_flight_and_its_modes() {
+        let log = test_log();
+        let settings = Settings::default();
+        let logs = beside(3);
+        let flight = log.time_range().unwrap();
+        for others in [&[], &logs[..1], logs.as_slice()] {
+            let mut harness = roll_plot_beside(&log, others, &settings, 500.0);
+            harness.state_mut().0.clear();
+            harness.run();
+            let view = transform(&harness).bounds().range_x();
+            let margin = 0.1 * (flight.end() - flight.start());
+            assert!((flight.start() - margin..=*flight.start()).contains(view.start()));
+            assert!((*flight.end()..=flight.end() + margin).contains(view.end()));
+            let letters = if others.len() > 1 { 4 } else { 0 };
+            assert_eq!(chips(&harness).len(), letters);
+
+            // it pans as any plot does, and the lanes stay
+            let from = transform(&harness).frame().center();
+            harness.hover_at(from);
+            harness.run();
+            harness.drag_at(from);
+            harness.run();
+            harness.hover_at(from + egui::vec2(60.0, 0.0));
+            harness.run();
+            harness.drop_at(from + egui::vec2(60.0, 0.0));
+            harness.run();
+            let panned = transform(&harness).bounds().range_x();
+            assert!(panned.start() < view.start(), "{panned:?} from {view:?}");
+            assert_eq!(chips(&harness).len(), letters);
+        }
+    }
+
+    #[test]
+    fn a_plot_with_every_line_hidden_shows_a_s_flight() {
+        let log = test_log();
+        let settings = Settings::default();
+        let logs = beside(3);
+        let mut harness = roll_plot_beside(&log, &logs, &settings, 500.0);
+        let b = b_at(Arc::clone(&logs[0].log), logs[0].offset);
+        harness.state_mut().0.set_b(Some(b));
+        harness.run();
+        let flight = log.time_range().unwrap();
+        let shows_the_flight = |harness: &egui_kittest::Harness<'_, (PlotPanel, bool)>| {
+            let view = transform(harness).bounds().range_x();
+            view.contains(flight.start()) && view.contains(flight.end())
+        };
+        // A's line does not reach the ends of the log
+        assert!(!shows_the_flight(&harness));
+
+        let lines = harness.state().0.selected[0].lines().map(|(id, ..)| id);
+        let hide = |harness: &mut egui_kittest::Harness<'_, (PlotPanel, bool)>, ids: &[ItemId]| {
+            let id = Id::unique(PLOT_ID);
+            let mut memory = PlotMemory::load(&harness.ctx, id).unwrap();
+            memory.hidden_items = ids.iter().copied().collect();
+            memory.store(&harness.ctx, id);
+            harness.run();
+        };
+        // one line left, of either log, is what the view fits
+        for hidden in lines {
+            hide(&mut harness, &[hidden]);
+            assert!(!shows_the_flight(&harness));
+        }
+        hide(&mut harness, &lines);
+        assert!(shows_the_flight(&harness));
+        assert_eq!(chips(&harness).len(), 4);
+    }
+
+    #[test]
+    fn with_too_little_room_only_a_and_the_log_compared_have_lanes() {
+        let log = test_log();
+        let settings = Settings::default();
+        let logs = beside(11);
+        // 12 lanes of 13 points take a quarter of 624
+        let harness = roll_plot_beside(&log, &logs, &settings, 760.0);
+        assert_eq!(chips(&harness).len(), 12);
+        let mut harness = roll_plot_beside(&log, &logs, &settings, 640.0);
+        for compared in [4, 9] {
+            let open = &logs[compared];
+            let b = b_at(Arc::clone(&open.log), open.offset);
+            harness.state_mut().0.set_b(Some(b));
+            harness.run();
+            let colors: Vec<Color32> = chips(&harness).iter().map(|(color, _)| *color).collect();
+            assert_eq!(colors, [Letter::A, open.letter].map(Letter::color));
+        }
+    }
+
+    #[test]
+    fn a_lane_s_letter_goes_inside_where_the_margin_is_too_narrow() {
+        let lane = |left| Rect::from_x_y_ranges(left..=500.0, 100.0..=114.0);
+        // in the margin, 3 points off the frame
+        let whole = |at, left| (pos2(at, 107.0), lane(left));
+        assert_eq!(beside_chip(20.0, lane(38.0)), whole(29.0, 38.0));
+        // where it just fits, and where it does not: the names after it
+        assert_eq!(beside_chip(20.0, lane(35.0)), whole(26.0, 35.0));
+        assert_eq!(beside_chip(20.0, lane(34.0)), whole(43.0, 49.0));
     }
 
     /// The points a frame keeps are those a fresh thinning over its range

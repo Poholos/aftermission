@@ -2376,6 +2376,7 @@ impl AftermissionApp {
             return;
         }
         let action = self.open_logs(log).row(ui);
+        let beside = logs.get(1..).unwrap_or_default();
         let hints = Hints {
             empty: pick_hint(self.pane_shown(Pane::Side, room), room),
             // two or three lines, for a mouse mostly: a phone on its side
@@ -2383,7 +2384,8 @@ impl AftermissionApp {
             gestures: self.height == Height::Tall
                 || ui.ctx().content_rect().height() >= HINT_HEIGHT,
         };
-        self.plot.show(ui, log, &self.settings, playing, hints);
+        self.plot
+            .show(ui, log, beside, &self.settings, playing, hints);
         if let Some(action) = action.or(from_map) {
             self.apply(action, ui.ctx());
         }
@@ -5982,6 +5984,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_log_s_modes_have_a_lane_while_the_window_has_room() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let named = ["b.bin", "c.bin", "d.bin", "e.bin"];
+        let app = beside(dir.path(), &named.map(|name| (name, testlog::bytes())));
+        let mut harness = in_browser(app);
+        // the letters drawn at the lanes, by their color, from the top
+        let lanes = |harness: &Harness<'_, AftermissionApp>| -> Vec<egui::Color32> {
+            let mut chips: Vec<(f32, egui::Color32)> = Vec::new();
+            for clipped in &harness.output().shapes {
+                if let egui::Shape::Rect(shape) = &clipped.shape
+                    && shape.rect.size() == egui::Vec2::splat(crate::legend::SMALL_CHIP)
+                {
+                    chips.push((shape.rect.top(), shape.fill));
+                }
+            }
+            chips.sort_by(|a, b| a.0.total_cmp(&b.0));
+            chips.into_iter().map(|(_, color)| color).collect()
+        };
+        let of = |letters: &[Letter]| -> Vec<egui::Color32> {
+            letters.iter().map(|letter| letter.color()).collect()
+        };
+        let [c, d, e] = [1, 2, 3].map(Letter::of_other);
+        window(&mut harness, 1280.0, 800.0);
+        let all = of(&[Letter::A, Letter::B, c, d, e]);
+        assert_eq!(lanes(&harness), all);
+        harness.state_mut().pick(1, &Context::default());
+        harness.run();
+        assert_eq!(lanes(&harness), all, "in their places");
+        // on a phone held sideways, A's and the one compared
+        window(&mut harness, 700.0, 330.0);
+        assert_eq!(lanes(&harness), of(&[Letter::A, c]));
+        harness.state_mut().pick(3, &Context::default());
+        harness.run();
+        assert_eq!(lanes(&harness), of(&[Letter::A, e]));
     }
 
     #[test]

@@ -18,6 +18,8 @@ const CREDIT_ROOM: f32 = 28.0;
 const MOST_WIDTH: f32 = 0.5;
 /// The side of the square a letter is on.
 const CHIP: f32 = 15.0;
+/// The same in a lane of mode names, which is one line of small text high.
+pub const SMALL_CHIP: f32 = 12.0;
 const CHIP_CORNER: f32 = 3.0;
 const ROW_HEIGHT: f32 = 20.0;
 const GAP: f32 = 6.0;
@@ -97,8 +99,18 @@ pub fn show(ui: &mut Ui, map: Rect, rows: &[Row<'_>], folded: &mut bool) -> Show
 /// `at`: the log's mark in the legend, beside its marker on the map and in
 /// its rows of the events list.
 pub fn chip(painter: &Painter, at: Pos2, letter: Letter) {
+    chip_of(painter, at, letter, CHIP);
+}
+
+/// The same, [`SMALL_CHIP`] wide: the log's mark at its lane of mode
+/// names.
+pub fn small_chip(painter: &Painter, at: Pos2, letter: Letter) {
+    chip_of(painter, at, letter, SMALL_CHIP);
+}
+
+fn chip_of(painter: &Painter, at: Pos2, letter: Letter, side: f32) {
     let color = letter.color();
-    let rect = Rect::from_center_size(at, Vec2::splat(CHIP));
+    let rect = Rect::from_center_size(at, Vec2::splat(side));
     painter.rect_filled(rect, CHIP_CORNER, color);
     let text = if egui::Rgba::from(color).intensity() > 0.3 {
         Color32::BLACK
@@ -109,12 +121,12 @@ pub fn chip(painter: &Painter, at: Pos2, letter: Letter) {
         at,
         Align2::CENTER_CENTER,
         letter,
-        FontId::proportional(11.0),
+        FontId::proportional((side * 0.75).round()),
         text,
     );
 }
 
-/// The same on a highlighted row, whose fill some of the letters' colors
+/// [`chip`] on a highlighted row, whose fill some of the letters' colors
 /// come close to: with a thin line around it in the row's text color,
 /// `edge`.
 pub fn chip_on_highlight(painter: &Painter, at: Pos2, letter: Letter, edge: Color32) {

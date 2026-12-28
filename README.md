@@ -62,13 +62,14 @@ differ between the two.
 
 ![The demo fleet: six tracks on the map in six colors with an arrow for
 each vehicle, the first one's cut short, beside the battery voltage of
-the first two over the events list with the battery failsafe in
-it](assets/hero/fleet.png)
+the first two under a lane of flight modes for each of the six, and over
+the events list with the battery failsafe in it](assets/hero/fleet.png)
 
 The demo fleet 20 seconds after the first vehicle turned back, all six in
 the air. It is on its way home across the other strips, with the rest of
 its own not flown. On the plot its battery's voltage is well under the
-second one's, and the events list has the failsafe.
+second one's, the lanes over it show the one vehicle that went to RTL
+early, and the events list has the failsafe.
 
 ## Downloads
 
@@ -213,9 +214,9 @@ The tool is early. What works today:
   such as the hover throttle, and the names only one log has, each added
   by a toggle of its own. What B logs and A does not, such as a newer
   firmware's messages and fields or those a logging setting adds, is
-  listed under A's types as Only in B, to plot from B alone. The events
-  list can take B's events in at their places, and a second lane names
-  B's flight modes.
+  listed under A's types as Only in B, to plot from B alone. With two
+  logs open, the events list can take B's events in at their places, and
+  a second lane over the plot names B's flight modes.
 - **Every open log on the map**: with two logs, B's track is beside A's in
   a lighter orange with a marker of its own. From three on, each track has
   its own color, and its marker an arrow and the log's letter. A legend in
@@ -223,6 +224,13 @@ The tool is early. What works today:
   the triangle folds it. A vehicle whose log has not begun yet, or has
   ended, is a hollow ring where its track starts or ends; with two logs,
   A is too. A click on any track seeks to that log's time there.
+- **Every open log's events and modes**: from three logs on, the events
+  list has them all in time order, each row with its log's letter in the
+  color of its track. A menu beside the tabs narrows it to A's events, or
+  to A's and the compared log's. Hovering a row of another log names its
+  vehicle and file, and a click seeks to it. Over the plot, each log's
+  flight modes have a lane that starts with its letter; where the plot is
+  too low for that many, A and the compared log keep theirs.
 - **Playback**: the bar under the plot plays the log back at 0.25 to 60
   times its pace, 5 at first, steps a second back or forward (ten with
   Shift), and scrubs with its slider; Space, Left, Right, `[` and `]` do
