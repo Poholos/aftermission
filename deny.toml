@@ -72,4 +72,10 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # `zbus` 5, by the same path. Fixed in 5.19.1, the version in
+    # Cargo.lock, but the advisory lists only 6.9.0 and later as patched.
+    # Temporary: remove it once https://github.com/rustsec/advisory-db/pull/3841,
+    # which adds 5.19.1, is merged. The check then warns that this entry
+    # matches nothing (advisory-not-detected).
+    "RUSTSEC-2026-0724",
 ]
