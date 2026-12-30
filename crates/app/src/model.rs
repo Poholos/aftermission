@@ -1246,6 +1246,31 @@ pub(crate) mod testlog {
         w.into_bytes()
     }
 
+    /// A log of the parameters `values` at 1 s, then of `changes`, each at
+    /// its seconds, and an event at 0.5 s; with the time of day where
+    /// `utc`.
+    pub fn param_bytes(values: &[(&str, f64)], changes: &[(f64, &str, f64)], utc: bool) -> Vec<u8> {
+        let mut w = LogWriter::new();
+        w.define(1, "PARM", "QNf", &["TimeUS", "Name", "Value"])
+            .unwrap();
+        w.define(2, "EV", "QB", &["TimeUS", "Id"]).unwrap();
+        w.record("EV", &[Value::U64(500_000), Value::U64(25)])
+            .unwrap();
+        if utc {
+            w.define(3, "GPS", "QBIH", &["TimeUS", "Status", "GMS", "GWk"])
+                .unwrap();
+            let fix = [600_000, 3, 100_000_000, 2_400].map(Value::U64);
+            w.record("GPS", &fix).unwrap();
+        }
+        let at_boot = values.iter().map(|&(name, value)| (1.0, name, value));
+        for (at, name, value) in at_boot.chain(changes.iter().copied()) {
+            let at = Value::U64((at * 1e6).round() as u64);
+            w.record("PARM", &[at, Value::Str(name.into()), Value::F64(value)])
+                .unwrap();
+        }
+        w.into_bytes()
+    }
+
     /// A log with an event at 0.5 s and a track of `POS` points at
     /// `(seconds, latitude, longitude)`.
     pub fn track_bytes(points: &[(f64, f64, f64)]) -> Vec<u8> {

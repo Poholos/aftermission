@@ -2391,19 +2391,20 @@ impl AftermissionApp {
         }
     }
 
-    /// The events of `logs`, or the parameters of A and the log compared
-    /// with it, under their tabs. Whose events are listed is chosen on the
-    /// tabs' row, where three logs or more are open: the row of the kinds
-    /// of event, where a pair has its toggle, has no room for the menu in a
-    /// window of the size the app opens at.
+    /// The events of `logs`, or their parameters, under their tabs. Whose
+    /// events are listed, and which logs' parameters are compared with A's,
+    /// is chosen on the tabs' row, where three logs or more are open: the
+    /// row of toggles under it has no room for the menu in a window of the
+    /// size the app opens at.
     fn events_ui(&mut self, ui: &mut egui::Ui, logs: &[OpenLog], rows: ToolbarRows) {
         let compared = self.others.compared().map(|b| b.log.id);
         let tab = &mut self.settings.bottom_tab;
         ui.horizontal(|ui| {
             ui.selectable_value(tab, BottomTab::Events, EVENTS_LABEL);
             ui.selectable_value(tab, BottomTab::Parameters, "Parameters");
-            if *tab == BottomTab::Events {
-                self.events.whose_menu(ui, logs, compared);
+            match *tab {
+                BottomTab::Events => self.events.whose_menu(ui, logs, compared),
+                BottomTab::Parameters => self.params.against_menu(ui, logs, compared),
             }
         });
         match *tab {
@@ -5286,16 +5287,23 @@ mod tests {
             // are learned
             harness.get_by_label("1 differ");
             harness.get_by_label_contains("WP_SPD");
+            harness.get_by_label("B differs");
             assert!(harness.query_by_label_contains("COMPASS_OFS_X").is_none());
             harness.get_by_label("8 more \u{23f7}").click();
             harness.run();
-            harness.get_by_label("In one log only (0)");
+            harness.get_by_label("Not in every log (0)");
             harness.get_by_label("Learned values (2)");
             // a tick leaves the menu open for the next
             harness.get_by_label("Each vehicle's own (6)").click();
             harness.run();
             harness.get_by_label("7 differ");
             harness.get_by_label_contains("COMPASS_OFS_X");
+            assert!(
+                harness
+                    .query_all_by_label("B, C, D, E and F differ")
+                    .count()
+                    > 0
+            );
             harness.get_by_label("2 more \u{23f7}");
             harness.get_by_label("Learned values (2)").click();
             harness.run();
@@ -5316,7 +5324,340 @@ mod tests {
             harness.get_by_label("1 differ");
             let button = harness.get_by_label("0 more \u{23f7}");
             assert!(button.accesskit_node().is_disabled());
+            // and A and B alone are apart in the same setting
+            menu_box(harness, "Every log").click();
+            harness.run();
+            harness.get_by_label("A and B").click();
+            harness.run();
+            harness.get_by_label("1 differ");
+            assert!(harness.query_by_label("B differs").is_none());
         });
+    }
+
+    /// A with one log for each of `others` beside it, all of parameters
+    /// alone, whose values are given.
+    fn of_parameters(dir: &Path, a: &[u8], others: &[Vec<u8>]) -> AftermissionApp {
+        let path = dir.join("flight.bin");
+        std::fs::write(&path, a).unwrap();
+        let mut app = AftermissionApp::default();
+        reopen(&mut app, &path);
+        for (place, bytes) in others.iter().enumerate() {
+            let path = dir.join(format!("{}.bin", Letter::of_other(place)));
+            std::fs::write(&path, bytes).unwrap();
+            compare(&mut app, &path);
+        }
+        assert!(app.error.is_none(), "{:?}", app.error);
+        app.settings.bottom_tab = BottomTab::Parameters;
+        app
+    }
+
+    #[test]
+    fn the_table_starts_with_every_log_and_keeps_what_was_chosen() {
+        use crate::model::testlog::param_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let speed = |value: f64| param_bytes(&[("WP_SPD", value)], &[], false);
+        // the last without parameters
+        let others = [speed(6.0), speed(10.0), param_bytes(&[], &[], false)];
+        let mut app = of_parameters(dir.path(), &speed(10.0), &others[..1]);
+        with_ui(&mut app, |harness| {
+            // a pair has no menu, and B's column, as the row over the plot
+            // has its name
+            assert_eq!(harness.query_all_by_label("B").count(), 2);
+            assert!(harness.query_by_label("Differs").is_none());
+            let mut boxes = harness.query_all_by_role(egui::accesskit::Role::ComboBox);
+            assert!(boxes.all(|node| {
+                let shown = node.accesskit_node().value().unwrap_or_default();
+                shown != "Every log" && shown != "A and B"
+            }));
+        });
+        for (name, bytes) in [("C.bin", &others[1]), ("D.bin", &others[2])] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+            compare(&mut app, &dir.path().join(name));
+        }
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("Differs");
+            // D takes no part, so C is as A is and nothing is A's alone
+            harness.get_by_label("B differs");
+            menu_box(harness, "Every log").hover();
+            harness.run_steps(80);
+            let about = harness.query_all_by_label_contains("D has no parameters");
+            assert!(about.count() > 0);
+            menu_box(harness, "Every log").click();
+            harness.run();
+            // the one compared
+            harness.get_by_label("A and D").click();
+            harness.run();
+            harness.get_by_label("D");
+            assert!(harness.query_by_label("Differs").is_none());
+        });
+        // the choice stays as logs close and open, and for a new A
+        app.close_compared(&ctx);
+        with_ui(&mut app, |harness| {
+            menu_box(harness, "A and C");
+        });
+        app.apply(PairAction::Swap, &ctx);
+        with_ui(&mut app, |harness| {
+            assert!(harness.query_by_label("Differs").is_none());
+        });
+        reopen(&mut app, &dir.path().join("flight.bin"));
+        for name in ["B.bin", "C.bin"] {
+            compare(&mut app, &dir.path().join(name));
+        }
+        with_ui(&mut app, |harness| {
+            menu_box(harness, "A and C").click();
+            harness.run();
+            harness.get_by_label("Every log").click();
+            harness.run();
+            harness.get_by_label("B differs");
+        });
+    }
+
+    #[test]
+    fn no_other_log_with_parameters_leaves_a_s_alone_under_every_log() {
+        use crate::model::testlog::param_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let none = || param_bytes(&[], &[], false);
+        let a = param_bytes(&[("WP_SPD", 10.0)], &[], false);
+        let mut app = of_parameters(dir.path(), &a, &[none(), none()]);
+        app.params_mut().show_differences();
+        with_ui(&mut app, |harness| {
+            // Differences has nothing to compare, and narrows nothing
+            harness.get_by_label_contains("WP_SPD");
+            assert!(harness.query_by_label("Differences").is_none());
+        });
+        let mut app = of_parameters(dir.path(), &none(), &[none(), none()]);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("No parameters in any log.");
+        });
+    }
+
+    /// How many labels on screen read `text`. A hover's text is a label of
+    /// its own when it is drawn; the widget hovered has it as a name even
+    /// when another's is drawn in its place.
+    fn drawn(harness: &Harness<'_, AftermissionApp>, text: &str) -> usize {
+        let labels = harness.query_all_by_label(text);
+        labels
+            .filter(|node| node.accesskit_node().value().as_deref() == Some(text))
+            .count()
+    }
+
+    #[test]
+    fn the_differs_column_has_room_for_every_log_and_stays_where_it_is() {
+        use crate::model::testlog::param_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        // the first name is another in each log, and the last one's value is
+        // the widest there is
+        let values = |place: u8| -> Vec<(String, f64)> {
+            let mut all: Vec<_> = (0..60).map(|n| (format!("P{n:02}"), 1.0)).collect();
+            all[0].1 = f64::from(place);
+            // B's is another
+            all[59].1 = if place == 1 { 1.0 } else { -1.234_567_9e-5 };
+            all
+        };
+        let log = |place: u8, changes: &[(f64, &str, f64)]| {
+            let values = values(place);
+            let values: Vec<_> = values.iter().map(|(name, v)| (name.as_str(), *v)).collect();
+            param_bytes(&values, changes, true)
+        };
+        let a = log(0, &[(2.0, "P01", 2.0), (3.0, "P01", 1.0)]);
+        let others: Vec<_> = (1..12).map(|place| log(place, &[])).collect();
+        let mut app = of_parameters(dir.path(), &a, &others[..2]);
+        app.settings.time_axis = TimeAxis::Utc;
+        let mut harness = in_browser(app);
+        let column =
+            |harness: &Harness<'_, AftermissionApp>| harness.get_by_label("Differs").rect();
+        window(&mut harness, 1280.0, 800.0);
+        let title = column(&harness);
+        assert!(title.width() > 40.0, "the title whole: {title:?}");
+        let two = harness.get_by_label("B and C differ").rect();
+        assert!(two.left() >= title.left() - 1.0, "{two:?} {title:?}");
+
+        // unfolded, A's history tells the time of day whole, its date on
+        // hover, and moves nothing
+        harness.get_by_label_contains("P01").click();
+        harness.run();
+        assert_eq!(column(&harness).left(), title.left());
+        // a label's text is its node's value
+        let time = harness.get_all_by_label_contains(":").find_map(|node| {
+            let text = node.accesskit_node().value()?;
+            let text = text.trim_start();
+            (text.len() == "14:34:10.123".len() && text.contains('.'))
+                .then(|| (text.to_string(), node.rect()))
+        });
+        let (text, time) = time.expect("a change's time of day");
+        // within the names' column, 170 points wide
+        assert!(time.width() < 170.0, "{time:?}");
+        harness.hover_at(time.center());
+        harness.run_steps(80);
+        let dated = harness.query_all_by_label_contains(&text).any(|node| {
+            let shown = node.accesskit_node().value().unwrap_or_default();
+            shown.starts_with("2026-01-")
+        });
+        assert!(dated, "{text}");
+
+        // nor does scrolling past a wide value
+        harness.hover_at(title.center() + egui::vec2(0.0, 60.0));
+        wheel(&mut harness, -4000.0);
+        let last = harness.get_by_label_contains("P59").rect();
+        assert_eq!(column(&harness).left(), title.left());
+        // the value is cut short, and whole on hover, before what else the
+        // row tells
+        harness.hover_at(egui::pos2(5.0, 5.0));
+        harness.run_steps(80);
+        harness.hover_at(egui::pos2(title.left() - 40.0, last.center().y));
+        harness.run_steps(80);
+        let told = "-0.000012345679\nB differs\nA -0.000012345679; B 1";
+        assert_eq!(drawn(&harness, told), 1);
+
+        // as more logs open the column widens, to hold eleven marks with
+        // all twelve
+        for (place, bytes) in others.iter().enumerate().skip(2) {
+            let path = dir.path().join(format!("{}.bin", Letter::of_other(place)));
+            std::fs::write(&path, bytes).unwrap();
+            compare(harness.state_mut(), &path);
+        }
+        harness.run();
+        wheel(&mut harness, 4000.0);
+        let all = harness.get_by_label("B, C, D, E, F, G, H, I, J, K and L differ");
+        let all = all.rect();
+        let after = harness.get_by_label("Default").rect();
+        assert!(all.width() > 11.0 * 12.0, "{all:?}");
+        assert!(all.right() <= after.left(), "{all:?} {after:?}");
+    }
+
+    #[test]
+    fn a_name_or_time_cut_short_is_whole_in_the_row_s_hover() {
+        use crate::model::testlog::param_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = |value: f64, changes: &[(f64, &str, f64)]| {
+            param_bytes(&[("A_NAME_OF_SOME16", value)], changes, true)
+        };
+        let a = log(-1.234_567_9e-5, &[(2.0, "A_NAME_OF_SOME16", 3.0)]);
+        let others = [log(2.0, &[]), log(3.0, &[])];
+        let mut app = of_parameters(dir.path(), &a, &others);
+        app.settings.time_axis = TimeAxis::Utc;
+        let mut harness = in_browser(app);
+        window(&mut harness, 1280.0, 800.0);
+        // whether hovering `at` tells `text`, from nothing told before
+        let told = |harness: &mut Harness<'_, AftermissionApp>, at: egui::Pos2, text: &str| {
+            harness.hover_at(egui::pos2(5.0, 5.0));
+            harness.run_steps(80);
+            let before = drawn(harness, text);
+            harness.hover_at(at);
+            harness.run_steps(80);
+            drawn(harness, text) > before
+        };
+        let row = "B and C differ\nA -0.000012345679 at boot, 3 from 03:46:23; B 2; C 3";
+        let name = harness.get_by_label_contains("A_NAME").rect();
+        let at = name.left_center() + egui::vec2(30.0, 0.0);
+        assert!(told(&mut harness, at, row), "whole, it is not told twice");
+
+        // the names' column as narrow as it goes
+        let edge = harness.get_by_label("Differs").rect().left() - 110.0;
+        let edge = (0..40u8).map(|x| edge - f32::from(x)).find(|&x| {
+            harness.hover_at(egui::pos2(x, name.center().y));
+            harness.run();
+            harness.output().platform_output.cursor_icon == egui::CursorIcon::ResizeColumn
+        });
+        let from = egui::pos2(edge.expect("the column's edge"), name.center().y);
+        drag(&mut harness, from, egui::vec2(-120.0, 0.0));
+        assert!(harness.get_by_label_contains("A_NAME").rect().width() < 90.0);
+        let whole = format!("A_NAME_OF_SOME16\n{row}");
+        assert!(told(&mut harness, at, &whole));
+
+        // and a time of A's history, on either clock, and a value there
+        click_at(&mut harness, at);
+        let below = at + egui::vec2(0.0, 48.0);
+        assert!(told(&mut harness, below, "2026-01-05 03:46:23.400"));
+        harness.state_mut().settings.time_axis = TimeAxis::Boot;
+        harness.run();
+        assert!(told(&mut harness, below, "0:02.000"));
+        let at_boot = harness.get_by_label("-0.000012345679").rect();
+        assert!(told(&mut harness, at_boot.center(), "-0.000012345679"));
+    }
+
+    #[test]
+    fn a_mark_is_filled_or_hollow_and_a_click_on_it_reaches_the_row() {
+        use crate::model::testlog::param_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = param_bytes(
+            &[("BOTH", 1.0), ("LACKED", 1.0)],
+            &[(2.0, "BOTH", 3.0)],
+            false,
+        );
+        let others = [
+            param_bytes(&[("BOTH", 2.0)], &[], false),
+            param_bytes(&[("BOTH", 3.0), ("LACKED", 1.0)], &[], false),
+        ];
+        let mut harness = in_browser(of_parameters(dir.path(), &a, &others));
+        window(&mut harness, 1280.0, 800.0);
+        // the chips within `at`: each one's fill, and its outline's color
+        let chips = |harness: &Harness<'_, AftermissionApp>, at: egui::Rect| {
+            let chips = harness.output().shapes.iter().filter_map(|clipped| {
+                let egui::Shape::Rect(chip) = &clipped.shape else {
+                    return None;
+                };
+                let small = (chip.rect.width() - crate::legend::SMALL_CHIP).abs() < 0.1;
+                (small && at.contains(chip.rect.center())).then_some((chip.fill, chip.stroke))
+            });
+            chips.collect::<Vec<_>>()
+        };
+        // C is apart at boot alone
+        let differ = harness.get_by_label("B and C differ").rect();
+        let filled = [Letter::B, Letter::of_other(1)].map(|l| (l.color(), egui::Stroke::NONE));
+        assert_eq!(chips(&harness, differ), filled);
+        let lacks = harness.get_by_label("B lacks it").rect();
+        let hollow = chips(&harness, lacks);
+        assert_eq!(hollow.len(), 1, "{hollow:?}");
+        let (fill, outline) = hollow[0];
+        assert_eq!(fill, egui::Color32::TRANSPARENT);
+        assert!(outline.width > 0.0);
+        assert_eq!(outline.color, Letter::B.color());
+
+        // a click on a chip unfolds A's history
+        assert!(harness.query_by_label_contains("0:02.000").is_none());
+        click_at(&mut harness, differ.left_center() + egui::vec2(6.0, 0.0));
+        harness.get_by_label_contains("0:02.000");
+    }
+
+    #[test]
+    fn the_menu_of_which_logs_and_the_first_marks_are_in_sight_in_any_window() {
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        app.settings.bottom_tab = BottomTab::Parameters;
+        app.open_demo(DemoSet::Fleet, &ctx);
+        wait(&mut app, &ctx);
+        app.params_mut().show_differences();
+        let mut harness = in_browser(app);
+        window(&mut harness, 1280.0, 800.0);
+        let map = panel_rect(&harness, "map_panel").left();
+        let menu = menu_box(&harness, "Every log").rect();
+        let button = harness.get_by_label("8 more \u{23f7}").rect();
+        let marks = harness.get_by_label("B differs").rect();
+        for rect in [menu, button, marks] {
+            assert!(rect.right() <= map, "{rect:?} {map}");
+        }
+        for width in (320..=520).step_by(20) {
+            let width = width as f32;
+            window(&mut harness, width, 844.0);
+            let edge = KITTEST_MARGIN + width;
+            let menu = menu_box(&harness, "Every log").rect();
+            assert!(menu.right() <= edge, "{width}: {menu:?}");
+            assert!(menu.width() > 60.0, "{width}: {menu:?}");
+            // two marks at least in a phone's
+            let title = harness.get_by_label("Differs").rect();
+            assert!(
+                width < 360.0 || title.left() + 27.0 <= edge,
+                "{width}: {title:?}"
+            );
+        }
     }
 
     #[test]
@@ -5856,11 +6197,19 @@ mod tests {
             harness.get_by_label("C c.bin \u{23f7}");
             menu_box(harness, "A's and C's events");
             harness.get_by_label("C starts 58 s after A ends; nothing overlaps");
-            // the table's column, and whose events are listed is not asked
-            // over the parameters
+            // the table's column, once A is compared with one log alone, and
+            // whose events are listed is not asked over the parameters
             harness.get_by_label("Parameters").click();
             harness.run();
+            harness.get_by_label("Differs");
+            assert!(harness.query_by_label("C").is_none());
+            menu_box(harness, "Every log").click();
+            harness.run();
+            harness.get_by_label("A and C").click();
+            harness.run();
+            menu_box(harness, "A and C");
             harness.get_by_label("C");
+            assert!(harness.query_by_label("Differs").is_none());
             let boxes = harness.get_all_by_role(egui::accesskit::Role::ComboBox);
             assert!(boxes.into_iter().all(|node| {
                 let shown = node.accesskit_node().value().unwrap_or_default();

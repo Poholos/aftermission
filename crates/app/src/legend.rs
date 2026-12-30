@@ -108,6 +108,19 @@ pub fn small_chip(painter: &Painter, at: Pos2, letter: Letter) {
     chip_of(painter, at, letter, SMALL_CHIP);
 }
 
+/// An outline as wide as [`small_chip`] in the color of `letter`, with the
+/// letter in `text`, the color of the text around it: on nothing but the
+/// background, a letter in some of the logs' own colors is hard to read.
+pub fn small_hollow_chip(painter: &Painter, at: Pos2, letter: Letter, text: Color32) {
+    painter.rect_stroke(
+        Rect::from_center_size(at, Vec2::splat(SMALL_CHIP)),
+        CHIP_CORNER,
+        Stroke::new(1.5, letter.color()),
+        StrokeKind::Inside,
+    );
+    letter_on(painter, at, letter, SMALL_CHIP, text);
+}
+
 fn chip_of(painter: &Painter, at: Pos2, letter: Letter, side: f32) {
     let color = letter.color();
     let rect = Rect::from_center_size(at, Vec2::splat(side));
@@ -117,12 +130,17 @@ fn chip_of(painter: &Painter, at: Pos2, letter: Letter, side: f32) {
     } else {
         Color32::WHITE
     };
+    letter_on(painter, at, letter, side, text);
+}
+
+/// The letter of a chip `side` wide with its middle at `at`.
+fn letter_on(painter: &Painter, at: Pos2, letter: Letter, side: f32, color: Color32) {
     painter.text(
         at,
         Align2::CENTER_CENTER,
         letter,
         FontId::proportional((side * 0.75).round()),
-        text,
+        color,
     );
 }
 

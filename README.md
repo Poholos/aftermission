@@ -207,21 +207,21 @@ The tool is early. What works today:
   they go by the log opened as A until it closes or an alignment is
   chosen. The other choices line each log up with A alone, and an offset
   set by hand moves its log alone.
-- **The compared log in the other panels**, called B here; the app uses
-  its own letter, such as Only in C while C is compared. The parameter
-  table shows B's values beside A's, and Differences narrows it to the
-  parameters both logs have whose values differ at boot or at the end.
-  What it leaves out waits in a menu after the count, such as "2 more",
-  each kind to add: the names only one log has; the values the autopilot learns by
-  itself from flight to flight, such as the hover throttle; and, where
-  the logs are of two vehicles, each vehicle's own calibration, serial
-  numbers and ID. Two logs are of two vehicles where their boards' serial
-  numbers differ or, with a log that names none, their vehicle IDs. What
-  B logs and A does not, such as a newer firmware's messages and fields
-  or those a logging setting adds, is listed under A's types as Only in
-  B, to plot from B alone. With two logs open, the events list can take
-  B's events in at their places, and a second lane over the plot names
-  B's flight modes.
+- **The compared log in the other panels**, called B here; the app uses its
+  own letter, such as Only in C while C is compared. With two logs open,
+  the parameter table shows B's values beside A's, and Differences narrows
+  it to the parameters both logs have whose values differ at boot or at the
+  end. What it leaves out waits in a menu after the count, such as "2
+  more", each kind to add: the names only one log has; the values the
+  autopilot learns by itself from flight to flight, such as the hover
+  throttle; and, where the logs are of two vehicles, each vehicle's own
+  calibration, serial numbers and ID. Two logs are of two vehicles where
+  their boards' serial numbers differ or, with a log that names none, their
+  vehicle IDs. What B logs and A does not, such as a newer firmware's
+  messages and fields or those a logging setting adds, is listed under A's
+  types as Only in B, to plot from B alone. With two logs open, the events
+  list can take B's events in at their places, and a second lane over the
+  plot names B's flight modes.
 - **Every open log on the map**: with two logs, B's track is beside A's in
   a lighter orange with a marker of its own. From three on, each track has
   its own color, and its marker an arrow and the log's letter. A legend in
@@ -236,6 +236,13 @@ The tool is early. What works today:
   vehicle and file, and a click seeks to it. Over the plot, each log's
   flight modes have a lane that starts with its letter; where the plot is
   too low for that many, A and the compared log keep theirs.
+- **Every open log's parameters**: from three logs on, the parameter table
+  compares A with all of them. Its Differs column has the letter of each
+  log whose value differs from A's, or A's alone where all the others agree
+  against it. An outlined letter marks a log that lacks a parameter A has,
+  or has one A lacks. Differences narrows it to what differs in any log,
+  with the same menu after the count. Hovering a row tells the values. A
+  menu beside the tabs puts the compared log's values beside A's instead.
 - **Playback**: the bar under the plot plays the log back at 0.25 to 60
   times its pace, 5 at first, steps a second back or forward (ten with
   Shift), and scrubs with its slider; Space, Left, Right, `[` and `]` do

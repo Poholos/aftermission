@@ -3,16 +3,19 @@
 //! history of each one that changed. While another log is compared with
 //! it, the table shows that log's values beside A's and can narrow to what
 //! differs. It is called B here, whichever letter it goes by on screen.
+//! With more logs open the table compares A with all of them, and tells
+//! for each parameter which differ from it, until a menu says otherwise.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use dflog::Log;
 use dflog::time::TimeBase;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, TableBuilder, TableRow};
 
 use crate::app::ToolbarRows;
 use crate::filter::Filter;
+use crate::legend::{self, SMALL_CHIP};
 use crate::letter::Letter;
 use crate::model::{LoadedLog, LogId, time_of};
 use crate::others::{MAX_LOGS, OpenLog};
@@ -233,8 +236,16 @@ impl LogSet {
         self.0 |= 1 << place;
     }
 
+    fn contains(self, place: usize) -> bool {
+        self.0 & (1 << place) != 0
+    }
+
     fn is_empty(self) -> bool {
         self.0 == 0
+    }
+
+    fn len(self) -> usize {
+        self.0.count_ones() as usize
     }
 
     /// Whether every log of these is among `others`.
@@ -266,7 +277,22 @@ struct Joined<'a> {
     name: &'a str,
     /// By the log's place, A's being 0.
     params: [Option<&'a Param>; MAX_LOGS],
+    /// The logs whose values differ from A's.
+    differ: LogSet,
+    /// The logs that lack the name while A has it, or have it while A
+    /// lacks it.
+    unlike: LogSet,
     kind: Kind,
+}
+
+/// The logs the Differs column marks for a name: those that are not as A
+/// is, or A alone where every other log is alike against it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Marks {
+    /// The logs whose values differ.
+    differ: LogSet,
+    /// The logs that lack a name A has, or have one A lacks.
+    unlike: LogSet,
 }
 
 impl<'a> Joined<'a> {
@@ -279,18 +305,20 @@ impl<'a> Joined<'a> {
         vehicles: LogSet,
     ) -> Self {
         let a = params[0];
-        let mut differ = LogSet::default();
-        // whether some log lacks what A has, or has what A lacks
-        let mut unlike = false;
+        let (mut differ, mut unlike) = (LogSet::default(), LogSet::default());
         for (place, other) in params[..logs].iter().enumerate().skip(1) {
             match (a, other) {
                 (Some(a), Some(b)) if differs(a, b) => differ.insert(place),
                 (Some(_), Some(_)) | (None, None) => {}
-                (Some(_), None) | (None, Some(_)) => unlike = true,
+                (Some(_), None) | (None, Some(_)) => unlike.insert(place),
             }
         }
         let kind = if differ.is_empty() {
-            if unlike { Kind::NotInAll } else { Kind::Alike }
+            if unlike.is_empty() {
+                Kind::Alike
+            } else {
+                Kind::NotInAll
+            }
         } else if is_own(name) && differ.all_in(vehicles) {
             Kind::Own
         } else if is_learned(name) {
@@ -298,7 +326,13 @@ impl<'a> Joined<'a> {
         } else {
             Kind::Differs
         };
-        Self { name, params, kind }
+        Self {
+            name,
+            params,
+            differ,
+            unlike,
+            kind,
+        }
     }
 
     fn a(&self) -> Option<&'a Param> {
@@ -308,6 +342,32 @@ impl<'a> Joined<'a> {
     /// Its parameter in B, where the table compares A with one log.
     fn b(&self) -> Option<&'a Param> {
         self.params[1]
+    }
+
+    /// Which of the `logs` compared the Differs column marks. Where two
+    /// others or more are alike against A, A's mark alone says so: a mark
+    /// on each of them would look the same as a value of its own in every
+    /// log.
+    fn marks(&self, logs: usize) -> Marks {
+        let others = self.params.get(1..logs).unwrap_or_default();
+        let mut a = LogSet::default();
+        a.insert(0);
+        let alike = others
+            .windows(2)
+            .all(|pair| matches!(pair, [Some(one), Some(next)] if !differs(one, next)));
+        let mut marks = Marks {
+            differ: self.differ,
+            unlike: self.unlike,
+        };
+        if others.len() > 1 {
+            if self.differ.len() == others.len() && alike {
+                marks.differ = a;
+            }
+            if self.unlike.len() == others.len() {
+                marks.unlike = a;
+            }
+        }
+        marks
     }
 
     /// Its parameters in the logs that have it.
@@ -403,16 +463,40 @@ pub struct ParamsPanel {
     off_default: bool,
     /// Only parameters with a change after boot.
     changed: bool,
-    /// While B is open, only the names both logs have whose values differ.
+    /// While another log is compared, only the names whose values differ.
     differences: bool,
     added: Additions,
+    /// Which logs are compared with A while two or more are open beside
+    /// it, once the person has chosen. Until then all of them are.
+    against: Option<Against>,
     open: HashSet<String>,
+}
+
+/// Which logs the table compares with A.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Against {
+    /// The one compared with it in the other panels.
+    Compared,
+    /// Every one open.
+    All,
+}
+
+impl Against {
+    const ALL: [Against; 2] = [Against::Compared, Against::All];
+
+    /// The menu's words for it, with `compared` the log compared with A.
+    fn label(self, compared: Letter) -> String {
+        match self {
+            Against::Compared => format!("A and {compared}"),
+            Against::All => "Every log".into(),
+        }
+    }
 }
 
 /// What is listed as well while Differences is on, each off at first.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct Additions {
-    /// The names only one log has.
+    /// The names only some of the logs have, which of two is one.
     one_log: bool,
     /// The learned values that differ.
     learned: bool,
@@ -433,9 +517,9 @@ impl Additions {
     }
 }
 
-/// One row of the table: a name with its parameter in A and, while B is
-/// open, in B, with whether A's history follows; or one step of that
-/// history, where step 0 is the boot value and step n change n.
+/// One row of the table: a name with its parameter in each log compared,
+/// and whether A's history follows; or one step of that history, where
+/// step 0 is the boot value and step n change n.
 #[derive(Clone, Copy)]
 enum Row<'a> {
     Param(Joined<'a>, bool),
@@ -448,7 +532,7 @@ enum Row<'a> {
 struct Counts {
     /// The rows Differences shows, with its additions as they are.
     differ: usize,
-    /// The names only one log has.
+    /// The names only some of the logs have.
     one_log: usize,
     /// The learned values that differ.
     learned: usize,
@@ -464,14 +548,49 @@ impl Counts {
     }
 }
 
-/// The clocks the table's times read through, None for the boot clock:
-/// A's, and B's while B is open.
-#[derive(Clone, Copy)]
-struct Clocks {
-    a: Option<TimeBase>,
-    b: Option<TimeBase>,
-    /// What B is called, while it is open and the table has its columns.
-    letter: Option<Letter>,
+/// The columns the table has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Columns {
+    /// A's values alone.
+    One,
+    /// A's values and B's beside them.
+    Pair,
+    /// A's values and which of the other logs differ.
+    Every,
+}
+
+/// A log the table compares, as its texts tell of it.
+#[derive(Debug, Clone, Copy)]
+struct Side {
+    letter: Letter,
+    /// The clock its times read through, None for the boot clock.
+    clock: Option<TimeBase>,
+}
+
+/// How the table shows its rows.
+#[derive(Debug)]
+struct View {
+    columns: Columns,
+    /// The logs compared, A first, in the order their parameters are in a
+    /// row.
+    sides: Vec<Side>,
+}
+
+impl View {
+    /// A's clock.
+    fn a_clock(&self) -> Option<TimeBase> {
+        self.sides.first().and_then(|a| a.clock)
+    }
+
+    /// The letters of the logs `of`: `B`, `B and C` or `B, C and D`.
+    fn letters(&self, of: LogSet) -> String {
+        let letters: Vec<Letter> = (0..)
+            .zip(&self.sides)
+            .filter(|&(place, _)| of.contains(place))
+            .map(|(_, side)| side.letter)
+            .collect();
+        listed(&letters)
+    }
 }
 
 impl ParamsPanel {
@@ -491,10 +610,50 @@ impl ParamsPanel {
         self.open.clear();
     }
 
-    /// The table of the parameters of A, the first of `logs`, and those of
-    /// the one `compared` with it beside them while B is open, with the
-    /// toggles and the filter above it, laid out as `toolbar` says. A click
-    /// on a parameter of A with changes unfolds its history; the time of a
+    /// Which of `logs` are compared with A: the choice is for three logs or
+    /// more.
+    fn against(&self, logs: &[OpenLog]) -> Against {
+        if logs.len() > 2 {
+            self.against.unwrap_or(Against::All)
+        } else {
+            Against::Compared
+        }
+    }
+
+    /// The menu of which logs the table compares with A, while three logs
+    /// or more are open. Its words are cut short where there is no room for
+    /// them.
+    pub fn against_menu(&mut self, ui: &mut egui::Ui, logs: &[OpenLog], compared: Option<LogId>) {
+        let compared = logs.iter().find(|open| compared == Some(open.log.id));
+        let Some(compared) = compared.filter(|_| logs.len() > 2) else {
+            return;
+        };
+        let current = self.against(logs);
+        let width = ui.spacing().combo_width.min(ui.available_width());
+        let menu = egui::ComboBox::from_id_salt("params_against")
+            .selected_text(current.label(compared.letter))
+            .width(width)
+            .truncate()
+            .show_ui(ui, |ui| {
+                for against in Against::ALL {
+                    let label = against.label(compared.letter);
+                    if ui.selectable_label(current == against, label).clicked() {
+                        self.against = Some(against);
+                    }
+                }
+            });
+        menu.response.on_hover_text(match without_parameters(logs) {
+            Some(without) => format!("{AGAINST_HINT}\n{without}"),
+            None => AGAINST_HINT.to_string(),
+        });
+    }
+
+    /// The table of the parameters of A, the first of `logs`, with the
+    /// toggles and the filter above it, laid out as `toolbar` says. Beside
+    /// A's values are those of the one `compared` with it, while B is open;
+    /// or with more open, unless that was chosen, the letters of the logs
+    /// that differ. A log without parameters is not among those. A click on
+    /// a parameter of A with changes unfolds its history; the time of a
     /// clicked change is returned, to seek to.
     pub fn show(
         &mut self,
@@ -504,10 +663,28 @@ impl ParamsPanel {
         settings: &Settings,
         toolbar: ToolbarRows,
     ) -> Option<f64> {
-        let a = &*logs.first()?.log;
-        let compared = logs.iter().find(|open| compared == Some(open.log.id));
-        let b = compared.map(|open| &*open.log);
-        let shown: Vec<&LoadedLog> = std::iter::once(a).chain(b).collect();
+        let (a, beside) = logs.split_first()?;
+        let against = self.against(logs);
+        let taking_part = beside.iter().filter(|open| match against {
+            Against::Compared => compared == Some(open.log.id),
+            Against::All => !open.log.params.is_empty(),
+        });
+        let open: Vec<&OpenLog> = std::iter::once(a).chain(taking_part).collect();
+        let shown: Vec<&LoadedLog> = open.iter().map(|open| &*open.log).collect();
+        let view = View {
+            columns: match against {
+                Against::All => Columns::Every,
+                Against::Compared if shown.len() > 1 => Columns::Pair,
+                Against::Compared => Columns::One,
+            },
+            sides: open
+                .iter()
+                .map(|open| Side {
+                    letter: open.letter,
+                    clock: open.log.wall_clock(settings.time_axis),
+                })
+                .collect(),
+        };
         let before = self.narrowing();
         let (mut rows, counts) = self.rows(&shown);
         crate::app::toolbar(ui, toolbar, |ui| {
@@ -515,12 +692,15 @@ impl ParamsPanel {
                 ui.toggle_value(&mut self.off_default, "Not default");
             }
             ui.toggle_value(&mut self.changed, "Changed after boot");
-            if b.is_some() {
+            if shown.len() > 1 {
                 let differences = ui
                     .toggle_value(&mut self.differences, "Differences")
-                    .on_hover_text(
-                        "Only the parameters both logs have whose values differ, at boot or at the end",
-                    );
+                    .on_hover_text(if view.columns == Columns::Every {
+                        "Only the parameters whose values differ from A's in another log, \
+                         at boot or at the end"
+                    } else {
+                        "Only the parameters both logs have whose values differ, at boot or at the end"
+                    });
                 // the additions go off with the toggle they add to, or the
                 // count would hold what nothing on screen explains
                 if differences.changed() && !self.differences {
@@ -531,7 +711,7 @@ impl ParamsPanel {
                 ui.add(egui::Label::new(count.weak()).extend());
                 if self.differences {
                     let vehicles = !other_vehicles(&shown).is_empty();
-                    additions(ui, &mut self.added, counts, vehicles);
+                    additions(ui, &mut self.added, counts, vehicles, view.columns);
                 }
             }
             ui.add(
@@ -548,21 +728,17 @@ impl ParamsPanel {
         }
         if rows.is_empty() {
             let none = shown.iter().all(|log| log.params.is_empty());
-            ui.weak(match (none, b.is_some()) {
-                (true, false) => "No parameters in this log.",
-                (true, true) => "No parameters in either log.",
+            ui.weak(match (none, view.columns) {
+                (true, Columns::One) => "No parameters in this log.",
+                (true, Columns::Pair) => "No parameters in either log.",
+                (true, Columns::Every) => "No parameters in any log.",
                 (false, _) => "Nothing matches.",
             });
             // the panel keeps its height: it stores what its content used
             ui.take_available_space();
             return None;
         }
-        let clocks = Clocks {
-            a: a.wall_clock(settings.time_axis),
-            b: b.and_then(|b| b.wall_clock(settings.time_axis)),
-            letter: compared.map(|open| open.letter),
-        };
-        let (seek, toggled) = table(ui, &rows, clocks);
+        let (seek, toggled) = table(ui, &rows, &view);
         if let Some(name) = toggled
             && !self.open.remove(&name)
         {
@@ -633,8 +809,15 @@ fn has_defaults(logs: &[&LoadedLog]) -> bool {
 
 /// The button that says how many rows Differences holds back, and its menu
 /// of what may be added to it, `counts` rows of each. Each vehicle's own
-/// values are among them where the logs are of different `vehicles`.
-fn additions(ui: &mut egui::Ui, added: &mut Additions, counts: Counts, vehicles: bool) {
+/// values are among them where the logs are of different `vehicles`. The
+/// `columns` say whether they are two logs or more.
+fn additions(
+    ui: &mut egui::Ui,
+    added: &mut Additions,
+    counts: Counts,
+    vehicles: bool,
+    columns: Columns,
+) {
     // with all of it added there is still something to take away
     let any = counts.held_back(Additions::default()) > 0;
     let title = format!("{} more \u{23f7}", counts.held_back(*added));
@@ -647,11 +830,22 @@ fn additions(ui: &mut egui::Ui, added: &mut Additions, counts: Counts, vehicles:
     let menu =
         egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     menu.show(|ui| {
+        let (not_in_all, hint) = if columns == Columns::Every {
+            (
+                "Not in every log",
+                "Add the parameters some logs have and others lack",
+            )
+        } else {
+            (
+                "In one log only",
+                "Add the parameters one log has and the other lacks",
+            )
+        };
         ui.checkbox(
             &mut added.one_log,
-            format!("In one log only ({})", counts.one_log),
+            format!("{not_in_all} ({})", counts.one_log),
         )
-        .on_hover_text("Add the parameters one log has and the other lacks");
+        .on_hover_text(hint);
         ui.checkbox(
             &mut added.learned,
             format!("Learned values ({})", counts.learned),
@@ -672,23 +866,69 @@ fn additions(ui: &mut egui::Ui, added: &mut Additions, counts: Counts, vehicles:
     });
 }
 
-/// Draw the rows, under the columns of one log or of two; the time of a
-/// clicked change, and the name of a clicked parameter with changes, to
-/// fold or unfold. Each layout has its own id, so each keeps its widths.
-fn table(ui: &mut egui::Ui, rows: &[Row<'_>], clocks: Clocks) -> (Option<f64>, Option<String>) {
-    let two = clocks.letter.is_some();
-    let letter = clocks.letter.map_or_default(|letter| letter.to_string());
-    let (id, titles): (&str, &[&str]) = if two {
-        ("params_ab", &["Name", "A", &letter, "Default", "Changes"])
-    } else {
-        ("params", &["Name", "Value", "Default", "Changes"])
+/// What the menu of which logs to compare says on hover.
+const AGAINST_HINT: &str = "Which logs the table compares with A";
+
+/// Which of `logs` have no parameters, and so no part in the table of every
+/// log: `C has no parameters`.
+fn without_parameters(logs: &[OpenLog]) -> Option<String> {
+    let without = logs.iter().filter(|open| open.log.params.is_empty());
+    let letters: Vec<Letter> = without.map(|open| open.letter).collect();
+    let has = if letters.len() == 1 { "has" } else { "have" };
+    (!letters.is_empty()).then(|| format!("{} {has} no parameters", listed(&letters)))
+}
+
+/// `letters` as a sentence has them: `B`, `B and C` or `B, C and D`.
+fn listed(letters: &[Letter]) -> String {
+    let mut text = String::new();
+    for (place, letter) in letters.iter().enumerate() {
+        text.push_str(match place {
+            0 => "",
+            _ if place + 1 == letters.len() => " and ",
+            _ => ", ",
+        });
+        let _ = write!(text, "{letter}");
+    }
+    text
+}
+
+/// The title of the column of the logs that differ from A.
+const DIFFERS: &str = "Differs";
+/// From one mark of the Differs column to the next.
+const MARK_STEP: f32 = SMALL_CHIP + 3.0;
+
+/// The width of the Differs column with `others` logs beside A: a mark for
+/// each, and its title whole.
+fn differs_width(ui: &egui::Ui, others: usize) -> f32 {
+    let title = egui::WidgetText::from(egui::RichText::new(DIFFERS).strong()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    (others as f32 * MARK_STEP).max(title.size().x).ceil()
+}
+
+/// What a click in the table asks for: the time of a clicked change, to
+/// seek to, and the name of a clicked parameter with changes, to fold or
+/// unfold.
+type Clicked = (Option<f64>, Option<String>);
+
+/// Draw the rows, under the columns `view` has. Each layout has its own
+/// id, so each keeps its widths.
+fn table(ui: &mut egui::Ui, rows: &[Row<'_>], view: &View) -> Clicked {
+    let b = view.sides.get(1).map_or_default(|b| b.letter.to_string());
+    let (id, titles): (&str, &[&str]) = match view.columns {
+        Columns::One => ("params", &["Name", "Value", "Default", "Changes"]),
+        Columns::Pair => ("params_ab", &["Name", "A", &b, "Default", "Changes"]),
+        Columns::Every => ("params_all", &["Name", "A", DIFFERS, "Default", "Changes"]),
     };
     let row_height = ui.spacing().interact_size.y;
+    let differs = differs_width(ui, view.sides.len().saturating_sub(1));
     // a selectable text would take the click the row is meant to get
     ui.style_mut().interaction.selectable_labels = false;
-    let mut seek = None;
-    let mut toggled = None;
-    TableBuilder::new(ui)
+    let mut clicked = (None, None);
+    let mut table = TableBuilder::new(ui)
         .id_salt(id)
         // the table takes the height the panel gives it, no more and no
         // less: its default minimum of 200 px would grow the panel once the
@@ -698,12 +938,27 @@ fn table(ui: &mut egui::Ui, rows: &[Row<'_>], clocks: Clocks) -> (Option<f64>, O
         .auto_shrink(false)
         .striped(true)
         .sense(egui::Sense::click())
-        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-        .column(Column::initial(200.0).at_least(80.0).resizable(true))
-        .columns(
-            Column::initial(110.0).at_least(60.0).resizable(true),
-            titles.len() - 2,
-        )
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+    let values = Column::initial(110.0).at_least(60.0).resizable(true);
+    table = match view.columns {
+        Columns::One | Columns::Pair => table
+            .column(Column::initial(200.0).at_least(80.0).resizable(true))
+            .columns(values, titles.len() - 2),
+        // narrower, for the marks to be in view in a phone's window, and
+        // what is before them cut short where a text is wider, to show whole
+        // on hover: a column grown to it once would push them away for good
+        Columns::Every => table
+            .column(
+                Column::initial(170.0)
+                    .at_least(80.0)
+                    .resizable(true)
+                    .clip(true),
+            )
+            .column(values.clip(true))
+            .column(Column::exact(differs))
+            .column(values),
+    };
+    table
         .column(Column::remainder())
         .header(row_height, |mut header| {
             for title in titles {
@@ -714,70 +969,191 @@ fn table(ui: &mut egui::Ui, rows: &[Row<'_>], clocks: Clocks) -> (Option<f64>, O
         })
         .body(|body| {
             body.rows(row_height, rows.len(), |mut row| match rows[row.index()] {
-                Row::Param(pair, unfolded) => {
-                    let unfolds = pair.a().is_some_and(|p| !p.changes.is_empty());
-                    row.col(|ui| {
-                        ui.monospace(format!("{} {}", mark(unfolds, unfolded), pair.name));
-                    });
-                    let last = |p: Option<&Param>| p.map(|p| value_text(p.last()));
-                    row.col(|ui| {
-                        ui.monospace(last(pair.a()).unwrap_or_default());
-                    });
-                    if two {
-                        row.col(|ui| {
-                            ui.monospace(b_text(&pair));
-                        });
-                    }
-                    row.col(|ui| {
-                        ui.monospace(pair.default().map_or_default(value_text));
-                    });
-                    row.col(|ui| {
-                        let text = changes_text(&pair);
-                        if !text.is_empty() {
-                            ui.label(text);
-                        }
-                    });
-                    let mut response = row.response();
-                    // told only while hovered: most rows never are
-                    if response.hovered()
-                        && let Some(note) = note(&pair, clocks)
-                    {
-                        response = response.on_hover_text(note);
-                    }
-                    if unfolds && response.clicked() {
-                        toggled = Some(pair.name.to_string());
+                Row::Param(joined, unfolded) => {
+                    if param_row(&mut row, &joined, unfolded, view) {
+                        clicked.1 = Some(joined.name.to_string());
                     }
                 }
                 Row::History(p, step) => {
-                    let (time, value) = if step == 0 {
-                        (None, p.initial)
-                    } else {
-                        let (time, value) = p.changes[step - 1];
-                        (Some(time), value)
-                    };
-                    row.col(|ui| match time {
-                        Some(time) => {
-                            ui.monospace(format!("    {}", timefmt::stamp(clocks.a, time)));
-                        }
-                        None => {
-                            ui.weak("    at boot");
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.monospace(value_text(value));
-                    });
-                    for _ in 2..titles.len() {
-                        row.col(|_| {});
-                    }
-                    if let Some(time) = time
-                        && row.response().clicked()
-                    {
-                        seek = Some(time);
+                    if let Some(time) = history_row(&mut row, p, step, titles.len(), view) {
+                        clicked.0 = Some(time);
                     }
                 }
             });
         });
-    (seek, toggled)
+    clicked
+}
+
+/// `text` in a table's cell; whether it was cut short. The row's hover is
+/// to tell it whole then: a hover of the cell's own would take that one's
+/// place.
+fn cut_short(ui: &mut egui::Ui, text: String) -> bool {
+    let text = egui::RichText::new(text).monospace();
+    let shown = ui.add(egui::Label::new(text).show_tooltip_when_elided(false));
+    shown
+        .intrinsic_size()
+        .is_some_and(|whole| whole.x > shown.rect.width() + 0.5)
+}
+
+/// The row of a name; whether it was clicked to fold or unfold A's history.
+fn param_row(row: &mut TableRow<'_, '_>, joined: &Joined<'_>, unfolded: bool, view: &View) -> bool {
+    let unfolds = joined.a().is_some_and(|p| !p.changes.is_empty());
+    let mut name_cut = false;
+    row.col(|ui| {
+        let name = format!("{} {}", mark(unfolds, unfolded), joined.name);
+        name_cut = cut_short(ui, name);
+    });
+    let value = joined.a().map_or_default(|p| value_text(p.last()));
+    let mut value_cut = false;
+    row.col(|ui| value_cut = cut_short(ui, value.clone()));
+    match view.columns {
+        Columns::One => {}
+        Columns::Pair => {
+            row.col(|ui| {
+                ui.monospace(b_text(joined));
+            });
+        }
+        Columns::Every => {
+            row.col(|ui| marks_ui(ui, joined, view));
+        }
+    }
+    row.col(|ui| {
+        ui.monospace(joined.default().map_or_default(value_text));
+    });
+    row.col(|ui| {
+        let text = changes_text(joined);
+        if !text.is_empty() {
+            ui.label(text);
+        }
+    });
+    let mut response = row.response();
+    // told only while hovered: most rows never are
+    if response.hovered() {
+        let lines = [
+            name_cut.then(|| joined.name.to_string()),
+            value_cut.then_some(value),
+            note(joined, view),
+        ];
+        response = on_hover_lines(response, lines);
+    }
+    unfolds && response.clicked()
+}
+
+/// `response` with those of `lines` there are on hover.
+fn on_hover_lines<const N: usize>(
+    response: egui::Response,
+    lines: [Option<String>; N],
+) -> egui::Response {
+    let lines: Vec<String> = lines.into_iter().flatten().collect();
+    if lines.is_empty() {
+        response
+    } else {
+        response.on_hover_text(lines.join("\n"))
+    }
+}
+
+/// A row of A's history, of `columns` in all; the time of the change it
+/// shows when clicked.
+fn history_row(
+    row: &mut TableRow<'_, '_>,
+    p: &Param,
+    step: usize,
+    columns: usize,
+    view: &View,
+) -> Option<f64> {
+    let change = step.checked_sub(1).map(|change| p.changes[change]);
+    // the names' column cuts a time with its date off at the seconds
+    let undated = view.columns == Columns::Every;
+    let clock = view.a_clock();
+    let mut time_cut = false;
+    row.col(|ui| match change {
+        Some((time, _)) => {
+            let time = if undated {
+                timefmt::clock(clock, time, 0.001)
+            } else {
+                timefmt::stamp(clock, time)
+            };
+            time_cut = cut_short(ui, format!("    {time}"));
+        }
+        None => {
+            ui.weak("    at boot");
+        }
+    });
+    let value = value_text(change.map_or(p.initial, |(_, value)| value));
+    let mut value_cut = false;
+    row.col(|ui| value_cut = cut_short(ui, value.clone()));
+    for _ in 2..columns {
+        row.col(|_| {});
+    }
+    let time = change.map(|(time, _)| time);
+    let mut response = row.response();
+    if response.hovered() {
+        let in_part = time_cut || (undated && clock.is_some());
+        let lines = [
+            time.filter(|_| in_part)
+                .map(|time| timefmt::stamp(clock, time)),
+            value_cut.then_some(value),
+        ];
+        response = on_hover_lines(response, lines);
+    }
+    time.filter(|_| response.clicked())
+}
+
+/// The Differs column of a name: a chip for each log it marks, in the
+/// letters' order, a hollow one for a log that has the name while A lacks
+/// it, or the other way around. A screen reader gets their words.
+fn marks_ui(ui: &mut egui::Ui, joined: &Joined<'_>, view: &View) {
+    let marks = joined.marks(view.sides.len());
+    let count = marks.differ.len() + marks.unlike.len();
+    if count == 0 {
+        return;
+    }
+    let size = egui::vec2(count as f32 * MARK_STEP, ui.available_height());
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let mut at = egui::pos2(rect.left() + SMALL_CHIP / 2.0, rect.center().y);
+    for (place, side) in view.sides.iter().enumerate() {
+        if marks.differ.contains(place) {
+            legend::small_chip(ui.painter(), at, side.letter);
+        } else if marks.unlike.contains(place) {
+            let text = ui.visuals().text_color();
+            legend::small_hollow_chip(ui.painter(), at, side.letter, text);
+        } else {
+            continue;
+        }
+        at.x += MARK_STEP;
+    }
+    response.widget_info(|| {
+        let words = marks_text(joined, view).unwrap_or_default();
+        egui::WidgetInfo::labeled(egui::Role::Label, true, words)
+    });
+}
+
+/// What the Differs column says of a name in words: `B and C differ, D
+/// lacks it`, or `A alone differs`. None where it marks no log.
+fn marks_text(joined: &Joined<'_>, view: &View) -> Option<String> {
+    let marks = joined.marks(view.sides.len());
+    // with the verb for one log, or for more
+    let says = |of: LogSet, one: &str, more: &str| {
+        let letters = view.letters(of);
+        match of.len() {
+            0 => None,
+            1 if of.contains(0) => Some(format!("{letters} alone {one}")),
+            1 => Some(format!("{letters} {one}")),
+            _ => Some(format!("{letters} {more}")),
+        }
+    };
+    // of A it tells what A has, and of another log what is not so of A
+    let has_it = marks.unlike.contains(0) == joined.a().is_some();
+    let parts = [
+        says(marks.differ, "differs", "differ"),
+        if has_it {
+            says(marks.unlike, "has it", "have it")
+        } else {
+            says(marks.unlike, "lacks it", "lack it")
+        },
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// The fold mark in front of a parameter's name: down when A's history
@@ -820,15 +1196,36 @@ fn changes_text(joined: &Joined<'_>) -> String {
 /// The most changes a hover tells of, per log.
 const STORY_CHANGES: usize = 4;
 
-/// What a row of two logs says on hover: both logs' values over their
+/// The most logs beside A whose values a hover tells.
+const STORY_LOGS: usize = 4;
+
+/// What a row says on hover: how the logs compared differ, and whether the
+/// value is one the autopilot learns, or differs as each vehicle's own
+/// does. None when there is nothing to add to the row, and for A alone.
+fn note(joined: &Joined<'_>, view: &View) -> Option<String> {
+    let mut lines = match view.columns {
+        Columns::One => return None,
+        Columns::Pair => pair_lines(joined, view),
+        Columns::Every => every_lines(joined, view),
+    };
+    if is_learned(joined.name) {
+        lines.push("Learned: the autopilot sets it by itself from flight to flight".into());
+    }
+    if joined.kind == Kind::Own {
+        lines.push(
+            "Each vehicle's own: calibration and IDs differ from one vehicle to another".into(),
+        );
+    }
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// What a row of two logs tells of them: both logs' values over their
 /// flights, for a name that differs or changed, marked when only their
-/// values at boot differ; B's default where it is not A's; and whether
-/// the value is one the autopilot learns, or differs as each vehicle's own
-/// does. None when there is nothing to add to the row, and without B.
-fn note(pair: &Joined<'_>, clocks: Clocks) -> Option<String> {
-    let letter = clocks.letter?;
+/// values at boot differ; and B's default where it is not A's.
+fn pair_lines(pair: &Joined<'_>, view: &View) -> Vec<String> {
     let mut lines = Vec::new();
-    if let (Some(a), Some(b)) = (pair.a(), pair.b()) {
+    if let ([a_side, b_side], Some(a), Some(b)) = (view.sides.as_slice(), pair.a(), pair.b()) {
+        let letter = b_side.letter;
         if differs(a, b) || pair.changed() {
             let lead = if apart_at_boot(a, b) {
                 "Apart at boot: "
@@ -837,23 +1234,54 @@ fn note(pair: &Joined<'_>, clocks: Clocks) -> Option<String> {
             };
             lines.push(format!(
                 "{lead}A {}; {letter} {}",
-                story(a, clocks.a),
-                story(b, clocks.b)
+                story(a, a_side.clock),
+                story(b, b_side.clock)
             ));
         }
         if let Some(default) = b.default.filter(|&d| Some(d) != a.default) {
             lines.push(format!("{letter}'s default {}", value_text(default)));
         }
     }
-    if is_learned(pair.name) {
-        lines.push("Learned: the autopilot sets it by itself from flight to flight".into());
+    lines
+}
+
+/// What a row of every log tells of them: which its marks stand for, and
+/// the values over their flights of A and the first few others: the logs
+/// that differ from it or have a name it lacks, then the rest that changed
+/// it, which have no mark: they changed it as A did, or put it back.
+fn every_lines(joined: &Joined<'_>, view: &View) -> Vec<String> {
+    let mut lines: Vec<String> = marks_text(joined, view).into_iter().collect();
+    let (mut apart, mut alike) = (Vec::new(), Vec::new());
+    for (place, (side, p)) in view.sides.iter().zip(joined.params).enumerate().skip(1) {
+        let Some(p) = p else {
+            continue;
+        };
+        if joined.differ.contains(place) || joined.unlike.contains(place) {
+            apart.push((side, p));
+        } else if !p.changes.is_empty() {
+            alike.push((side, p));
+        }
     }
-    if pair.kind == Kind::Own {
-        lines.push(
-            "Each vehicle's own: calibration and IDs differ from one vehicle to another".into(),
-        );
+    let more = (apart.len() + alike.len()).saturating_sub(STORY_LOGS);
+    let others: Vec<String> = apart
+        .into_iter()
+        .chain(alike)
+        .take(STORY_LOGS)
+        .map(|(side, p)| format!("{} {}", side.letter, story(p, side.clock)))
+        .collect();
+    let a = joined
+        .a()
+        .filter(|a| !others.is_empty() || !a.changes.is_empty())
+        .map(|a| format!("A {}", story(a, view.a_clock())));
+    let mut told: Vec<String> = a.into_iter().chain(others).collect();
+    if more > 0 {
+        let logs = if more == 1 { "log" } else { "logs" };
+        told.push(format!("and {more} more {logs}"));
     }
-    (!lines.is_empty()).then(|| lines.join("\n"))
+    if !told.is_empty() {
+        lines.push(told.join("; "));
+    }
+    lines
 }
 
 /// A parameter's values over its log, `800 at boot, 1000 from 4:10`, the
@@ -1081,6 +1509,21 @@ mod tests {
         assert_eq!(panel.rows(&[&log]).0.len(), 1);
     }
 
+    /// `logs` logs under `columns`, on their boot clocks.
+    fn view(columns: Columns, logs: usize) -> View {
+        let letters = std::iter::once(Letter::A).chain((0..).map(Letter::of_other));
+        let sides = letters.take(logs);
+        View {
+            columns,
+            sides: sides
+                .map(|letter| Side {
+                    letter,
+                    clock: None,
+                })
+                .collect(),
+        }
+    }
+
     /// The names of the parameter rows, histories left out.
     fn names(rows: &[Row<'_>]) -> Vec<String> {
         rows.iter()
@@ -1272,6 +1715,169 @@ mod tests {
         assert_eq!(defaults, [("X", None), ("Y", None), ("Z", Some(4.0))]);
     }
 
+    /// What the Differs column says of each name of the logs whose dumps
+    /// are `logs`, in words, blank where it marks none.
+    fn marked(logs: &[&[(&str, f64)]]) -> Vec<(String, String)> {
+        let logs: Vec<Vec<Param>> = logs.iter().map(|values| dump(values)).collect();
+        let lists: Vec<&[Param]> = logs.iter().map(Vec::as_slice).collect();
+        let every = view(Columns::Every, lists.len());
+        join(&lists, LogSet::default())
+            .map(|p| {
+                (
+                    p.name.to_string(),
+                    marks_text(&p, &every).unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_marks_name_who_differs_and_a_alone_where_it_is_the_odd_one_out() {
+        let words = |logs: &[&[(&str, f64)]]| -> String {
+            let marked = marked(logs);
+            assert_eq!(marked.len(), 1);
+            marked[0].1.clone()
+        };
+        let x = |value: f64| [("X", value)];
+        let none: [(&str, f64); 0] = [];
+        // who differs, in the letters' order
+        assert_eq!(words(&[&x(1.0), &x(1.0), &x(1.0)]), "");
+        assert_eq!(words(&[&x(1.0), &x(2.0), &x(1.0)]), "B differs");
+        assert_eq!(
+            words(&[&x(1.0), &x(2.0), &x(1.0), &x(3.0)]),
+            "B and D differ"
+        );
+        // every other log, but not all with one value: not A's doing
+        assert_eq!(
+            words(&[&x(1.0), &x(2.0), &x(3.0), &x(3.0)]),
+            "B, C and D differ"
+        );
+        // all alike against A, which takes two
+        assert_eq!(words(&[&x(1.0), &x(2.0), &x(2.0)]), "A alone differs");
+        assert_eq!(words(&[&x(1.0), &x(2.0)]), "B differs");
+        // but not where one of them is as A is, or lacks the name
+        assert_eq!(
+            words(&[&x(1.0), &x(2.0), &x(2.0), &x(1.0)]),
+            "B and C differ"
+        );
+        assert_eq!(
+            words(&[&x(1.0), &x(2.0), &x(2.0), &none]),
+            "B and C differ, D lacks it"
+        );
+        // who has it, and who lacks it
+        assert_eq!(words(&[&x(1.0), &none, &x(1.0)]), "B lacks it");
+        assert_eq!(words(&[&x(1.0), &none, &none]), "A alone has it");
+        assert_eq!(words(&[&x(1.0), &none, &x(1.0), &none]), "B and D lack it");
+        assert_eq!(words(&[&none, &x(1.0), &none]), "B has it");
+        assert_eq!(words(&[&none, &x(1.0), &x(2.0)]), "A alone lacks it");
+        assert_eq!(words(&[&none, &x(1.0), &none, &x(2.0)]), "B and D have it");
+        assert_eq!(words(&[&x(1.0), &none]), "B lacks it");
+    }
+
+    #[test]
+    fn values_apart_at_boot_alone_keep_a_from_being_the_odd_one_out() {
+        let flight = |boot: f64| {
+            read_log(&log(
+                Layout::Current,
+                &[(1_000_000, "X", boot, None), (2_000_000, "X", 5.0, None)],
+            ))
+        };
+        let (a, b, c) = (flight(1.0), flight(2.0), flight(3.0));
+        let words = |lists: &[&[Param]]| {
+            let joined = join(lists, LogSet::default()).next().unwrap();
+            marks_text(&joined, &view(Columns::Every, lists.len()))
+        };
+        // all end on 5
+        assert_eq!(words(&[&a, &b, &c]).as_deref(), Some("B and C differ"));
+        assert_eq!(words(&[&a, &b, &b]).as_deref(), Some("A alone differs"));
+    }
+
+    #[test]
+    fn a_row_of_every_log_tells_who_differs_and_the_first_few_values() {
+        let steady = |value: f64| dump(&[("WP_SPD", value)]);
+        // set to 8 and put back: no mark, but told
+        let back = read_log(&log(
+            Layout::Current,
+            &[
+                (1_000_000, "WP_SPD", 10.0, None),
+                (60_000_000, "WP_SPD", 8.0, None),
+                (90_000_000, "WP_SPD", 10.0, None),
+            ],
+        ));
+        let told = |lists: &[&[Param]]| {
+            let joined = join(lists, LogSet::default()).next().unwrap();
+            note(&joined, &view(Columns::Every, lists.len()))
+        };
+        let (ten, six) = (steady(10.0), steady(6.0));
+        assert_eq!(told(&[&ten, &ten, &ten]), None);
+        assert_eq!(
+            told(&[&ten, &six, &ten, &back]).as_deref(),
+            Some("B differs\nA 10; B 6; D 10 at boot, 8 from 1:00, 10 from 1:30")
+        );
+        assert_eq!(
+            told(&[&back, &ten, &ten]).as_deref(),
+            Some("A 10 at boot, 8 from 1:00, 10 from 1:30")
+        );
+        // four of them, and how many more
+        let others = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0].map(steady);
+        let mut lists: Vec<&[Param]> = vec![&ten];
+        lists.extend(others.iter().map(Vec::as_slice));
+        assert_eq!(
+            told(&lists).as_deref(),
+            Some("B, C, D, E, F and G differ\nA 10; B 1; C 2; D 3; E 4; and 2 more logs")
+        );
+        lists.pop();
+        assert!(told(&lists).unwrap().ends_with("; E 4; and 1 more log"));
+        // a log that differs goes before the others that changed it
+        assert_eq!(
+            told(&[&ten, &back, &back, &back, &back, &six]).as_deref(),
+            Some(
+                "F differs\nA 10; F 6; B 10 at boot, 8 from 1:00, 10 from 1:30; \
+                 C 10 at boot, 8 from 1:00, 10 from 1:30; \
+                 D 10 at boot, 8 from 1:00, 10 from 1:30; and 1 more log"
+            )
+        );
+        // a name A lacks has its values nowhere else
+        assert_eq!(
+            told(&[&[], &six, &ten]).as_deref(),
+            Some("A alone lacks it\nB 6; C 10")
+        );
+        // the lists are told of too
+        let learned = |value| dump(&[("STAT_BOOTCNT", value)]);
+        assert_eq!(
+            told(&[&learned(1.0), &learned(2.0), &learned(1.0)]).as_deref(),
+            Some(
+                "B differs\nA 1; B 2\n\
+                 Learned: the autopilot sets it by itself from flight to flight"
+            )
+        );
+    }
+
+    #[test]
+    fn every_log_is_compared_from_three_on_until_the_person_chooses() {
+        let logs: Vec<OpenLog> = (0..3)
+            .map(|place| OpenLog::at(place, std::sync::Arc::new(loaded(&[])), 0.0))
+            .collect();
+        let mut panel = ParamsPanel::default();
+        assert_eq!(panel.against(&logs[..1]), Against::Compared);
+        assert_eq!(panel.against(&logs[..2]), Against::Compared);
+        assert_eq!(panel.against(&logs), Against::All);
+        panel.against = Some(Against::Compared);
+        assert_eq!(panel.against(&logs), Against::Compared);
+        // a pair has no menu to say so in
+        panel.against = Some(Against::All);
+        assert_eq!(panel.against(&logs[..2]), Against::Compared);
+        assert_eq!(
+            without_parameters(&logs).as_deref(),
+            Some("A, B and C have no parameters")
+        );
+        assert_eq!(
+            without_parameters(&logs[2..]).as_deref(),
+            Some("C has no parameters")
+        );
+        assert_eq!(without_parameters(&[]), None);
+    }
+
     #[test]
     fn each_vehicle_s_own_waits_for_another_vehicle_alone() {
         let flight = |id: f64, trim: f64, speed: f64| {
@@ -1306,13 +1912,9 @@ mod tests {
         assert_eq!(counts.held_back(Additions::default()), 2);
 
         // told on hover where that is why it is held back
-        let clocks = Clocks {
-            a: None,
-            b: None,
-            letter: Some(Letter::B),
-        };
+        let pair = view(Columns::Pair, 2);
         let told = |row: &Row<'_>| match row {
-            Row::Param(p, _) => note(p, clocks).unwrap_or_default(),
+            Row::Param(p, _) => note(p, &pair).unwrap_or_default(),
             Row::History(..) => String::new(),
         };
         assert_eq!(
@@ -1669,22 +2271,16 @@ mod tests {
             ],
         ));
         let pairs: Vec<Joined<'_>> = join(&[&a, &b], LogSet::default()).collect();
-        let clocks = Clocks {
-            a: None,
-            b: None,
-            letter: Some(Letter::B),
-        };
+        let mut as_b = view(Columns::Pair, 2);
         assert_eq!(
-            note(&pairs[1], clocks).as_deref(),
+            note(&pairs[1], &as_b).as_deref(),
             Some("Apart at boot: A 800 at boot, 1000 from 4:10; B 1000")
         );
         // by the letter it goes by
-        let as_c = Clocks {
-            letter: Some(Letter::of_other(1)),
-            ..clocks
-        };
+        let mut as_c = view(Columns::Pair, 2);
+        as_c.sides[1].letter = Letter::of_other(1);
         assert_eq!(
-            note(&pairs[0], as_c).as_deref(),
+            note(&pairs[0], &as_c).as_deref(),
             Some(
                 "A 0.42; C 0.44\nC's default 0.3\n\
                  Learned: the autopilot sets it by itself from flight to flight"
@@ -1696,17 +2292,14 @@ mod tests {
             gps_start_unix_ms: unix_ms,
             ms_offset: 0,
         };
-        let utc = Clocks {
-            a: Some(base(1_778_769_000_000)),
-            b: Some(base(1_778_776_200_000)),
-            letter: Some(Letter::B),
-        };
+        as_b.sides[0].clock = Some(base(1_778_769_000_000));
+        as_b.sides[1].clock = Some(base(1_778_776_200_000));
         let mut b_story = b[1].clone();
         b_story.changes = vec![(250.0, 1200.0)];
         let mut pair = pairs[1];
         pair.params[1] = Some(&b_story);
         assert_eq!(
-            note(&pair, utc).as_deref(),
+            note(&pair, &as_b).as_deref(),
             Some("A 800 at boot, 1000 from 14:34:10; B 1000 at boot, 1200 from 16:34:10")
         );
 
