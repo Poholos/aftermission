@@ -241,8 +241,11 @@ The tool is early. What works today:
   log whose value differs from A's, or A's alone where all the others agree
   against it. An outlined letter marks a log that lacks a parameter A has,
   or has one A lacks. Differences narrows it to what differs in any log,
-  with the same menu after the count. Hovering a row tells the values. A
-  menu beside the tabs puts the compared log's values beside A's instead.
+  with the same menu after the count. A click on a row unfolds it to A's
+  history, if it changed, and to each log that differs, lacks the parameter
+  or changed it, with its vehicle ID and its value. Hovering a row tells
+  the values too. A menu beside the tabs puts the compared log's values
+  beside A's instead.
 - **Playback**: the bar under the plot plays the log back at 0.25 to 60
   times its pace, 5 at first, steps a second back or forward (ten with
   Shift), and scrubs with its slider; Space, Left, Right, `[` and `]` do

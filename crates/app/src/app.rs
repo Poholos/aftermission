@@ -5289,6 +5289,13 @@ mod tests {
             harness.get_by_label_contains("WP_SPD");
             harness.get_by_label("B differs");
             assert!(harness.query_by_label_contains("COMPASS_OFS_X").is_none());
+            // which unfolds to the one vehicle and its speed
+            harness.get_by_label_contains("WP_SPD").click();
+            harness.run();
+            harness.get_by_label("ID 2 fleet2.bin");
+            assert!(harness.query_by_label("ID 3 fleet3.bin").is_none());
+            harness.get_by_label_contains("WP_SPD").click();
+            harness.run();
             harness.get_by_label("8 more \u{23f7}").click();
             harness.run();
             harness.get_by_label("Not in every log (0)");
@@ -5582,6 +5589,138 @@ mod tests {
     }
 
     #[test]
+    fn a_row_unfolds_to_each_log_s_value_and_moves_no_column() {
+        use crate::model::testlog::param_bytes;
+
+        let dir = tempfile::tempdir().unwrap();
+        let a = param_bytes(&[("LACKED", 1.0), ("SPEED", 10.0)], &[], true);
+        let b = param_bytes(
+            &[("MAV_SYSID", 7.0), ("SPEED", 6.0)],
+            &[(2.0, "SPEED", 4.0)],
+            true,
+        );
+        let mut app = of_parameters(dir.path(), &a, &[]);
+        let long = "2026-01-05 13-00-20 a long name.bin";
+        for (name, bytes) in [(long, &b), ("c.bin", &a)] {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+            compare(&mut app, &dir.path().join(name));
+        }
+        let mut harness = in_browser(app);
+        window(&mut harness, 1280.0, 800.0);
+        let differs = harness.get_by_label("Differs").rect();
+        let called = format!("ID 7 {long}");
+        assert_eq!(drawn(&harness, &called), 0);
+        // A never changed it, and it unfolds all the same
+        let speed = harness.get_by_label_contains("SPEED").rect().center();
+        click_at(&mut harness, speed);
+        assert_eq!(harness.get_by_label("Differs").rect(), differs);
+        // under the name, in its column, cut short there and whole on hover
+        let row = harness.get_by_label(&called).rect();
+        assert!(row.top() > speed.y && row.top() < speed.y + 30.0, "{row:?}");
+        assert!(row.right() < differs.left() - 100.0, "{row:?} {differs:?}");
+        assert!(harness.query_by_label("c.bin").is_none(), "C is as A is");
+        harness.hover_at(row.center());
+        harness.run_steps(80);
+        let told = format!("{called}\nB 6 at boot, 4 from 0:02");
+        assert_eq!(drawn(&harness, &told), 1);
+        // with its value in A's column
+        let value = harness.get_by_label("4").rect();
+        assert!((value.center().y - row.center().y).abs() < 2.0, "{value:?}");
+        assert!(value.right() < differs.left(), "{value:?}");
+        // and how often it changed there, where the name's own row has it
+        // beside A's none
+        let changes = harness.get_by_label("0 / 1").rect();
+        let own = harness.query_all_by_label("1").map(|node| node.rect());
+        let own = own.filter(|own| (own.center().y - row.center().y).abs() < 2.0);
+        assert_eq!(
+            own.map(|own| own.left()).collect::<Vec<_>>(),
+            [changes.left()]
+        );
+
+        // a click on it moves nothing
+        let playhead = harness.state().plot.cursor;
+        click_at(&mut harness, row.center());
+        assert_eq!(harness.state().plot.cursor, playhead);
+        assert_eq!(drawn(&harness, &called), 1);
+        // and one on the name folds it
+        click_at(&mut harness, speed);
+        assert_eq!(drawn(&harness, &called), 0);
+        // a log that lacks the name says so
+        assert!(harness.query_by_label("none").is_none());
+        let lacked = harness.get_by_label_contains("LACKED").rect().center();
+        click_at(&mut harness, lacked);
+        harness.get_by_label("none");
+    }
+
+    /// The small chips within `at`: each one's fill and its outline.
+    fn chips(
+        harness: &Harness<'_, AftermissionApp>,
+        at: egui::Rect,
+    ) -> Vec<(egui::Color32, egui::Stroke)> {
+        let chips = harness.output().shapes.iter().filter_map(|clipped| {
+            let egui::Shape::Rect(chip) = &clipped.shape else {
+                return None;
+            };
+            let small = (chip.rect.width() - crate::legend::SMALL_CHIP).abs() < 0.1;
+            (small && at.contains(chip.rect.center())).then_some((chip.fill, chip.stroke))
+        });
+        chips.collect()
+    }
+
+    #[test]
+    fn a_log_s_row_has_its_letter_its_own_default_and_its_value_whole() {
+        use dflog::access::Value;
+        use dflog::write::LogWriter;
+
+        let log = |value: f64, default: f64| {
+            let mut w = LogWriter::new();
+            let fields = ["TimeUS", "Name", "Value", "Default"];
+            w.define(1, "PARM", "QNff", &fields).unwrap();
+            let record = [
+                Value::U64(1_000_000),
+                Value::Str("SPEED".into()),
+                Value::F64(value),
+                Value::F64(default),
+            ];
+            w.record("PARM", &record).unwrap();
+            w.into_bytes()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let a = log(1.0, 7.0);
+        let others = [log(-1.234_567_9e-5, 8.0), log(2.0, 7.0)];
+        let mut harness = in_browser(of_parameters(dir.path(), &a, &others));
+        window(&mut harness, 1280.0, 800.0);
+        let speed = harness.get_by_label_contains("SPEED").rect().center();
+        click_at(&mut harness, speed);
+        // neither log has a vehicle's ID: the file's name alone
+        let b = harness.get_by_label("B.bin").rect();
+        let c = harness.get_by_label("C.bin").rect();
+        // the letter on its color before the name, and a label for a screen
+        // reader
+        for (letter, name) in [(Letter::B, b), (Letter::of_other(1), c)] {
+            let before = egui::Rect::from_min_max(
+                egui::pos2(name.left() - 20.0, name.top()),
+                name.left_bottom(),
+            );
+            let filled = (letter.color(), egui::Stroke::NONE);
+            assert_eq!(chips(&harness, before), [filled]);
+            let label = letter.to_string();
+            let mut said = harness.query_all_by_label(&label).map(|node| node.rect());
+            assert!(said.any(|said| before.contains(said.center())), "{label}");
+        }
+        // B's default, which is not A's, and none for C, whose is
+        let default = harness.get_by_label("8").rect();
+        assert!((default.center().y - b.center().y).abs() < 2.0);
+        assert_eq!(default.left(), harness.get_by_label("7").rect().left());
+        // B's value, cut short in its column
+        let whole = "-0.000012345679";
+        let before = drawn(&harness, whole);
+        harness.hover_at(b.center());
+        harness.run_steps(80);
+        assert_eq!(drawn(&harness, whole), before + 1);
+    }
+
+    #[test]
     fn a_mark_is_filled_or_hollow_and_a_click_on_it_reaches_the_row() {
         use crate::model::testlog::param_bytes;
 
@@ -5597,17 +5736,6 @@ mod tests {
         ];
         let mut harness = in_browser(of_parameters(dir.path(), &a, &others));
         window(&mut harness, 1280.0, 800.0);
-        // the chips within `at`: each one's fill, and its outline's color
-        let chips = |harness: &Harness<'_, AftermissionApp>, at: egui::Rect| {
-            let chips = harness.output().shapes.iter().filter_map(|clipped| {
-                let egui::Shape::Rect(chip) = &clipped.shape else {
-                    return None;
-                };
-                let small = (chip.rect.width() - crate::legend::SMALL_CHIP).abs() < 0.1;
-                (small && at.contains(chip.rect.center())).then_some((chip.fill, chip.stroke))
-            });
-            chips.collect::<Vec<_>>()
-        };
         // C is apart at boot alone
         let differ = harness.get_by_label("B and C differ").rect();
         let filled = [Letter::B, Letter::of_other(1)].map(|l| (l.color(), egui::Stroke::NONE));

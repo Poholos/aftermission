@@ -5,6 +5,8 @@
 //! differs. It is called B here, whichever letter it goes by on screen.
 //! With more logs open the table compares A with all of them, and tells
 //! for each parameter which differ from it, until a menu says otherwise.
+//! A row unfolds there to those logs and the ones that changed the value,
+//! each with its own.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
@@ -370,6 +372,28 @@ impl<'a> Joined<'a> {
         marks
     }
 
+    /// Whether the log at `place` differs from A, or has the name while A
+    /// lacks it, or the other way around.
+    fn apart(&self, place: usize) -> bool {
+        self.differ.contains(place) || self.unlike.contains(place)
+    }
+
+    /// The logs beside A with something to tell: those apart from it, and
+    /// those that changed the value.
+    fn telling(&self) -> impl Iterator<Item = usize> {
+        (1..MAX_LOGS).filter(|&place| {
+            self.apart(place) || self.params[place].is_some_and(|p| !p.changes.is_empty())
+        })
+    }
+
+    /// Whether its row has others to unfold to under `columns`: A's
+    /// history, and with every log compared the logs with something to
+    /// tell.
+    fn unfolds(&self, columns: Columns) -> bool {
+        self.a().is_some_and(|p| !p.changes.is_empty())
+            || (columns == Columns::Every && self.telling().next().is_some())
+    }
+
     /// Its parameters in the logs that have it.
     fn each(&self) -> impl Iterator<Item = &'a Param> {
         self.params.into_iter().flatten()
@@ -454,8 +478,8 @@ fn other_vehicles(logs: &[&LoadedLog]) -> LogSet {
     others
 }
 
-/// The panel's state: the filter, the narrowing toggles, and the
-/// parameters whose history is unfolded.
+/// The panel's state: the filter, the narrowing toggles, and the names
+/// that are unfolded.
 #[derive(Debug, Default)]
 pub struct ParamsPanel {
     filter: String,
@@ -517,13 +541,16 @@ impl Additions {
     }
 }
 
-/// One row of the table: a name with its parameter in each log compared,
-/// and whether A's history follows; or one step of that history, where
-/// step 0 is the boot value and step n change n.
+/// One row of the table.
 #[derive(Clone, Copy)]
 enum Row<'a> {
+    /// A name with its parameter in each log compared, and whether it is
+    /// unfolded, to the rows below.
     Param(Joined<'a>, bool),
+    /// A step of A's history: 0 is the boot value and n change n.
     History(&'a Param, usize),
+    /// A name in the log at a place beside A, where every log is compared.
+    Other(Joined<'a>, usize),
 }
 
 /// What Differences shows and what each of its additions adds, under the
@@ -560,9 +587,12 @@ enum Columns {
 }
 
 /// A log the table compares, as its texts tell of it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Side {
     letter: Letter,
+    /// Its vehicle's system ID where it has one, and its name:
+    /// `ID 3 flight.bin`.
+    called: String,
     /// The clock its times read through, None for the boot clock.
     clock: Option<TimeBase>,
 }
@@ -653,7 +683,8 @@ impl ParamsPanel {
     /// A's values are those of the one `compared` with it, while B is open;
     /// or with more open, unless that was chosen, the letters of the logs
     /// that differ. A log without parameters is not among those. A click on
-    /// a parameter of A with changes unfolds its history; the time of a
+    /// a parameter unfolds A's history of it, and with every log compared
+    /// the other logs' values, where there are any to tell; the time of a
     /// clicked change is returned, to seek to.
     pub fn show(
         &mut self,
@@ -681,12 +712,16 @@ impl ParamsPanel {
                 .iter()
                 .map(|open| Side {
                     letter: open.letter,
+                    called: match open.log.sysid() {
+                        Some(id) => format!("ID {id} {}", open.name),
+                        None => open.name.clone(),
+                    },
                     clock: open.log.wall_clock(settings.time_axis),
                 })
                 .collect(),
         };
         let before = self.narrowing();
-        let (mut rows, counts) = self.rows(&shown);
+        let (mut rows, counts) = self.rows(&shown, view.columns);
         crate::app::toolbar(ui, toolbar, |ui| {
             if has_defaults(&shown) {
                 ui.toggle_value(&mut self.off_default, "Not default");
@@ -723,7 +758,7 @@ impl ParamsPanel {
         if self.narrowing() != before {
             // a toggle or the filter moved: the rows follow it now, and the
             // counts above them on the next frame
-            rows = self.rows(&shown).0;
+            rows = self.rows(&shown, view.columns).0;
             ui.ctx().request_repaint();
         }
         if rows.is_empty() {
@@ -757,12 +792,13 @@ impl ParamsPanel {
     }
 
     /// The parameters of `logs`, A's first, that pass the filter and the
-    /// toggles, each followed by A's history when unfolded, and what
-    /// Differences and its additions count. "Not default" counts only while
-    /// it is on screen, and Differences only while B is open: a toggle left
-    /// on from the logs before would otherwise narrow the table with no way
-    /// to turn it off.
-    fn rows<'a>(&self, logs: &[&'a LoadedLog]) -> (Vec<Row<'a>>, Counts) {
+    /// toggles, each followed by what it unfolds to under `columns` when
+    /// it is unfolded: A's history, then the other logs with something to
+    /// tell. With them, what Differences and its additions count. "Not
+    /// default" counts only while it is on screen, and Differences only
+    /// while another log is compared: a toggle left on from the logs before
+    /// would otherwise narrow the table with no way to turn it off.
+    fn rows<'a>(&self, logs: &[&'a LoadedLog], columns: Columns) -> (Vec<Row<'a>>, Counts) {
         let filter = Filter::new(&self.filter);
         let off_default = self.off_default && has_defaults(logs);
         let lists: Vec<&[Param]> = logs.iter().map(|log| log.params.as_slice()).collect();
@@ -788,12 +824,16 @@ impl ParamsPanel {
                     continue;
                 }
             }
-            let history = joined
-                .a()
-                .filter(|p| !p.changes.is_empty() && self.open.contains(&p.name));
-            rows.push(Row::Param(joined, history.is_some()));
-            if let Some(p) = history {
+            let unfolded = self.open.contains(joined.name) && joined.unfolds(columns);
+            rows.push(Row::Param(joined, unfolded));
+            if !unfolded {
+                continue;
+            }
+            if let Some(p) = joined.a().filter(|p| !p.changes.is_empty()) {
                 rows.extend((0..=p.changes.len()).map(|step| Row::History(p, step)));
+            }
+            if columns == Columns::Every {
+                rows.extend(joined.telling().map(|place| Row::Other(joined, place)));
             }
         }
         (rows, counts)
@@ -910,7 +950,7 @@ fn differs_width(ui: &egui::Ui, others: usize) -> f32 {
 }
 
 /// What a click in the table asks for: the time of a clicked change, to
-/// seek to, and the name of a clicked parameter with changes, to fold or
+/// seek to, and the name of a clicked parameter that unfolds, to fold or
 /// unfold.
 type Clicked = (Option<f64>, Option<String>);
 
@@ -979,6 +1019,7 @@ fn table(ui: &mut egui::Ui, rows: &[Row<'_>], view: &View) -> Clicked {
                         clicked.0 = Some(time);
                     }
                 }
+                Row::Other(joined, place) => other_row(&mut row, &joined, place, view),
             });
         });
     clicked
@@ -987,25 +1028,24 @@ fn table(ui: &mut egui::Ui, rows: &[Row<'_>], view: &View) -> Clicked {
 /// `text` in a table's cell; whether it was cut short. The row's hover is
 /// to tell it whole then: a hover of the cell's own would take that one's
 /// place.
-fn cut_short(ui: &mut egui::Ui, text: String) -> bool {
-    let text = egui::RichText::new(text).monospace();
+fn cut_short(ui: &mut egui::Ui, text: egui::RichText) -> bool {
     let shown = ui.add(egui::Label::new(text).show_tooltip_when_elided(false));
     shown
         .intrinsic_size()
         .is_some_and(|whole| whole.x > shown.rect.width() + 0.5)
 }
 
-/// The row of a name; whether it was clicked to fold or unfold A's history.
+/// The row of a name; whether it was clicked to fold or unfold it.
 fn param_row(row: &mut TableRow<'_, '_>, joined: &Joined<'_>, unfolded: bool, view: &View) -> bool {
-    let unfolds = joined.a().is_some_and(|p| !p.changes.is_empty());
+    let unfolds = joined.unfolds(view.columns);
     let mut name_cut = false;
     row.col(|ui| {
         let name = format!("{} {}", mark(unfolds, unfolded), joined.name);
-        name_cut = cut_short(ui, name);
+        name_cut = cut_short(ui, egui::RichText::new(name).monospace());
     });
     let value = joined.a().map_or_default(|p| value_text(p.last()));
     let mut value_cut = false;
-    row.col(|ui| value_cut = cut_short(ui, value.clone()));
+    row.col(|ui| value_cut = cut_short(ui, egui::RichText::new(&value).monospace()));
     match view.columns {
         Columns::One => {}
         Columns::Pair => {
@@ -1073,7 +1113,8 @@ fn history_row(
             } else {
                 timefmt::stamp(clock, time)
             };
-            time_cut = cut_short(ui, format!("    {time}"));
+            let time = egui::RichText::new(format!("    {time}"));
+            time_cut = cut_short(ui, time.monospace());
         }
         None => {
             ui.weak("    at boot");
@@ -1081,7 +1122,7 @@ fn history_row(
     });
     let value = value_text(change.map_or(p.initial, |(_, value)| value));
     let mut value_cut = false;
-    row.col(|ui| value_cut = cut_short(ui, value.clone()));
+    row.col(|ui| value_cut = cut_short(ui, egui::RichText::new(&value).monospace()));
     for _ in 2..columns {
         row.col(|_| {});
     }
@@ -1097,6 +1138,84 @@ fn history_row(
         response = on_hover_lines(response, lines);
     }
     time.filter(|_| response.clicked())
+}
+
+/// The row of a name in the log at `place`: the log, its value, its
+/// default where that is not A's, and how often it changed. A click on it
+/// does nothing.
+fn other_row(row: &mut TableRow<'_, '_>, joined: &Joined<'_>, place: usize, view: &View) {
+    let Some(side) = view.sides.get(place) else {
+        return;
+    };
+    let p = joined.params[place];
+    let mut log_cut = false;
+    row.col(|ui| {
+        // as far in as a step of A's history
+        let mono = egui::TextStyle::Monospace.resolve(ui.style());
+        let indent = 4.0 * ui.fonts_mut(|fonts| fonts.glyph_width(&mono, ' '));
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(indent);
+        let room = egui::vec2(SMALL_CHIP, ui.available_height());
+        let (rect, chip) = ui.allocate_exact_size(room, egui::Sense::hover());
+        legend::small_chip(ui.painter(), rect.center(), side.letter);
+        // for a screen reader, before the name
+        chip.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, side.letter.to_string())
+        });
+        ui.add_space(4.0);
+        log_cut = cut_short(ui, egui::RichText::new(&side.called));
+    });
+    let value = p.map(|p| other_value(joined.a(), p));
+    let mut value_cut = false;
+    row.col(|ui| match &value {
+        Some(value) => value_cut = cut_short(ui, egui::RichText::new(value).monospace()),
+        None => {
+            ui.weak("none");
+        }
+    });
+    // the name's own row marks who differs; a log that only changed the
+    // value has a row here too
+    row.col(|_| {});
+    row.col(|ui| {
+        if let Some(default) = p.and_then(|p| own_default(joined.a(), p)) {
+            ui.monospace(value_text(default));
+        }
+    });
+    row.col(|ui| {
+        if let Some(p) = p.filter(|p| !p.changes.is_empty()) {
+            ui.label(p.changes.len().to_string());
+        }
+    });
+    let response = row.response();
+    if response.hovered() {
+        let lines = [
+            log_cut.then(|| side.called.clone()),
+            value.filter(|_| value_cut),
+            p.and_then(|p| other_line(joined.a(), p, view, side)),
+        ];
+        on_hover_lines(response, lines);
+    }
+}
+
+/// The default of `p`, a parameter in another log than A, where that is
+/// not the one `a` has.
+fn own_default(a: Option<&Param>, p: &Param) -> Option<f32> {
+    p.default
+        .filter(|&default| a.and_then(|a| a.default) != Some(default))
+}
+
+/// What the row of `p`, a parameter in the log `side`, tells on hover
+/// beyond its columns: its values over the flight where it changed, beside
+/// those of `a` where only the values at boot are apart.
+fn other_line(a: Option<&Param>, p: &Param, view: &View, side: &Side) -> Option<String> {
+    let told = format!("{} {}", side.letter, story(p, side.clock));
+    match a {
+        Some(a) if apart_at_boot(a, p) => Some(format!(
+            "Apart at boot: A {}; {told}",
+            story(a, view.a_clock())
+        )),
+        _ => (!p.changes.is_empty()).then_some(told),
+    }
 }
 
 /// The Differs column of a name: a chip for each log it marks, in the
@@ -1156,9 +1275,8 @@ fn marks_text(joined: &Joined<'_>, view: &View) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-/// The fold mark in front of a parameter's name: down when A's history
-/// follows, right when it has one folded, blank when it never changed in
-/// A.
+/// The fold mark in front of a parameter's name: down when what it unfolds
+/// to follows, right when that is folded, blank when there is nothing.
 fn mark(unfolds: bool, unfolded: bool) -> char {
     if !unfolds {
         ' '
@@ -1172,13 +1290,18 @@ fn mark(unfolds: bool, unfolded: bool) -> char {
 /// B's column: its last value, with a star where only the values at boot
 /// are apart; blank where B lacks the name.
 fn b_text(pair: &Joined<'_>) -> String {
-    let mut text = pair.b().map_or_default(|b| value_text(b.last()));
-    if let (Some(a), Some(b)) = (pair.a(), pair.b())
-        && apart_at_boot(a, b)
-    {
-        text.push_str(" *");
-    }
-    text
+    pair.b().map_or_default(|b| other_value(pair.a(), b))
+}
+
+/// The last value of `p`, a parameter in another log than A, with a star
+/// where only the values at boot are apart from those of `a`.
+fn other_value(a: Option<&Param>, p: &Param) -> String {
+    let star = if a.is_some_and(|a| apart_at_boot(a, p)) {
+        " *"
+    } else {
+        ""
+    };
+    format!("{}{star}", value_text(p.last()))
 }
 
 /// The Changes column: A's count of changes, and the other logs' together
@@ -1238,7 +1361,7 @@ fn pair_lines(pair: &Joined<'_>, view: &View) -> Vec<String> {
                 story(b, b_side.clock)
             ));
         }
-        if let Some(default) = b.default.filter(|&d| Some(d) != a.default) {
+        if let Some(default) = own_default(Some(a), b) {
             lines.push(format!("{letter}'s default {}", value_text(default)));
         }
     }
@@ -1256,7 +1379,7 @@ fn every_lines(joined: &Joined<'_>, view: &View) -> Vec<String> {
         let Some(p) = p else {
             continue;
         };
-        if joined.differ.contains(place) || joined.unlike.contains(place) {
+        if joined.apart(place) {
             apart.push((side, p));
         } else if !p.changes.is_empty() {
             alike.push((side, p));
@@ -1506,7 +1629,7 @@ mod tests {
             off_default: true,
             ..ParamsPanel::default()
         };
-        assert_eq!(panel.rows(&[&log]).0.len(), 1);
+        assert_eq!(panel.rows(&[&log], Columns::One).0.len(), 1);
     }
 
     /// `logs` logs under `columns`, on their boot clocks.
@@ -1518,6 +1641,7 @@ mod tests {
             sides: sides
                 .map(|letter| Side {
                     letter,
+                    called: format!("{letter}.bin"),
                     clock: None,
                 })
                 .collect(),
@@ -1529,7 +1653,7 @@ mod tests {
         rows.iter()
             .filter_map(|row| match row {
                 Row::Param(pair, _) => Some(pair.name.to_string()),
-                Row::History(..) => None,
+                Row::History(..) | Row::Other(..) => None,
             })
             .collect()
     }
@@ -1689,13 +1813,13 @@ mod tests {
             ..ParamsPanel::default()
         };
         assert_eq!(
-            names(&panel.rows(&logs).0),
+            names(&panel.rows(&logs, Columns::Every).0),
             ["X"],
             "C's 1 against its own 2"
         );
         panel.off_default = false;
         panel.changed = true;
-        let (rows, _) = panel.rows(&logs);
+        let (rows, _) = panel.rows(&logs, Columns::Every);
         assert_eq!(names(&rows), ["Y"]);
         let Row::Param(changed, false) = rows[0] else {
             panic!("A never changed it");
@@ -1703,12 +1827,12 @@ mod tests {
         assert_eq!(changes_text(&changed), "0 / 2");
         panel.changed = false;
         let defaults: Vec<_> = panel
-            .rows(&logs)
+            .rows(&logs, Columns::Every)
             .0
             .iter()
             .filter_map(|row| match row {
                 Row::Param(p, _) => Some((p.name, p.default())),
-                Row::History(..) => None,
+                Row::History(..) | Row::Other(..) => None,
             })
             .collect();
         // A's, which has none, and for a name A lacks the first there is
@@ -1854,6 +1978,148 @@ mod tests {
     }
 
     #[test]
+    fn a_row_unfolds_to_the_logs_with_something_to_tell() {
+        let flight = |values: &[(&str, f64)], changes: &[(u64, &str, f64)]| {
+            let at_boot = values.iter().map(|&(name, value)| (1_000_000, name, value));
+            let records: Vec<_> = at_boot
+                .chain(changes.iter().copied())
+                .map(|(at, name, value)| (at, name, value, None))
+                .collect();
+            loaded(&log(Layout::Current, &records))
+        };
+        let climb = [(60_000_000, "SET", 10.0)];
+        // A to E
+        let flights = [
+            flight(&[("SAME", 1.0), ("SET", 8.0), ("STEADY", 1.0)], &climb),
+            flight(&[("SAME", 1.0), ("SET", 6.0), ("STEADY", 1.0)], &[]),
+            flight(
+                &[("LACK", 4.0), ("SAME", 1.0), ("SET", 8.0), ("STEADY", 2.0)],
+                &climb,
+            ),
+            flight(&[("SAME", 1.0), ("SET", 10.0), ("STEADY", 1.0)], &[]),
+            flight(&[("LACK", 5.0), ("SAME", 1.0), ("STEADY", 1.0)], &[]),
+        ];
+        let logs = flights.each_ref();
+        let mut panel = ParamsPanel::default();
+        let folded = |rows: &[Row<'_>]| rows.iter().all(|row| matches!(row, Row::Param(_, false)));
+        let (rows, _) = panel.rows(&logs, Columns::Every);
+        assert_eq!(names(&rows), ["LACK", "SAME", "SET", "STEADY"]);
+        assert!(folded(&rows) && rows.len() == 4);
+
+        panel.open = ["LACK", "SAME", "SET", "STEADY"].map(String::from).into();
+        let told = |rows: &[Row<'_>]| -> Vec<String> {
+            rows.iter()
+                .map(|row| match row {
+                    Row::Param(joined, unfolded) => format!(
+                        "{}{}",
+                        mark(joined.unfolds(Columns::Every), *unfolded),
+                        joined.name
+                    ),
+                    Row::History(_, step) => format!("step {step}"),
+                    Row::Other(joined, place) => {
+                        let value = joined.params[*place].map(|p| other_value(joined.a(), p));
+                        format!("{place}: {}", value.unwrap_or("none".into()))
+                    }
+                })
+                .collect()
+        };
+        assert_eq!(
+            told(&panel.rows(&logs, Columns::Every).0),
+            [
+                // those that have what A lacks, not those that lack it too
+                "\u{25be}LACK",
+                "2: 4",
+                "4: 5",
+                // nothing to tell
+                " SAME",
+                // A's history, then who differs, changed it as A did, is
+                // apart at boot alone, and lacks it
+                "\u{25be}SET",
+                "step 0",
+                "step 1",
+                "1: 6",
+                "2: 10",
+                "3: 10 *",
+                "4: none",
+                // without a history in A
+                "\u{25be}STEADY",
+                "2: 2",
+            ]
+        );
+        // a pair's rows, and one log's, unfold to A's history alone
+        let (rows, _) = panel.rows(&logs[..2], Columns::Pair);
+        assert_eq!(rows.len(), 5);
+        assert!(!rows.iter().any(|row| matches!(row, Row::Other(..))));
+        assert_eq!(panel.rows(&logs[..1], Columns::One).0.len(), 5);
+    }
+
+    #[test]
+    fn a_log_s_row_tells_its_changes_and_values_apart_at_boot() {
+        let every = view(Columns::Every, 3);
+        let flight = |records: &[(u64, f64)]| {
+            let records: Vec<_> = records
+                .iter()
+                .map(|&(at, value)| (at, "X", value, None))
+                .collect();
+            read_log(&log(Layout::Current, &records))
+        };
+        let steady = flight(&[(1_000_000, 5.0)]);
+        let climb = flight(&[(1_000_000, 1.0), (60_000_000, 5.0)]);
+        let c = &every.sides[2];
+        let line = |a: Option<&Param>, p: &Param| other_line(a, p, &every, c);
+        // its column has all there is of a steady value
+        assert_eq!(line(Some(&steady[0]), &steady[0]), None);
+        assert_eq!(line(None, &steady[0]), None);
+        assert_eq!(
+            line(None, &climb[0]).as_deref(),
+            Some("C 1 at boot, 5 from 1:00")
+        );
+        assert_eq!(
+            line(Some(&climb[0]), &climb[0]).as_deref(),
+            Some("C 1 at boot, 5 from 1:00")
+        );
+        // its default, where A's is another or none
+        let with = |default: Option<f32>| {
+            let mut p = steady[0].clone();
+            p.default = default;
+            p
+        };
+        let (none, one, two) = (with(None), with(Some(1.0)), with(Some(2.0)));
+        assert_eq!(own_default(Some(&one), &one), None);
+        assert_eq!(own_default(Some(&one), &two), Some(2.0));
+        assert_eq!(own_default(Some(&none), &two), Some(2.0));
+        assert_eq!(own_default(None, &two), Some(2.0));
+        assert_eq!(own_default(Some(&one), &none), None);
+        // what the star stands for
+        assert_eq!(
+            line(Some(&climb[0]), &steady[0]).as_deref(),
+            Some("Apart at boot: A 1 at boot, 5 from 1:00; C 5")
+        );
+    }
+
+    #[test]
+    fn a_log_s_row_tells_each_log_s_times_on_its_own_clock() {
+        let mut every = view(Columns::Every, 3);
+        let from = |unix_ms: i64| {
+            Some(TimeBase {
+                gps_start_unix_ms: unix_ms,
+                ms_offset: 0,
+            })
+        };
+        // A began at 08:00 of the day, and C at 09:30
+        every.sides[0].clock = from(8 * 3_600_000);
+        every.sides[2].clock = from(9 * 3_600_000 + 30 * 60_000);
+        let climb = |from: f64| {
+            let records = [(1_000_000, "X", from, None), (60_000_000, "X", 5.0, None)];
+            read_log(&log(Layout::Current, &records)).remove(0)
+        };
+        assert_eq!(
+            other_line(Some(&climb(1.0)), &climb(2.0), &every, &every.sides[2]).as_deref(),
+            Some("Apart at boot: A 1 at boot, 5 from 08:01:00; C 2 at boot, 5 from 09:31:00")
+        );
+    }
+
+    #[test]
     fn every_log_is_compared_from_three_on_until_the_person_chooses() {
         let logs: Vec<OpenLog> = (0..3)
             .map(|place| OpenLog::at(place, std::sync::Arc::new(loaded(&[])), 0.0))
@@ -1895,17 +2161,17 @@ mod tests {
         };
         // the same vehicle, its level found anew between two flights
         let again = flight(1.0, 0.02, 6.0);
-        let (rows, counts) = panel.rows(&[&a, &again]);
+        let (rows, counts) = panel.rows(&[&a, &again], Columns::Pair);
         assert_eq!(names(&rows), ["AHRS_TRIM_X", "WP_SPD"]);
         assert_eq!((counts.differ, counts.own), (2, 0));
 
         let other = flight(2.0, 0.02, 6.0);
-        let (rows, counts) = panel.rows(&[&a, &other]);
+        let (rows, counts) = panel.rows(&[&a, &other], Columns::Pair);
         assert_eq!(names(&rows), ["WP_SPD"]);
         assert_eq!((counts.differ, counts.own), (1, 2));
         assert_eq!(counts.held_back(panel.added), 2);
         panel.added.own = true;
-        let (rows, counts) = panel.rows(&[&a, &other]);
+        let (rows, counts) = panel.rows(&[&a, &other], Columns::Pair);
         assert_eq!(names(&rows), ["AHRS_TRIM_X", "MAV_SYSID", "WP_SPD"]);
         assert_eq!((counts.differ, counts.own), (3, 2));
         assert_eq!(counts.held_back(panel.added), 0);
@@ -1915,14 +2181,17 @@ mod tests {
         let pair = view(Columns::Pair, 2);
         let told = |row: &Row<'_>| match row {
             Row::Param(p, _) => note(p, &pair).unwrap_or_default(),
-            Row::History(..) => String::new(),
+            Row::History(..) | Row::Other(..) => String::new(),
         };
         assert_eq!(
             told(&rows[0]),
             "A 0.01; B 0.02\nEach vehicle's own: calibration and IDs differ from one vehicle to another"
         );
         assert_eq!(told(&rows[2]), "A 10; B 6");
-        assert_eq!(told(&panel.rows(&[&a, &again]).0[0]), "A 0.01; B 0.02");
+        assert_eq!(
+            told(&panel.rows(&[&a, &again], Columns::Pair).0[0]),
+            "A 0.01; B 0.02"
+        );
     }
 
     #[test]
@@ -1952,7 +2221,7 @@ mod tests {
         let mut panel = ParamsPanel::default();
         // off, the table lists every name of either log, and the toggles
         // count what they would show and add
-        let (rows, counts) = panel.rows(&[&a, &b]);
+        let (rows, counts) = panel.rows(&[&a, &b], Columns::Pair);
         assert_eq!(names(&rows).len(), 7);
         assert_eq!(
             counts,
@@ -1966,10 +2235,10 @@ mod tests {
         // on, it narrows to the names both have whose values differ,
         // a recalibrated compass among them and the learned values not
         panel.differences = true;
-        let (rows, _) = panel.rows(&[&a, &b]);
+        let (rows, _) = panel.rows(&[&a, &b], Columns::Pair);
         assert_eq!(names(&rows), ["ATC_RAT_RLL_P", "COMPASS_OFS_X"]);
         panel.added.learned = true;
-        let (rows, counts) = panel.rows(&[&a, &b]);
+        let (rows, counts) = panel.rows(&[&a, &b], Columns::Pair);
         assert_eq!(
             names(&rows),
             [
@@ -1981,14 +2250,14 @@ mod tests {
         );
         assert_eq!(counts.differ, 4);
         panel.added.one_log = true;
-        let (rows, counts) = panel.rows(&[&a, &b]);
+        let (rows, counts) = panel.rows(&[&a, &b], Columns::Pair);
         assert_eq!(names(&rows).len(), 6);
         assert!(names(&rows).contains(&"NEW_NAME".to_string()));
         assert!(names(&rows).contains(&"OLD_NAME".to_string()));
         assert_eq!(counts.differ, 6);
         // the filter narrows the counts too
         panel.set_filter("compass");
-        let (rows, counts) = panel.rows(&[&a, &b]);
+        let (rows, counts) = panel.rows(&[&a, &b], Columns::Pair);
         assert_eq!(names(&rows), ["COMPASS_OFS_X"]);
         assert_eq!(
             counts,
@@ -2001,7 +2270,7 @@ mod tests {
         );
         // without B, Differences is not on screen and narrows nothing
         panel.set_filter("");
-        let (rows, counts) = panel.rows(&[&a]);
+        let (rows, counts) = panel.rows(&[&a], Columns::One);
         assert_eq!(names(&rows).len(), 6);
         assert_eq!(counts, Counts::default());
     }
@@ -2170,7 +2439,7 @@ mod tests {
         panel
             .open
             .extend(["B_ONLY".to_string(), "RTL_ALT".to_string()]);
-        let (rows, _) = panel.rows(&[&a, &b]);
+        let (rows, _) = panel.rows(&[&a, &b], Columns::Pair);
         // B_ONLY, then RTL_ALT and A's history: the value at boot and its
         // one change
         assert_eq!(rows.len(), 4);
@@ -2187,12 +2456,12 @@ mod tests {
         assert!(matches!(rows[2], Row::History(_, 0)));
         assert!(matches!(rows[3], Row::History(_, 1)));
         // without B, A's count alone, and none for a parameter never set
-        let (rows, _) = panel.rows(&[&a]);
+        let (rows, _) = panel.rows(&[&a], Columns::One);
         let Row::Param(alone, true) = rows[0] else {
             panic!("A's history unfolds without B too");
         };
         assert_eq!(changes_text(&alone), "1");
-        let (rows, _) = panel.rows(&[&b]);
+        let (rows, _) = panel.rows(&[&b], Columns::One);
         let Row::Param(only_b, true) = rows[0] else {
             panic!("as A, its history unfolds");
         };
@@ -2220,10 +2489,10 @@ mod tests {
             off_default: true,
             ..ParamsPanel::default()
         };
-        let (rows, _) = panel.rows(&[&a, &b]);
+        let (rows, _) = panel.rows(&[&a, &b], Columns::Pair);
         assert_eq!(names(&rows), ["RTL_ALT"], "A's 2000 against B's default");
         // A alone has no defaults, so the toggle is off screen
-        assert_eq!(names(&panel.rows(&[&a]).0).len(), 2);
+        assert_eq!(names(&panel.rows(&[&a], Columns::One).0).len(), 2);
     }
 
     #[test]
@@ -2250,7 +2519,7 @@ mod tests {
             changed: true,
             ..ParamsPanel::default()
         };
-        assert_eq!(names(&panel.rows(&[&a, &b]).0), ["X", "Y"]);
+        assert_eq!(names(&panel.rows(&[&a, &b], Columns::Pair).0), ["X", "Y"]);
     }
 
     #[test]
