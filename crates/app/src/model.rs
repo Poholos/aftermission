@@ -277,6 +277,29 @@ impl TimedColumns {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LogId(u64);
 
+/// The serial number of an autopilot's board, 96 bits that no two have
+/// alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoardSerial([u32; 3]);
+
+impl BoardSerial {
+    /// The number in one of the messages a log starts with: the board's
+    /// name, then three words of eight hex digits. The name is left out,
+    /// since another build of the firmware may call the same board
+    /// something else.
+    fn from_message(text: &str) -> Option<Self> {
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let [.., _name, x, y, z] = words[..] else {
+            return None;
+        };
+        let word = |word: &str| {
+            let digits = word.len() == 8 && word.bytes().all(|b| b.is_ascii_hexdigit());
+            digits.then(|| u32::from_str_radix(word, 16).ok()).flatten()
+        };
+        Some(Self([word(x)?, word(y)?, word(z)?]))
+    }
+}
+
 /// The id the next log built takes.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -304,6 +327,9 @@ pub struct LoadedLog {
     /// In log order, consecutive repeats of a mode merged.
     pub modes: Vec<ModeChange>,
     pub vehicle: Vehicle,
+    /// The serial number of the autopilot's board, where a message names
+    /// it.
+    board: Option<BoardSerial>,
     pub stats: ScanStats,
     pub track: Track,
     /// `ATT.Yaw` in degrees, which the map's arrow points by; empty for
@@ -382,6 +408,9 @@ impl LoadedLog {
             .records_of(&["MSG"])
             .find_map(|record| Vehicle::from_banner(record.value("Message")?.as_str()?))
             .unwrap_or_default();
+        let board = log
+            .records_of(&["MSG"])
+            .find_map(|record| BoardSerial::from_message(record.value("Message")?.as_str()?));
         let modes = mode_changes(&log, &timeline, vehicle);
         let params = params::read(&log, &timeline);
         let armed = first_arming(&log, &timeline);
@@ -397,6 +426,7 @@ impl LoadedLog {
             armed,
             modes,
             vehicle,
+            board,
             stats: log.stats,
             log,
             track: Track::default(),
@@ -496,6 +526,21 @@ impl LoadedLog {
             let is_id = value.fract() == 0.0 && (1.0..=255.0).contains(&value);
             is_id.then_some(value as u8)
         })
+    }
+
+    /// Whether `other` is a log of the same vehicle, as far as the two
+    /// tell: by the serial numbers of their boards where both name one,
+    /// else by their system IDs, which every vehicle has alike until
+    /// someone sets it. Two logs that tell nothing count as one vehicle's.
+    #[must_use]
+    pub fn same_vehicle(&self, other: &LoadedLog) -> bool {
+        match (self.board, other.board) {
+            (Some(own), Some(others)) => own == others,
+            _ => match (self.sysid(), other.sysid()) {
+                (Some(own), Some(others)) => own == others,
+                _ => true,
+            },
+        }
     }
 
     /// Seconds from the first record's time to the last one's; None for a
@@ -1393,6 +1438,85 @@ mod tests {
 
     fn close(a: &[f64], b: &[f64]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    /// A log of the messages `texts` and, where it has one, the vehicle ID
+    /// `id`.
+    fn named(texts: &[&str], id: Option<f64>) -> LoadedLog {
+        use dflog::access::Value;
+
+        let mut w = dflog::write::LogWriter::new();
+        w.define(1, "MSG", "QZ", &["TimeUS", "Message"]).unwrap();
+        w.define(2, "PARM", "QNff", &["TimeUS", "Name", "Value", "Default"])
+            .unwrap();
+        let at = || Value::U64(1_000_000);
+        for &text in texts {
+            w.record("MSG", &[at(), Value::Str(text.into())]).unwrap();
+        }
+        if let Some(id) = id {
+            let name = Value::Str("MAV_SYSID".into());
+            w.record("PARM", &[at(), name, Value::F64(id), Value::F64(1.0)])
+                .unwrap();
+        }
+        LoadedLog::build(Log::from_bytes(&w.into_bytes()), "x.bin".into())
+    }
+
+    #[test]
+    fn a_board_s_serial_number_is_read_from_the_message_that_ends_in_it() {
+        let log = named(
+            &[
+                "ArduCopter V4.7.0 (0000000)",
+                "ChibiOS: 00000000",
+                "CubeOrange 0041002B 3130510A 37323431",
+                "Other 0041002C 3130510A 37323431",
+            ],
+            None,
+        );
+        let serial = BoardSerial([0x0041_002B, 0x3130_510A, 0x3732_3431]);
+        assert_eq!(log.board, Some(serial), "the first that names one");
+        assert_eq!(loaded().board, None);
+        for text in [
+            // no board before it, a word short, long or not a number, and
+            // more after it
+            "0041002B 3130510A 37323431",
+            "CubeOrange 0041002B 3130510A",
+            "CubeOrange 0041002 3130510A 37323431",
+            "CubeOrange 0041002BB 3130510A 37323431",
+            "CubeOrange +041002B 3130510A 37323431",
+            "CubeOrange 0041002G 3130510A 37323431",
+            "CubeOrange 0041002B 3130510A 37323431 again",
+            "",
+        ] {
+            assert_eq!(BoardSerial::from_message(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn two_logs_are_of_one_vehicle_by_their_boards_and_else_by_their_ids() {
+        const ONE: &str = "CubeOrange 0041002B 3130510A 37323431";
+        const RENAMED: &str = "CubeOrange-Own 0041002B 3130510A 37323431";
+        const OTHER: &str = "CubeOrange 0041002C 3130510A 37323431";
+        let same = |a: &LoadedLog, b: &LoadedLog| {
+            assert_eq!(a.same_vehicle(b), b.same_vehicle(a), "either way round");
+            a.same_vehicle(b)
+        };
+        // the boards go before the IDs, whatever the board is called
+        assert!(same(
+            &named(&[ONE], Some(1.0)),
+            &named(&[RENAMED], Some(2.0))
+        ));
+        assert!(!same(
+            &named(&[ONE], Some(1.0)),
+            &named(&[OTHER], Some(1.0))
+        ));
+        // with a board that one or neither names, the IDs
+        for text in [&[ONE][..], &[]] {
+            assert!(same(&named(text, Some(3.0)), &named(&[], Some(3.0))));
+            assert!(!same(&named(text, Some(3.0)), &named(&[], Some(4.0))));
+            // and with nothing to tell them by, one vehicle
+            assert!(same(&named(text, Some(3.0)), &named(&[], None)));
+        }
+        assert!(same(&named(&[], None), &named(&[], None)));
     }
 
     #[test]

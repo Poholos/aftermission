@@ -65,14 +65,6 @@ impl OpenLog {
     }
 }
 
-/// The log compared with A, as the parameter table is given it each frame.
-#[derive(Debug, Clone, Copy)]
-pub struct Compared<'a> {
-    pub log: &'a LoadedLog,
-    /// What it is called on screen.
-    pub letter: Letter,
-}
-
 /// The logs beside A.
 #[derive(Debug, Default)]
 pub struct Others {

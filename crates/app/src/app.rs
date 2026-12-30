@@ -30,7 +30,7 @@ use crate::map::{self, Fit, MapPanel, OnView};
 use crate::model::{LoadedLog, LogId, Scale};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::order;
-use crate::others::{self, Compared, MAX_LOGS, OpenLog, Other, Others};
+use crate::others::{self, MAX_LOGS, OpenLog, Other, Others};
 use crate::paramfile::{self, ParamFile};
 use crate::params::ParamsPanel;
 #[cfg(feature = "parquet")]
@@ -2424,15 +2424,8 @@ impl AftermissionApp {
                 }
             }
             BottomTab::Parameters => {
-                let Some(a) = logs.first() else {
-                    return;
-                };
-                let b = logs.iter().find(|open| compared == Some(open.log.id));
-                let b = b.map(|b| Compared {
-                    log: &b.log,
-                    letter: b.letter,
-                });
-                if let Some(time) = self.params.show(ui, &a.log, b, &self.settings, rows) {
+                let settings = &self.settings;
+                if let Some(time) = self.params.show(ui, logs, compared, settings, rows) {
                     self.plot.seek(time);
                 }
             }
@@ -5288,10 +5281,66 @@ mod tests {
             }
             harness.get_by_label("Differences").click();
             harness.run();
-            // the calibration, the ID and the speed; the ground pressure
-            // and the hover throttle are learned
-            harness.get_by_label("7 differ");
+            // the speed alone; the calibration and the ID are each
+            // vehicle's own, and the ground pressure and the hover throttle
+            // are learned
+            harness.get_by_label("1 differ");
+            harness.get_by_label_contains("WP_SPD");
+            assert!(harness.query_by_label_contains("COMPASS_OFS_X").is_none());
+            harness.get_by_label("8 more \u{23f7}").click();
+            harness.run();
+            harness.get_by_label("In one log only (0)");
             harness.get_by_label("Learned values (2)");
+            // a tick leaves the menu open for the next
+            harness.get_by_label("Each vehicle's own (6)").click();
+            harness.run();
+            harness.get_by_label("7 differ");
+            harness.get_by_label_contains("COMPASS_OFS_X");
+            harness.get_by_label("2 more \u{23f7}");
+            harness.get_by_label("Learned values (2)").click();
+            harness.run();
+            harness.get_by_label("9 differ");
+            // with all of it added the button still opens, to take some away
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            assert!(harness.query_by_label("Learned values (2)").is_none());
+            harness.get_by_label("0 more \u{23f7}").click();
+            harness.run();
+            harness.get_by_label("Learned values (2)").click();
+            harness.run();
+            harness.get_by_label("7 differ");
+        });
+        // and with nothing to add it does not
+        app.params_mut().set_filter("WP_SPD");
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("1 differ");
+            let button = harness.get_by_label("0 more \u{23f7}");
+            assert!(button.accesskit_node().is_disabled());
+        });
+    }
+
+    #[test]
+    fn the_parameters_toolbar_wraps_whole_in_a_narrow_window() {
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        app.settings.bottom_tab = BottomTab::Parameters;
+        app.open_demo(DemoSet::Fleet, &ctx);
+        wait(&mut app, &ctx);
+        app.params_mut().show_differences();
+        with_ui(&mut app, |harness| {
+            // the widths at which one pane has the window and the row wraps
+            for width in (320..=520u16).step_by(8).map(f32::from) {
+                let margin = 2.0 * KITTEST_MARGIN;
+                harness.set_size(egui::vec2(width + margin, 844.0));
+                harness.run();
+                let edge = KITTEST_MARGIN + width;
+                for label in ["Differences", "1 differ", "8 more \u{23f7}"] {
+                    let rect = harness.get_by_label(label).rect();
+                    assert!(rect.right() <= edge, "{label} at {width}: {rect}");
+                    assert!(rect.height() < 30.0, "{label} at {width}: {rect}");
+                }
+            }
         });
     }
 
@@ -7771,11 +7820,21 @@ mod tests {
             assert!(harness.query_by_label_contains("FENCE_RADIUS").is_none());
             // the speed ends at 10 in both, marked as apart at boot
             harness.get_by_label("10 *");
-            // the learned values wait for their toggle
-            harness.get_by_label("In one log only (0)");
+            // the learned values wait in the menu
             assert!(harness.query_by_label_contains("MOT_THST_HOVER").is_none());
             assert!(harness.query_by_label_contains("BARO1_GND_PRESS").is_none());
+            harness.get_by_label("2 more \u{23f7}").click();
+            harness.run();
+            harness.get_by_label("In one log only (0)");
+            // two flights of one vehicle: nothing is each one's own
+            assert!(
+                harness
+                    .query_by_label_contains("Each vehicle's own")
+                    .is_none()
+            );
             harness.get_by_label("Learned values (2)").click();
+            harness.run();
+            harness.key_press(egui::Key::Escape);
             harness.run();
             harness.get_by_label_contains("MOT_THST_HOVER");
             harness.get_by_label_contains("BARO1_GND_PRESS");
@@ -7784,11 +7843,11 @@ mod tests {
             // is what the toggle shows when turned on again
             harness.get_by_label("Differences").click();
             harness.run();
-            assert!(harness.query_by_label("Learned values (2)").is_none());
+            assert!(harness.query_by_label_contains(" more ").is_none());
             harness.get_by_label("5 differ");
             harness.get_by_label("Differences").click();
             harness.run();
-            harness.get_by_label("Learned values (2)");
+            harness.get_by_label("2 more \u{23f7}");
             harness.get_by_label("5 differ");
             assert!(harness.query_by_label_contains("MOT_THST_HOVER").is_none());
         });

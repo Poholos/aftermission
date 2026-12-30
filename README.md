@@ -210,14 +210,18 @@ The tool is early. What works today:
 - **The compared log in the other panels**, called B here; the app uses
   its own letter, such as Only in C while C is compared. The parameter
   table shows B's values beside A's, and Differences narrows it to the
-  parameters both logs have whose values differ at boot or at the end,
-  with the values the autopilot learns by itself from flight to flight,
-  such as the hover throttle, and the names only one log has, each added
-  by a toggle of its own. What B logs and A does not, such as a newer
-  firmware's messages and fields or those a logging setting adds, is
-  listed under A's types as Only in B, to plot from B alone. With two
-  logs open, the events list can take B's events in at their places, and
-  a second lane over the plot names B's flight modes.
+  parameters both logs have whose values differ at boot or at the end.
+  What it leaves out waits in a menu after the count, such as "2 more",
+  each kind to add: the names only one log has; the values the autopilot learns by
+  itself from flight to flight, such as the hover throttle; and, where
+  the logs are of two vehicles, each vehicle's own calibration, serial
+  numbers and ID. Two logs are of two vehicles where their boards' serial
+  numbers differ or, with a log that names none, their vehicle IDs. What
+  B logs and A does not, such as a newer firmware's messages and fields
+  or those a logging setting adds, is listed under A's types as Only in
+  B, to plot from B alone. With two logs open, the events list can take
+  B's events in at their places, and a second lane over the plot names
+  B's flight modes.
 - **Every open log on the map**: with two logs, B's track is beside A's in
   a lighter orange with a marker of its own. From three on, each track has
   its own color, and its marker an arrow and the log's letter. A legend in
