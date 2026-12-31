@@ -1,4 +1,4 @@
-//! The map: the vehicle's track over OpenStreetMap tiles, with the plot's
+//! The map: the vehicle's track over a tile server's tiles, with the plot's
 //! cursor marked on it by an arrow along the vehicle's heading, and a
 //! view that can follow it. Hovering a track reads a point's time; a
 //! click seeks the plot to it. The tracks of the logs beside A draw under
@@ -8,7 +8,7 @@
 
 use dflog::time::TimeBase;
 use egui::{Color32, Painter, Pos2, Rect, Stroke};
-use walkers::sources::OpenStreetMap;
+use walkers::sources::{OpenStreetMap, TileUrls as _};
 use walkers::{
     HttpOptions, HttpTiles, Map, MapMemory, MercatorProjection, Position, Projection, Projector,
     Tiles, lat_lon,
@@ -20,6 +20,7 @@ use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_in_reach};
 use crate::others::OpenLog;
 use crate::pointer::clicked_at;
 use crate::settings::TimeAxis;
+use crate::tileserver::{Credit, Fault, Server, Urls};
 use crate::timefmt;
 use crate::tracks::{OnScreen, Tracks, View};
 
@@ -33,9 +34,10 @@ pub struct OnView<'a> {
     /// The playhead or the pointer on the plot, on A's clock.
     pub cursor: Option<f64>,
     pub axis: TimeAxis,
-    /// Whether tiles are downloaded from OpenStreetMap; without them the
-    /// tracks draw on a plain background.
-    pub online: bool,
+    /// The server tiles are downloaded from, or what is wrong with its
+    /// address; none with the tiles off. Without tiles the tracks draw on a
+    /// plain background.
+    pub tiles: Option<&'a Result<Server, Fault>>,
     /// Whether the map has the window to itself, as on a phone: the legend
     /// starts out folded there.
     pub alone: bool,
@@ -64,10 +66,24 @@ pub enum Fit {
     Always,
 }
 
+/// What downloads tiles and hands them to the map. On the desktop one that
+/// is done with is dropped on a thread of its own.
+#[cfg(not(target_arch = "wasm32"))]
+type Downloader = Box<dyn Tiles + Send>;
+#[cfg(target_arch = "wasm32")]
+type Downloader = Box<dyn Tiles>;
+
+/// Builds the downloader of a server's tiles.
+type Build = Box<dyn Fn(&Urls, &egui::Context) -> Downloader>;
+
 /// The map's state between frames.
 pub struct MapPanel {
-    /// The tile downloader, while tiles are wanted.
-    tiles: Option<HttpTiles>,
+    /// The tile downloader, while tiles are wanted, and what it was built
+    /// for.
+    tiles: Option<(Urls, Downloader)>,
+    /// Every downloader comes from here, so a test can give one that asks
+    /// no server.
+    build: Build,
     memory: MapMemory,
     /// Set when a log opens or closes, and by the Fit button.
     fit: Fit,
@@ -90,6 +106,7 @@ impl Default for MapPanel {
     fn default() -> Self {
         Self {
             tiles: None,
+            build: Box::new(download),
             memory: MapMemory::default(),
             fit: Fit::Always,
             fitted: None,
@@ -250,15 +267,17 @@ impl MapPanel {
             self.legend = None;
             return None;
         };
-        self.sync_tiles(ui.ctx(), view.online);
+        self.sync_tiles(ui.ctx(), view.tiles);
 
         let center = center(bounds);
         self.fit_to(bounds, ui.available_rect_before_wrap().size());
 
         let shown = in_order(view);
         let several = view.logs.len() > 2;
-        let attribution = self.tiles.as_ref().map(Tiles::attribution);
-        let tiles = self.tiles.as_mut().map(|t| t as &mut dyn Tiles);
+        let tiles = self
+            .tiles
+            .as_mut()
+            .map(|(_, tiles)| tiles.as_mut() as &mut dyn Tiles);
         // the wheel over the legend scrolls its rows
         let on_legend = self
             .legend
@@ -305,8 +324,13 @@ impl MapPanel {
         } else {
             self.followed = None;
         }
-        if let Some(attribution) = attribution {
-            credit(ui, rect, &attribution);
+        match view.tiles {
+            None => {}
+            Some(Ok(server)) => credit(ui, rect, &server.credit),
+            Some(Err(_)) => {
+                let text = egui::RichText::new(NOT_USABLE).color(ui.visuals().warn_fg_color);
+                in_corner(ui, rect, text).on_hover_text(NOT_USABLE_HINT);
+            }
         }
         self.legend = None;
         if several {
@@ -442,23 +466,71 @@ impl MapPanel {
     /// How many tiles are downloading, or None with tiles off; for tests.
     #[cfg(test)]
     pub(crate) fn tiles_in_progress(&self) -> Option<usize> {
-        self.tiles.as_ref().map(|tiles| tiles.stats().in_progress)
+        self.tiles
+            .as_ref()
+            .map(|(_, tiles)| tiles.stats().in_progress)
     }
 
-    /// Start or stop downloading tiles, as `online` asks.
-    fn sync_tiles(&mut self, ctx: &egui::Context, online: bool) {
-        match (&self.tiles, online) {
-            (None, true) => {
-                self.tiles = Some(HttpTiles::with_options(
-                    OpenStreetMap,
-                    http_options(),
-                    ctx.clone(),
-                ));
-            }
-            (Some(_), false) => self.tiles = None,
-            _ => {}
+    /// Build every downloader from here on with `build`; for tests, which
+    /// are to ask no server.
+    #[cfg(test)]
+    pub(crate) fn build_with(
+        &mut self,
+        build: impl Fn(&Urls, &egui::Context) -> Downloader + 'static,
+    ) {
+        self.build = Box::new(build);
+    }
+
+    /// Ask again for the tiles in view: walkers never does for one that
+    /// failed, so the next frame starts a new downloader.
+    pub fn reload_tiles(&mut self) {
+        if let Some((_, tiles)) = self.tiles.take() {
+            retire(tiles);
         }
     }
+
+    /// Have a downloader for the server in `wanted`, or none where there is
+    /// none to ask. One built for the same tiles stays.
+    fn sync_tiles(&mut self, ctx: &egui::Context, wanted: Option<&Result<Server, Fault>>) {
+        let wanted = wanted
+            .and_then(|server| server.as_ref().ok())
+            .map(|server| &server.urls);
+        if self.tiles.as_ref().map(|(urls, _)| urls) == wanted {
+            return;
+        }
+        self.reload_tiles();
+        self.tiles = wanted.map(|urls| (urls.clone(), (self.build)(urls, ctx)));
+    }
+}
+
+/// Said on the map while the tiles are on and there is no server to ask.
+pub const NOT_USABLE: &str = "The tile server's address is not usable";
+/// The hover text of [`NOT_USABLE`].
+const NOT_USABLE_HINT: &str = "View > Tile server says what is wrong with it";
+
+/// A downloader of the tiles at `urls`.
+fn download(urls: &Urls, ctx: &egui::Context) -> Downloader {
+    Box::new(HttpTiles::with_options(
+        urls.clone(),
+        http_options(),
+        ctx.clone(),
+    ))
+}
+
+/// Drop `tiles` where nothing waits for it: walkers ends its own thread
+/// first, which a lookup of a server's name holds up for as long as it runs.
+#[cfg(not(target_arch = "wasm32"))]
+fn retire(tiles: Downloader) {
+    // without a thread to spare it is dropped here, with the closure
+    let _ = std::thread::Builder::new()
+        .name("retire-tiles".to_string())
+        .spawn(move || drop(tiles));
+}
+
+/// In the browser nothing waits.
+#[cfg(target_arch = "wasm32")]
+fn retire(tiles: Downloader) {
+    drop(tiles);
 }
 
 /// What `track` was read from, and how long it is.
@@ -496,7 +568,7 @@ fn legend_rows<'a>(view: &OnView<'a>) -> Vec<legend::Row<'a>> {
 
 /// OpenStreetMap's tile usage policy asks for an identifying user agent
 /// and a cache that honors the tiles' expiry; the cache sits beside the
-/// app's settings.
+/// app's settings. Other servers get the same.
 #[cfg(not(target_arch = "wasm32"))]
 fn http_options() -> HttpOptions {
     HttpOptions {
@@ -518,9 +590,16 @@ fn http_options() -> HttpOptions {
     HttpOptions::default()
 }
 
-/// The tiles' attribution in the bottom right corner of the map in
-/// `rect`, a link to its page.
-fn credit(ui: &mut egui::Ui, rect: Rect, attribution: &walkers::sources::Attribution) {
+/// The tiles' credit in the bottom right corner of the map in `rect`:
+/// OpenStreetMap's a link to its page, another as typed.
+fn credit(ui: &mut egui::Ui, rect: Rect, credit: &Credit) {
+    let attribution = match credit {
+        Credit::OpenStreetMap => OpenStreetMap.attribution(),
+        Credit::Typed(text) => {
+            in_corner(ui, rect, egui::RichText::new(text));
+            return;
+        }
+    };
     let text = format!("\u{a9} {}", attribution.text);
     let size = egui::vec2(11.0 + 6.0 * text.len() as f32, 16.0);
     let rect = egui::Rect::from_min_size(rect.right_bottom() - size - egui::vec2(4.0, 4.0), size);
@@ -530,6 +609,26 @@ fn credit(ui: &mut egui::Ui, rect: Rect, attribution: &walkers::sources::Attribu
         rect,
         crate::style::link(egui::RichText::new(text).small(), attribution.url),
     );
+}
+
+/// `text` in the bottom right corner of the map in `rect`, cut short where
+/// the map is narrower, and then whole on hover.
+fn in_corner(ui: &mut egui::Ui, rect: Rect, text: egui::RichText) -> egui::Response {
+    let text = text.small();
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let galley =
+        ui.painter()
+            .layout_no_wrap(text.text().to_string(), font, ui.visuals().text_color());
+    let room = egui::vec2((rect.width() - 8.0).max(0.0), f32::INFINITY);
+    // a point more than the text, so rounding does not cut it
+    let size = (galley.size() + egui::vec2(11.0, 3.0)).min(room);
+    let rect = Rect::from_min_size(rect.right_bottom() - size - egui::vec2(4.0, 4.0), size);
+    ui.painter()
+        .rect_filled(rect, 3.0, ui.visuals().window_fill.gamma_multiply(0.85));
+    ui.put(
+        rect.shrink2(egui::vec2(5.0, 0.0)),
+        egui::Label::new(text).selectable(false).truncate(),
+    )
 }
 
 /// The middle of `bounds`.
@@ -827,12 +926,69 @@ fn arrow(at: Pos2, heading: f64) -> [Pos2; 4] {
     ]
 }
 
+/// Downloaders that ask no server, for tests that draw with the tiles on.
+#[cfg(test)]
+pub(crate) mod stand_in {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use walkers::sources::{Attribution, TileUrls as _};
+    use walkers::{TileId, TilePiece};
+
+    use super::{Downloader, MapPanel, Tiles, Urls};
+
+    /// Draws nothing, and takes `drop_time` to drop.
+    struct StandIn {
+        urls: Urls,
+        drop_time: Duration,
+    }
+
+    impl Tiles for StandIn {
+        fn at(&mut self, _: TileId) -> Option<TilePiece> {
+            None
+        }
+
+        fn attribution(&self) -> Attribution {
+            self.urls.attribution()
+        }
+
+        fn tile_size(&self) -> u32 {
+            256
+        }
+    }
+
+    impl Drop for StandIn {
+        fn drop(&mut self) {
+            std::thread::sleep(self.drop_time);
+        }
+    }
+
+    /// Have `map` build stand-ins from here on. Returns what each was built
+    /// for, in order.
+    pub(crate) fn on(map: &mut MapPanel, drop_time: Duration) -> Rc<RefCell<Vec<Urls>>> {
+        let built = Rc::new(RefCell::new(Vec::new()));
+        let log = Rc::clone(&built);
+        map.build_with(move |urls, _| -> Downloader {
+            log.borrow_mut().push(urls.clone());
+            Box::new(StandIn {
+                urls: urls.clone(),
+                drop_time,
+            })
+        });
+        built
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::platform::Platform;
     use crate::pointer::finger;
+    use crate::tileserver::{Chosen, Deepest, TileServer};
     use egui_kittest::kittest::Queryable as _;
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn the_view_fits_the_track() {
@@ -901,6 +1057,8 @@ mod tests {
         cursor: Option<f64>,
         follow: bool,
         alone: bool,
+        /// The server tiles come from, with the tiles on.
+        server: Option<TileServer>,
         asked: Option<Asked>,
     }
 
@@ -913,6 +1071,7 @@ mod tests {
                 cursor: None,
                 follow: false,
                 alone: false,
+                server: None,
                 asked: None,
             }
         }
@@ -936,7 +1095,7 @@ mod tests {
             compared: logs.get(compared).map(|on| on.log.id),
             cursor,
             axis: TimeAxis::Boot,
-            online: false,
+            tiles: None,
             alone: false,
         }
     }
@@ -951,8 +1110,11 @@ mod tests {
             .build_ui_state(
                 |ui, bench: &mut Bench| {
                     let logs = on_map(&bench.logs);
+                    let server = bench.server.as_ref();
+                    let server = server.map(|server| server.server(Platform::Desktop));
                     let view = OnView {
                         alone: bench.alone,
+                        tiles: server.as_ref(),
                         ..on_view(&logs, bench.compared, bench.cursor)
                     };
                     let asked = bench.map.show(ui, &view, &mut bench.follow);
@@ -997,6 +1159,183 @@ mod tests {
     fn click_point(harness: &mut OnBench, place: usize, i: usize) {
         let at = drawn_at(harness, place, i);
         click_at(harness, at);
+    }
+
+    fn another(address: &str) -> TileServer {
+        TileServer {
+            chosen: Chosen::Another,
+            address: address.to_string(),
+            ..TileServer::default()
+        }
+    }
+
+    const ADDRESS: &str = "https://example.com/{z}/{x}/{y}.png";
+
+    /// The map of a log with tiles from `server`, or from the stand-ins it
+    /// builds for it, and what each of those was built for.
+    fn with_server(server: TileServer) -> (OnBench, std::rc::Rc<std::cell::RefCell<Vec<Urls>>>) {
+        let log = LoadedLog::build(
+            dflog::Log::from_bytes(&crate::model::testlog::bytes()),
+            "test.bin".into(),
+        );
+        let mut bench = Bench {
+            server: Some(server),
+            ..Bench::new(vec![(Arc::new(log), 0.0)])
+        };
+        let built = stand_in::on(&mut bench.map, Duration::ZERO);
+        (harness(bench), built)
+    }
+
+    #[test]
+    fn a_downloader_is_built_for_another_server_and_when_asked_and_not_otherwise() {
+        let (mut harness, built) = with_server(TileServer::default());
+        let count = || built.borrow().len();
+        assert_eq!(*built.borrow(), [Urls::OpenStreetMap]);
+        harness.run_steps(3);
+        assert_eq!(count(), 1);
+
+        harness.state_mut().server = Some(another(ADDRESS));
+        harness.run_steps(3);
+        assert_eq!(count(), 2);
+        assert!(matches!(built.borrow()[1], Urls::Another { .. }));
+
+        // a credit says nothing of where tiles come from
+        harness.state_mut().server.as_mut().unwrap().credit = "Example Maps".into();
+        harness.run_steps(3);
+        assert_eq!(count(), 2);
+        harness.get_by_label("Example Maps");
+
+        harness.state_mut().server.as_mut().unwrap().deepest = Deepest::from(12);
+        harness.run_steps(3);
+        assert_eq!(count(), 3);
+
+        harness.state_mut().map.reload_tiles();
+        harness.run_steps(3);
+        assert_eq!(count(), 4);
+        assert_eq!(built.borrow()[2], built.borrow()[3], "for the same tiles");
+
+        // off, there is none, and asking for them afresh builds none
+        harness.state_mut().server = None;
+        harness.run_steps(3);
+        harness.state_mut().map.reload_tiles();
+        harness.run_steps(3);
+        assert!(harness.state().map.tiles.is_none());
+        assert_eq!(count(), 4);
+        assert!(harness.query_by_label("Example Maps").is_none());
+    }
+
+    #[test]
+    fn an_address_that_is_not_usable_draws_no_tiles_and_says_so() {
+        let (mut harness, built) = with_server(another("example.com/{z}/{x}/{y}"));
+        assert!(harness.state().map.tiles.is_none());
+        assert!(built.borrow().is_empty(), "and OpenStreetMap least of all");
+        harness.get_by_label(NOT_USABLE).hover();
+        harness.run_steps(20);
+        harness.get_by_label(NOT_USABLE_HINT);
+
+        // one that was good and is no longer drops its downloader
+        harness.state_mut().server = Some(another(ADDRESS));
+        harness.run();
+        assert!(harness.query_by_label(NOT_USABLE).is_none());
+        assert_eq!(built.borrow().len(), 1);
+        harness.state_mut().server = Some(another("nonsense"));
+        harness.run();
+        assert!(harness.state().map.tiles.is_none());
+        assert_eq!(built.borrow().len(), 1);
+
+        // with the tiles off the address is not in use
+        harness.state_mut().server = None;
+        harness.run();
+        assert!(harness.query_by_label(NOT_USABLE).is_none());
+    }
+
+    #[test]
+    fn a_credit_is_in_the_corner_as_typed_and_cut_short_on_a_narrow_map() {
+        let (mut harness, _) = with_server(another(ADDRESS));
+        // empty, the server's name
+        let label = harness.get_by_label("example.com").rect();
+        let map = harness.ctx.content_rect();
+        assert!(map.contains_rect(label), "{label:?}");
+        assert!(map.right() - label.right() < 30.0 && map.bottom() - label.bottom() < 30.0);
+
+        // wide letters, which a guess from the text's length would cut
+        for text in ["W W W W W W W W W W", "\u{a9} Example Maps, 2026"] {
+            harness.state_mut().server.as_mut().unwrap().credit = text.into();
+            harness.run();
+            harness.get_by_label(text).hover();
+            harness.run_steps(20);
+            assert_eq!(harness.query_all_by_label(text).count(), 1, "cut: {text}");
+        }
+
+        harness.hover_at(Pos2::ZERO);
+        let long = "Example Maps and everyone who gave them something. ".repeat(6);
+        harness.state_mut().server.as_mut().unwrap().credit = long.clone();
+        harness.run();
+        let long = long.trim();
+        let label = harness.get_by_label(long).rect();
+        assert!(map.contains_rect(label), "{label:?}");
+        harness.get_by_label(long).hover();
+        harness.run_steps(20);
+        assert_eq!(
+            harness.query_all_by_label(long).count(),
+            2,
+            "whole on hover"
+        );
+    }
+
+    #[test]
+    fn openstreetmaps_credit_is_a_link_of_the_size_it_always_had() {
+        let (mut harness, _) = with_server(TileServer::default());
+        let text = "\u{a9} OpenStreetMap contributors";
+        let rect = harness.get_by_label(text).rect();
+        let map = harness.ctx.content_rect();
+        assert!(map.contains_rect(rect));
+        let boxes: Vec<Rect> = harness
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(shape) => Some(shape.rect),
+                _ => None,
+            })
+            .filter(|painted| painted.contains_rect(rect) && painted.height() < 20.0)
+            .collect();
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        assert_eq!(boxes[0].size(), egui::vec2(185.0, 16.0));
+        harness.get_by_label(text).click();
+        let mut opened = None;
+        for _ in 0..4 {
+            harness.step();
+            for command in &harness.output().platform_output.commands {
+                if let egui::OutputCommand::OpenUrl(open) = command {
+                    opened = Some(open.url.clone());
+                }
+            }
+        }
+        assert_eq!(
+            opened.as_deref(),
+            Some("https://www.openstreetmap.org/copyright")
+        );
+    }
+
+    #[test]
+    fn a_downloader_slow_to_drop_does_not_hold_the_window_up() {
+        let (mut harness, _) = with_server(TileServer::default());
+        let slow = Duration::from_secs(2);
+        let built = stand_in::on(&mut harness.state_mut().map, slow);
+        harness.state_mut().map.reload_tiles();
+        harness.run();
+        assert_eq!(built.borrow().len(), 1);
+
+        let begun = Instant::now();
+        harness.state_mut().map.reload_tiles();
+        harness.step();
+        harness.state_mut().server = Some(another(ADDRESS));
+        harness.step();
+        assert_eq!(built.borrow().len(), 3);
+        harness.state_mut().server = None;
+        harness.step();
+        assert!(begun.elapsed() < slow, "{:?}", begun.elapsed());
     }
 
     #[test]

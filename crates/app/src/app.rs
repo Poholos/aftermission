@@ -37,10 +37,12 @@ use crate::params::ParamsPanel;
 use crate::parquetdir;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::picks::{Choices, Group, Outcome, Picks, ReadFile, Via};
+use crate::platform::Platform;
 use crate::playback::{Playback, Speed, Step};
 use crate::plot::{Hints, PlotB, PlotPanel};
 use crate::settings::{BottomTab, Settings, TimeAxis};
 use crate::style;
+use crate::tileserver::{self, Answer, TileWindow};
 use crate::timefmt;
 use crate::timeline::Timeline;
 use crate::tree;
@@ -397,6 +399,8 @@ pub struct AftermissionApp {
     /// fold again when it is cleared.
     filter_was_active: bool,
     about_open: bool,
+    /// The window that names the map's tile server, while it is open.
+    tile_window: Option<TileWindow>,
     /// A close was held while an export ran; the next one closes.
     close_held: bool,
     /// The files the browser hands the page, picked or dropped.
@@ -1313,13 +1317,14 @@ impl AftermissionApp {
 
     /// Whether Ctrl+W asks to close the log, which [`Self::close`] may
     /// still refuse. Not in a text field, where the key deletes a word,
-    /// nor under an export's window or About, which the key would seem to
-    /// be for. In the browser it closes the tab, so there it is not the
-    /// app's.
+    /// nor under an export's window, the tile server's or About, which the
+    /// key would seem to be for. In the browser it closes the tab, so there
+    /// it is not the app's.
     fn close_key(&self, platform: Platform, ctx: &Context) -> bool {
         platform == Platform::Desktop
             && !self.exporting()
             && !self.about_open
+            && self.tile_window.is_none()
             && !ctx.text_edit_focused()
             && ctx.input_mut(|i| i.consume_shortcut(&CLOSE_SHORTCUT))
     }
@@ -1650,7 +1655,7 @@ impl AftermissionApp {
             let mut status_below = buttons && room == Room::One;
             egui::MenuBar::new().ui(ui, |ui| {
                 self.file_menu(ui);
-                self.view_menu(ui, room);
+                self.view_menu(ui, platform, room);
                 self.help_menu(ui);
                 ui.separator();
                 if buttons {
@@ -1705,6 +1710,7 @@ impl AftermissionApp {
             }
         });
         self.about_ui(&ctx);
+        self.tile_window_ui(&ctx, platform);
         self.csv_dialog_ui(&ctx);
         self.param_dialog_ui(&ctx);
         #[cfg(feature = "parquet")]
@@ -1896,7 +1902,7 @@ impl AftermissionApp {
         });
     }
 
-    fn view_menu(&mut self, ui: &mut egui::Ui, room: Room) {
+    fn view_menu(&mut self, ui: &mut egui::Ui, platform: Platform, room: Room) {
         ui.menu_button("View", |ui| {
             ui.menu_button("Theme", |ui| {
                 use egui::ThemePreference;
@@ -1915,8 +1921,8 @@ impl AftermissionApp {
             });
             // What shows only beside a log waits for one: on the start
             // screen a choice here would change nothing in sight. The
-            // theme shows there, and the map's tiles are to turn off
-            // before a log asks for any.
+            // theme shows there, and the map's tiles are to turn off, or
+            // their server to name, before a log asks for any.
             let has_log = self.log.is_some();
             ui.add_enabled_ui(has_log, |ui| {
                 ui.menu_button("Time axis", |ui| {
@@ -1946,16 +1952,49 @@ impl AftermissionApp {
             if item(ui, &mut shown, "Events and parameters") {
                 self.set_events(shown, room);
             }
-            ui.checkbox(&mut self.settings.online_tiles, TILES_ITEM)
-                .on_hover_text(
-                    "Off, the track draws on a plain background and nothing is downloaded",
-                );
+            self.tile_items(ui, platform);
             ui.separator();
             if ui.button("Clear plot").clicked() {
                 ui.close();
                 self.plot.clear();
             }
         });
+    }
+
+    /// The View menu's items for the map's tiles.
+    fn tile_items(&mut self, ui: &mut egui::Ui, platform: Platform) {
+        let server = self.settings.tile_server.server(platform);
+        let item = tiles_item(&self.settings.tile_server.name(platform));
+        ui.checkbox(&mut self.settings.online_tiles, item)
+            .on_hover_text("Off, the track draws on a plain background and nothing is downloaded");
+        if ui
+            .button(format!("{}\u{2026}", tileserver::TITLE))
+            .on_hover_text("Where the map's tiles come from")
+            .clicked()
+        {
+            ui.close();
+            // one that is open keeps what was typed in it
+            self.tile_window
+                .get_or_insert_with(|| TileWindow::new(&self.settings.tile_server));
+        }
+        let held = if self.log.is_none() {
+            Some(NEED_LOG)
+        } else if !self.settings.online_tiles {
+            Some("The map's tiles are off")
+        } else if server.is_err() {
+            Some(map::NOT_USABLE)
+        } else {
+            None
+        };
+        if ui
+            .add_enabled(held.is_none(), egui::Button::new(RELOAD_TILES))
+            .on_hover_text(RELOAD_TILES_HINT)
+            .on_disabled_hover_text(held.unwrap_or_default())
+            .clicked()
+        {
+            ui.close();
+            self.map.reload_tiles();
+        }
     }
 
     fn help_menu(&mut self, ui: &mut egui::Ui) {
@@ -2277,12 +2316,13 @@ impl AftermissionApp {
     /// The map of `logs`. The log asked for in the legend is returned, to
     /// compare once the panels have drawn.
     fn map_ui(&mut self, ui: &mut egui::Ui, logs: &[OpenLog], room: Room) -> Option<PairAction> {
+        let server = self.settings.tile_server.server(Platform::HERE);
         let view = OnView {
             logs,
             compared: self.others.compared().map(|b| b.log.id),
             cursor: self.plot.cursor,
             axis: self.settings.time_axis,
-            online: self.settings.online_tiles,
+            tiles: self.settings.online_tiles.then_some(&server),
             alone: room == Room::One,
         };
         match self.map.show(ui, &view, &mut self.settings.follow_map)? {
@@ -2573,6 +2613,27 @@ impl AftermissionApp {
                 ui.label("Copyright 2026 Poholos. Licensed under the AGPL-3.0-only; commercial licenses available.");
                 ui.add(style::link(REPOSITORY, REPOSITORY));
             });
+    }
+
+    /// The window that names the map's tile server. Applying a change to
+    /// the server in use turns the tiles on, since that is what it was
+    /// named for; one to its credit, or to an address kept for later,
+    /// leaves tiles that are off as they are.
+    fn tile_window_ui(&mut self, ctx: &Context, platform: Platform) {
+        let Some(window) = &mut self.tile_window else {
+            return;
+        };
+        match window.show(ctx, platform, &self.settings.tile_server) {
+            Answer::Open => {}
+            Answer::Cancel => self.tile_window = None,
+            Answer::Apply(server) => {
+                if !server.asks_as(&self.settings.tile_server) {
+                    self.settings.online_tiles = true;
+                }
+                self.settings.tile_server = server;
+                self.tile_window = None;
+            }
+        }
     }
 
     /// The choices before a CSV export, then the save dialog.
@@ -3489,14 +3550,11 @@ const OPEN_FOR: &str = "For a dataflash .bin log from an ArduPilot flight contro
 /// like sending it.
 const PRIVACY: &str = "Your log stays on this device. It is read in this browser tab and is not \
                        uploaded.";
-/// What does leave the browser once a log is open, said with
-/// [`PRIVACY`] so that line does not promise more than it keeps: the
-/// tiles asked for show their server where the vehicle was. Not said
-/// once the tiles are off, when it would no longer be true.
-const TILES_NOTE: &str = "The map does ask OpenStreetMap for tiles of the area flown. View > Map \
-                          tiles from OpenStreetMap turns that off.";
-/// The View menu's item for the map's tiles, which [`TILES_NOTE`] names.
-const TILES_ITEM: &str = "Map tiles from OpenStreetMap";
+/// The View menu's item that starts the tiles over.
+const RELOAD_TILES: &str = "Reload map tiles";
+/// The hover text of [`RELOAD_TILES`].
+const RELOAD_TILES_HINT: &str =
+    "Asks again for tiles that did not come. Tiles kept on disk are not asked for again.";
 /// The start screen's button for the demo flight.
 const DEMO_LABEL: &str = "Try the demo";
 /// The hover text of [`DEMO_LABEL`].
@@ -3555,32 +3613,29 @@ const START_TITLE_SIZE: f32 = 28.0;
 /// points.
 const START_MARGIN: f32 = 12.0;
 
-/// Where the app runs, for what the start screen says of each and the
-/// keys it takes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Platform {
-    Desktop,
-    Browser,
+/// The View menu's item for the map's tiles, which come from `server`.
+fn tiles_item(server: &str) -> String {
+    format!("Map tiles from {server}")
 }
 
-impl Platform {
-    /// The one this build is for.
-    const HERE: Self = if cfg!(target_arch = "wasm32") {
-        Self::Browser
-    } else {
-        Self::Desktop
-    };
+/// What does leave the browser once a log is open, said with [`PRIVACY`]
+/// so that line does not promise more than it keeps: the tiles asked for
+/// show their `server` where the vehicle was. Not said once the tiles are
+/// off, when it would no longer be true.
+fn tiles_note(server: &str) -> String {
+    let item = tiles_item(server);
+    format!("The map does ask {server} for tiles of the area flown. View > {item} turns that off.")
 }
 
 /// The lines under the start screen's main button. In the browser the
 /// privacy lines come next, in view when the file chooser opens: where
 /// the log goes, and what the map asks for while its tiles are on.
-fn open_lines(platform: Platform, settings: &Settings) -> Vec<&'static str> {
-    let mut lines = vec![OPEN_FOR];
+fn open_lines(platform: Platform, settings: &Settings) -> Vec<String> {
+    let mut lines = vec![OPEN_FOR.to_string()];
     if platform == Platform::Browser {
-        lines.push(PRIVACY);
+        lines.push(PRIVACY.to_string());
         if settings.online_tiles {
-            lines.push(TILES_NOTE);
+            lines.push(tiles_note(&settings.tile_server.name(platform)));
         }
     }
     lines
@@ -3661,6 +3716,7 @@ mod tests {
     use crate::demo;
     use crate::picks::Picked;
     use crate::picks::testpicks::{chosen, dropped, files};
+    use crate::tileserver::{Chosen, TileServer};
     use egui_kittest::{
         Harness,
         kittest::{NodeT, Queryable},
@@ -3764,7 +3820,7 @@ mod tests {
             harness.get_by_label(OPEN_LABEL);
             harness.get_by_label_contains("Or drop a log onto the window, or press ");
             let lines = open_lines(Platform::Desktop, &Settings::default());
-            for line in lines.iter().chain(&[FORMATS_HINT]) {
+            for line in lines.iter().map(String::as_str).chain([FORMATS_HINT]) {
                 harness.get_by_label(line);
             }
             for (label, format) in [
@@ -3862,8 +3918,28 @@ mod tests {
         };
         assert_eq!(
             open_lines(Platform::Browser, &tiles_on),
-            [OPEN_FOR, PRIVACY, TILES_NOTE]
+            [
+                OPEN_FOR,
+                PRIVACY,
+                "The map does ask OpenStreetMap for tiles of the area flown. View > Map \
+                 tiles from OpenStreetMap turns that off."
+            ]
         );
+        // it names the server chosen, and nothing of a key in its address
+        for (address, name) in [
+            ("https://example.com?key=abc&at={z}/{x}/{y}", "example.com"),
+            ("https://example.com/abc/{z}/{x}", "another server"),
+            ("https://abc@example.com/{z}/{x}/{y}", "another server"),
+        ] {
+            let elsewhere = Settings {
+                tile_server: another(address),
+                ..Settings::default()
+            };
+            let lines = open_lines(Platform::Browser, &elsewhere);
+            assert_eq!(lines[2], tiles_note(name));
+            assert!(lines[2].contains(&tiles_item(name)));
+            assert!(!lines[2].contains("abc"));
+        }
         // with the tiles off the map asks for nothing, and nothing says it does
         assert_eq!(
             open_lines(Platform::Browser, &tiles_off),
@@ -3882,10 +3958,6 @@ mod tests {
             "Or drop a log onto the window, or press Ctrl+O. Several dropped or chosen \
              together open to compare."
         );
-        assert!(
-            TILES_NOTE.contains(TILES_ITEM),
-            "the note names the menu's item"
-        );
         // the item is there to untick before a log is open
         let mut app = AftermissionApp::default();
         with_ui(&mut app, |harness| {
@@ -3893,11 +3965,318 @@ mod tests {
             harness.run();
             assert!(
                 !harness
-                    .get_by_label(TILES_ITEM)
+                    .get_by_label("Map tiles from OpenStreetMap")
                     .accesskit_node()
                     .is_disabled()
             );
         });
+    }
+
+    fn another(address: &str) -> TileServer {
+        TileServer {
+            chosen: Chosen::Another,
+            address: address.to_string(),
+            ..TileServer::default()
+        }
+    }
+
+    const ADDRESS: &str = "https://example.com/{z}/{x}/{y}.png";
+
+    /// The app at `platform`, which a page's tests can look at too.
+    fn on_platform(platform: Platform, app: AftermissionApp) -> Harness<'static, AftermissionApp> {
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .build_ui_state(
+                move |ui, app: &mut AftermissionApp| app.show_on(platform, ui),
+                app,
+            );
+        harness.run();
+        harness
+    }
+
+    /// Open View > Tile server.
+    fn open_tile_window(harness: &mut Harness<'_, AftermissionApp>) {
+        press(harness, "View");
+        press(harness, "Tile server\u{2026}");
+        assert!(harness.state().tile_window.is_some());
+    }
+
+    /// Type `text` in the window's field called `field`, in place of what
+    /// is there.
+    fn retype(harness: &mut Harness<'_, AftermissionApp>, field: &str, text: &str) {
+        let node = |harness: &Harness<'_, AftermissionApp>| {
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+                .rect()
+                .center()
+        };
+        let at = node(harness);
+        click_at(harness, at);
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness.key_press(egui::Key::Backspace);
+        harness.run();
+        harness
+            .get_by_role_and_label(egui::accesskit::Role::TextInput, field)
+            .type_text(text);
+        harness.run();
+    }
+
+    fn held(harness: &Harness<'_, AftermissionApp>, button: &str) -> bool {
+        harness.get_by_label(button).accesskit_node().is_disabled()
+    }
+
+    const CREDIT: &str = "Credit, shown in the map's corner";
+
+    #[test]
+    fn a_tile_server_is_named_from_the_start_screen_on() {
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        let mut harness = on_platform(Platform::Desktop, app);
+        open_tile_window(&mut harness);
+        // nothing has changed yet, and looking changes nothing
+        assert!(held(&harness, "Apply"));
+        // the other server's fields are for when it is chosen
+        assert!(
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, "Address")
+                .accesskit_node()
+                .is_disabled()
+        );
+        press(&mut harness, "Cancel");
+        assert!(harness.state().tile_window.is_none());
+        assert!(!harness.state().settings.online_tiles);
+        // its close button is a Cancel too
+        open_tile_window(&mut harness);
+        press(&mut harness, "Another server");
+        retype(&mut harness, "Address", ADDRESS);
+        // asked for again, the open window keeps what was typed; the strip
+        // of the menu's button above the window is what can be clicked
+        let view = harness.get_by_label("View").rect();
+        click_at(&mut harness, view.center_top() + egui::vec2(0.0, 3.0));
+        harness.run();
+        press(&mut harness, "Tile server\u{2026}");
+        assert!(!held(&harness, "Apply"));
+        assert!(harness.query_all_by_value(ADDRESS).count() > 0);
+        press(&mut harness, "Close window");
+        assert!(harness.state().tile_window.is_none());
+        assert_eq!(harness.state().settings.tile_server, TileServer::default());
+
+        open_tile_window(&mut harness);
+        press(&mut harness, "Another server");
+        harness.get_by_label("Type the server's address");
+        assert!(held(&harness, "Apply"));
+        retype(&mut harness, "Address", "https://example.com/{z}/{x}");
+        harness.get_by_label("The address has no {y}");
+        assert!(held(&harness, "Apply"));
+        retype(
+            &mut harness,
+            "Address",
+            " https://example.com/{z}/{x}/{y}.png ",
+        );
+        retype(&mut harness, CREDIT, "Example Maps");
+        assert!(!held(&harness, "Apply"));
+        // nothing is used before Apply
+        assert_eq!(harness.state().settings.tile_server, TileServer::default());
+
+        press(&mut harness, "Apply");
+        let expected = TileServer {
+            credit: "Example Maps".into(),
+            ..another(ADDRESS)
+        };
+        let settings = &harness.state().settings;
+        assert_eq!(settings.tile_server, expected);
+        assert!(settings.online_tiles, "it was named to be used");
+        assert!(harness.state().tile_window.is_none());
+        press(&mut harness, "View");
+        harness.get_by_label("Map tiles from example.com");
+    }
+
+    #[test]
+    fn only_a_change_to_the_server_in_use_turns_the_tiles_on() {
+        let start = |server: TileServer| {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            app.settings.tile_server = server;
+            let mut harness = on_platform(Platform::Desktop, app);
+            open_tile_window(&mut harness);
+            harness
+        };
+        let on = |harness: &Harness<'_, AftermissionApp>| {
+            assert!(harness.state().tile_window.is_none(), "applied");
+            harness.state().settings.online_tiles
+        };
+
+        // the credit alone
+        let mut harness = start(another(ADDRESS));
+        retype(&mut harness, CREDIT, "Example Maps");
+        press(&mut harness, "Apply");
+        assert!(!on(&harness));
+        assert_eq!(harness.state().settings.tile_server.credit, "Example Maps");
+
+        // an address typed and kept for later, a bad one among them, which
+        // holds nobody who goes back to OpenStreetMap
+        for (address, kept) in [(ADDRESS, ADDRESS), ("nonsense", "nonsense")] {
+            let mut harness = start(TileServer::default());
+            press(&mut harness, "Another server");
+            retype(&mut harness, "Address", address);
+            press(&mut harness, "OpenStreetMap");
+            press(&mut harness, "Apply");
+            assert!(!on(&harness), "{address}");
+            let server = &harness.state().settings.tile_server;
+            assert_eq!(server.chosen, Chosen::OpenStreetMap);
+            assert_eq!(server.address, kept);
+        }
+
+        // the address in use, and the choice
+        let mut harness = start(another(ADDRESS));
+        retype(&mut harness, "Address", "https://example.com/b/{z}/{x}/{y}");
+        press(&mut harness, "Apply");
+        assert!(on(&harness));
+        let mut harness = start(another(ADDRESS));
+        press(&mut harness, "OpenStreetMap");
+        press(&mut harness, "Apply");
+        assert!(on(&harness));
+        assert_eq!(harness.state().settings.tile_server.address, ADDRESS);
+    }
+
+    #[test]
+    fn what_a_page_can_load_is_said_on_a_page_alone() {
+        for (platform, said) in [(Platform::Desktop, 0), (Platform::Browser, 1)] {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            app.settings.tile_server = another("https://me@example.com/{z}/{x}/{y}");
+            let mut harness = on_platform(platform, app);
+            open_tile_window(&mut harness);
+            for line in [
+                "The server has to allow",
+                "has to start with https. A server",
+                "A browser does not take a user name",
+            ] {
+                assert_eq!(
+                    harness.query_all_by_label_contains(line).count(),
+                    said,
+                    "{platform:?}: {line}"
+                );
+            }
+            harness.get_by_label("The server sees which areas you look at.");
+            harness.get_by_label("Its terms of use are yours to meet.");
+        }
+    }
+
+    #[test]
+    fn the_tile_window_fits_a_phone_either_way_up() {
+        for (width, height) in [
+            (320.0, 640.0),
+            (375.0, 700.0),
+            (520.0, 700.0),
+            (640.0, 320.0),
+        ] {
+            let mut app = AftermissionApp::default();
+            app.settings.online_tiles = false;
+            app.settings.tile_server = another(&format!("{ADDRESS}{{key}}?{}", "k".repeat(90)));
+            let mut harness = on_platform(Platform::Browser, app);
+            open_tile_window(&mut harness);
+            harness.set_size(egui::vec2(width, height));
+            harness.run();
+            harness.run();
+            let window =
+                egui::AreaState::load(&harness.ctx, egui::Id::unique(tileserver::WINDOW_ID))
+                    .expect("the window has been drawn")
+                    .rect();
+            let screen = harness.ctx.content_rect();
+            assert!(screen.contains_rect(window), "{width}: {window:?}");
+            let field = harness
+                .get_by_role_and_label(egui::accesskit::Role::TextInput, "Address")
+                .rect();
+            assert!(
+                window.x_range().contains(field.left()),
+                "{width}: {field:?}"
+            );
+            assert!(
+                window.x_range().contains(field.right()),
+                "{width}: {field:?}"
+            );
+            // what does not fit is a scroll away
+            let cancel = harness.get_by_label("Cancel").rect();
+            assert_eq!(
+                window.contains_rect(cancel),
+                height > 400.0,
+                "{width}: {cancel:?}"
+            );
+            harness.hover_at(window.center());
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -2000.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            harness.run_steps(30);
+            let cancel = harness.get_by_label("Cancel").rect();
+            assert!(window.contains_rect(cancel), "{width}: {cancel:?}");
+        }
+    }
+
+    #[test]
+    fn the_map_s_tiles_are_asked_for_again_from_the_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let built = map::stand_in::on(&mut app.map, std::time::Duration::ZERO);
+        app.settings.tile_server = another("https://example.com/{z}/{x}/{y}?key=abc");
+        let mut harness = on_platform(Platform::Desktop, app);
+        let hover = |harness: &mut Harness<'_, AftermissionApp>, why: &str| {
+            press(harness, "View");
+            assert!(held(harness, RELOAD_TILES), "{why}");
+            harness.get_by_label(RELOAD_TILES).hover();
+            harness.run();
+            assert!(harness.query_all_by_label(why).count() > 0, "{why}");
+            press(harness, "View");
+        };
+        hover(&mut harness, "The map's tiles are off");
+        assert!(built.borrow().is_empty());
+
+        harness.state_mut().settings.online_tiles = true;
+        harness.run();
+        assert_eq!(built.borrow().len(), 1);
+        press(&mut harness, "View");
+        // the menu names the server, and nothing on screen its key
+        harness.get_by_label("Map tiles from example.com");
+        assert_eq!(harness.query_all_by_label_contains("abc").count(), 0);
+        press(&mut harness, RELOAD_TILES);
+        assert_eq!(built.borrow().len(), 2);
+
+        harness.state_mut().settings.tile_server = another("https://example.com/{z}/{x}");
+        harness.run();
+        press(&mut harness, "View");
+        harness.get_by_label("Map tiles from another server");
+        press(&mut harness, "View");
+        hover(&mut harness, map::NOT_USABLE);
+        assert_eq!(built.borrow().len(), 2);
+
+        let mut harness = on_platform(Platform::Desktop, AftermissionApp::default());
+        hover(&mut harness, NEED_LOG);
+    }
+
+    #[test]
+    fn the_tile_window_takes_the_keys_that_are_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut harness = on_platform(Platform::Desktop, opened(dir.path()));
+        harness.state_mut().settings.tile_server = another(ADDRESS);
+        open_tile_window(&mut harness);
+        harness.key_press_modifiers(CTRL_W, egui::Key::W);
+        harness.run();
+        assert!(harness.state().log().is_some() && harness.state().tile_window.is_some());
+
+        // Space is the address field's while it has the keyboard
+        retype(&mut harness, "Address", "a");
+        harness.key_press(egui::Key::Space);
+        harness.run();
+        assert!(!harness.state().playback.is_playing());
+        harness.ctx.memory_mut(egui::Memory::stop_text_input);
+        harness.run();
+        harness.key_press(egui::Key::Space);
+        harness.step();
+        assert!(harness.state().playback.is_playing());
     }
 
     #[test]

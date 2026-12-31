@@ -1,8 +1,8 @@
 //! Preferences that survive a restart: theme, time axis, mode bands, which
-//! panels are open and what the bottom one shows, map tiles, the playback
-//! speed, how the other logs line up with the first, recent files and the
-//! export folder. Stored through eframe's key-value storage, a file next
-//! to the app's config on native.
+//! panels are open and what the bottom one shows, map tiles and the server
+//! they come from, the playback speed, how the other logs line up with the
+//! first, recent files and the export folder. Stored through eframe's
+//! key-value storage, a file next to the app's config on native.
 
 use std::path::{Path, PathBuf};
 
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::align::Align;
 use crate::playback::Speed;
+use crate::tileserver::TileServer;
 
 /// The most logs opened together that the File menu keeps each of.
 const MAX_TOGETHER: usize = 3;
@@ -56,9 +57,10 @@ pub struct Settings {
     #[serde(alias = "show_events")]
     pub show_bottom: bool,
     pub bottom_tab: BottomTab,
-    /// Map tiles downloaded from OpenStreetMap; off, the track draws on a
+    /// Map tiles downloaded from `tile_server`; off, the track draws on a
     /// plain background and nothing leaves the machine.
     pub online_tiles: bool,
+    pub tile_server: TileServer,
     /// How fast the log plays; whether it plays is not kept.
     pub speed: Speed,
     /// The map keeps the vehicle in view, until moved by hand.
@@ -86,6 +88,7 @@ impl Default for Settings {
             show_bottom: true,
             bottom_tab: BottomTab::default(),
             online_tiles: true,
+            tile_server: TileServer::default(),
             speed: Speed::default(),
             follow_map: true,
             align: Align::default(),
@@ -136,6 +139,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tileserver::{Chosen, Deepest};
 
     #[test]
     fn round_trips_through_ron_and_tolerates_missing_fields() {
@@ -146,6 +150,12 @@ mod tests {
             speed: Speed::default().faster(),
             follow_map: false,
             align: Align::Utc,
+            tile_server: TileServer {
+                chosen: Chosen::Another,
+                address: "https://example.com/{z}/{x}/{y}.png?key=\"a b\"".into(),
+                credit: "\u{a9} Example Maps".into(),
+                deepest: Deepest::from(17),
+            },
             ..Settings::default()
         };
         settings.remember(Path::new("flight.bin"));
@@ -160,6 +170,8 @@ mod tests {
         assert_eq!(partial.time_axis, TimeAxis::Boot);
         assert!(partial.show_modes);
         assert!(partial.show_map && partial.show_bottom && partial.online_tiles);
+        assert_eq!(partial.tile_server, TileServer::default());
+        assert_eq!(partial.tile_server.chosen, Chosen::OpenStreetMap);
         assert_eq!(partial.bottom_tab, BottomTab::Events);
         assert_eq!(partial.speed, Speed::default());
         assert!(partial.follow_map);
@@ -180,6 +192,19 @@ mod tests {
         let edited: Settings = ron::from_str("(speed: 99)").unwrap();
         assert_eq!(edited.speed, Speed::from(99));
         assert_eq!(edited.speed.label(), "60\u{d7}");
+
+        // and so does a zoom no server has, with the rest of the file: the
+        // defaults would ask OpenStreetMap in the named server's place
+        for (level, read) in [("0", 1), ("300", 22), ("-1", 1)] {
+            let text = format!(
+                "(show_map: false, tile_server: (chosen: Another, address: \"a\", deepest: {level}))"
+            );
+            let edited: Settings = ron::from_str(&text).unwrap();
+            assert!(!edited.show_map);
+            assert_eq!(edited.tile_server.chosen, Chosen::Another);
+            assert_eq!(edited.tile_server.address, "a");
+            assert_eq!(u8::from(edited.tile_server.deepest), read);
+        }
     }
 
     #[test]

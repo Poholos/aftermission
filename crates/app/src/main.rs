@@ -29,11 +29,13 @@ mod params;
 mod parquetdir;
 #[cfg(any(target_arch = "wasm32", test))]
 mod picks;
+mod platform;
 mod playback;
 mod plot;
 mod pointer;
 mod settings;
 mod style;
+mod tileserver;
 mod timefmt;
 mod timeline;
 mod tracks;

@@ -123,11 +123,11 @@ The tool is early. What works today:
   without a log at hand, and the two items under it the demo pair and the
   demo fleet. File > Close closes the log, and any others open beside it,
   and goes back to the start screen, as Ctrl+W does in the desktop app
-  while no text field has the keyboard and neither an export window nor
-  About is open; the series on the plot stay picked for the next log,
-  except those a demo opens with, if you left them as they were. The
-  items that open a log or close one wait while another is being indexed
-  or an export written.
+  while no text field has the keyboard and no export window, tile server
+  window or About is open; the series on the plot stay picked for the
+  next log, except those a demo opens with, if you left them as they
+  were. The items that open a log or close one wait while another is
+  being indexed or an export written.
 - **The side panel** lists every message type in the log with its record
   count, and unfolds each to its fields, labeled with the units the log's
   own `UNIT`, `MULT` and `FMTU` records give them (`Roll (deg)`,
@@ -159,6 +159,25 @@ The tool is early. What works today:
   policy](https://operations.osmfoundation.org/policies/tiles/), cached on
   disk next to the settings; View > Map tiles turns them off, and the
   track then draws on a plain background with nothing downloaded.
+- **Tiles from another server**, such as one with satellite pictures or
+  one on your own network: View > Tile server takes its address, as in
+  `https://example.com/tiles/{z}/{x}/{y}.png`, with `{z}`, `{x}` and
+  `{y}` where the zoom level, the column and the row go. `{-y}` is the
+  row counted from the bottom. Type the credit its provider asks for,
+  and the map shows it in its corner. The server sees which areas you
+  look at, and its terms of use are yours to meet. An address that is not
+  usable draws no tiles; the map never goes back to OpenStreetMap by
+  itself. A provider's key is part of the address. The app shows it only
+  in that window, but keeps it as plain text in the settings file and
+  among the tiles on disk. With `RUST_LOG` set, the log can show it too,
+  for each tile that did not come; look before you send a log to anyone.
+- **View > Reload map tiles** asks again for tiles that did not come, as
+  after a lost connection. Tiles kept on disk stay until they expire,
+  which for your own server can take days after you change its pictures.
+  To see new ones sooner, close the app and delete the folder with the
+  tiles: `%APPDATA%\aftermission\data\tiles` on Windows,
+  `~/.local/share/aftermission/tiles` on Linux and
+  `~/Library/Application Support/aftermission/tiles` on macOS.
 - **Events**: the `MSG` texts, the `ERR` faults and `EV` events named per
   ArduPilot's tables, the mode changes and the parameter changes after
   boot, in one list in time order with a toggle per kind and a filter;
@@ -286,9 +305,9 @@ The tool is early. What works today:
 - **Closing during an export asks twice** (desktop): the first close while one
   writes is held with a notice, and a second close quits anyway.
 - **Preferences** persist: theme, time axis, mode bands, which panels are
-  open and which tab the bottom one shows, map tiles, the playback speed
-  and Follow, how the other logs line up with the first, the recent files
-  and the export folder.
+  open and which tab the bottom one shows, map tiles and the server they
+  come from, the playback speed and Follow, how the other logs line up
+  with the first, the recent files and the export folder.
 
 A plot set up on one log carries over when another opens: series the new
 log also has are re-read, the rest are dropped.
@@ -326,7 +345,10 @@ page. What differs there:
 - **Map tiles** come from OpenStreetMap through the browser, with the
   browser's own cache and user agent. The log is not uploaded, but the
   tiles asked for show their server the area flown; View > Map tiles
-  turns them off, before a log is open as well.
+  turns them off, before a log is open as well. View > Tile server names
+  another server here too, if it allows other sites to read its tiles
+  (CORS) and its address starts with `https`. A server on your own
+  network needs the desktop app.
 - **Memory.** While a log is read, the browser holds it twice, once as
   the file it read and once in the app's memory, and the app's model on
   top; a wasm program's memory tops out at 4 GB. Logs of a few hundred
