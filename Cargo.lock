@@ -142,7 +142,7 @@ checksum = "5a7de6b57eacbfc41e2b56113b8ddc1e884ec7f65c10f8613d90923444f195bc"
 
 [[package]]
 name = "aftermission"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "dflog",
  "eframe",
