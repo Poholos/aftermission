@@ -171,11 +171,16 @@ The tool is early. What works today:
   in that window, but keeps it as plain text in the settings file and
   among the tiles on disk. With `RUST_LOG` set, the log can show it too,
   for each tile that did not come; look before you send a log to anyone.
+- **When no tiles come** for three seconds, a line in the map's corner
+  says so and names the server. Click it to try again. It says Waiting
+  while downloads are still running. Without a connection, or zoomed out
+  past what a server has, the track still draws on a plain background.
 - **View > Reload map tiles** asks again for tiles that did not come, as
-  after a lost connection. Tiles kept on disk stay until they expire,
-  which for your own server can take days after you change its pictures.
-  To see new ones sooner, close the app and delete the folder with the
-  tiles: `%APPDATA%\aftermission\data\tiles` on Windows,
+  after a lost connection that left the map a blur. Tiles kept on disk
+  stay until they expire, which for your own server can take days after
+  you change its pictures. To see new ones sooner, close the app and
+  delete the folder with the tiles:
+  `%APPDATA%\aftermission\data\tiles` on Windows,
   `~/.local/share/aftermission/tiles` on Linux and
   `~/Library/Application Support/aftermission/tiles` on macOS.
 - **Events**: the `MSG` texts, the `ERR` faults and `EV` events named per

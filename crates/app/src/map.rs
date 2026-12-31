@@ -14,10 +14,12 @@ use walkers::{
     Tiles, lat_lon,
 };
 
+use crate::arrivals::{Arrivals, Counted, Line};
 use crate::legend;
 use crate::letter::Letter;
 use crate::model::{Bounds, LoadedLog, LogId, Track, nearest_in_reach};
 use crate::others::OpenLog;
+use crate::platform::Platform;
 use crate::pointer::clicked_at;
 use crate::settings::TimeAxis;
 use crate::tileserver::{Credit, Fault, Server, Urls};
@@ -38,6 +40,8 @@ pub struct OnView<'a> {
     /// address; none with the tiles off. Without tiles the tracks draw on a
     /// plain background.
     pub tiles: Option<&'a Result<Server, Fault>>,
+    /// Where the app runs, for what may keep tiles from coming there.
+    pub platform: Platform,
     /// Whether the map has the window to itself, as on a phone: the legend
     /// starts out folded there.
     pub alone: bool,
@@ -81,6 +85,10 @@ pub struct MapPanel {
     /// The tile downloader, while tiles are wanted, and what it was built
     /// for.
     tiles: Option<(Urls, Downloader)>,
+    /// Set to start the next frame with a new downloader.
+    reload: bool,
+    /// Whether tiles come.
+    arrivals: Arrivals,
     /// Every downloader comes from here, so a test can give one that asks
     /// no server.
     build: Build,
@@ -106,6 +114,8 @@ impl Default for MapPanel {
     fn default() -> Self {
         Self {
             tiles: None,
+            reload: false,
+            arrivals: Arrivals::default(),
             build: Box::new(download),
             memory: MapMemory::default(),
             fit: Fit::Always,
@@ -122,6 +132,8 @@ impl std::fmt::Debug for MapPanel {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MapPanel")
             .field("tiles", &self.tiles.is_some())
+            .field("reload", &self.reload)
+            .field("arrivals", &self.arrivals)
             .field("memory", &self.memory)
             .field("fit", &self.fit)
             .field("fitted", &self.fitted)
@@ -267,6 +279,7 @@ impl MapPanel {
             self.legend = None;
             return None;
         };
+        self.arrivals.drawn_in(ui.ctx().cumulative_pass_nr());
         self.sync_tiles(ui.ctx(), view.tiles);
 
         let center = center(bounds);
@@ -274,10 +287,12 @@ impl MapPanel {
 
         let shown = in_order(view);
         let several = view.logs.len() > 2;
-        let tiles = self
+        let hold_back = self.arrivals.line().is_some();
+        let mut counted = self
             .tiles
             .as_mut()
-            .map(|(_, tiles)| tiles.as_mut() as &mut dyn Tiles);
+            .map(|(urls, tiles)| Counted::new(tiles.as_mut(), urls.max_zoom(), hold_back));
+        let tiles = counted.as_mut().map(|tiles| tiles as &mut dyn Tiles);
         // the wheel over the legend scrolls its rows
         let on_legend = self
             .legend
@@ -307,6 +322,13 @@ impl MapPanel {
                     .filter(|_| !on_legend)
                     .map(|(log, time)| Asked::Seek(log, time))
             });
+        if let Some(seen) = counted.map(|counted| counted.seen()) {
+            let again = self.arrivals.take(ui.input(|i| i.time), seen);
+            if let Some(seconds) = again {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(seconds));
+            }
+        }
         let mut asked = response.inner;
         let rect = response.response.rect;
         if *follow {
@@ -326,7 +348,16 @@ impl MapPanel {
         }
         match view.tiles {
             None => {}
-            Some(Ok(server)) => credit(ui, rect, &server.credit),
+            Some(Ok(server)) => match self.arrivals.line() {
+                // with no tile there is none to credit
+                Some(line) => {
+                    if no_tiles(ui, rect, line, server, view.platform).clicked() {
+                        self.reload_tiles();
+                        ui.ctx().request_repaint();
+                    }
+                }
+                None => credit(ui, rect, &server.credit),
+            },
             Some(Err(_)) => {
                 let text = egui::RichText::new(NOT_USABLE).color(ui.visuals().warn_fg_color);
                 in_corner(ui, rect, text).on_hover_text(NOT_USABLE_HINT);
@@ -484,9 +515,7 @@ impl MapPanel {
     /// Ask again for the tiles in view: walkers never does for one that
     /// failed, so the next frame starts a new downloader.
     pub fn reload_tiles(&mut self) {
-        if let Some((_, tiles)) = self.tiles.take() {
-            retire(tiles);
-        }
+        self.reload = true;
     }
 
     /// Have a downloader for the server in `wanted`, or none where there is
@@ -495,10 +524,19 @@ impl MapPanel {
         let wanted = wanted
             .and_then(|server| server.as_ref().ok())
             .map(|server| &server.urls);
-        if self.tiles.as_ref().map(|(urls, _)| urls) == wanted {
+        let reload = std::mem::take(&mut self.reload);
+        let same = self.tiles.as_ref().map(|(urls, _)| urls) == wanted;
+        if same && !reload {
             return;
         }
-        self.reload_tiles();
+        if same {
+            self.arrivals.asked_again();
+        } else {
+            self.arrivals.start_over();
+        }
+        if let Some((_, tiles)) = self.tiles.take() {
+            retire(tiles);
+        }
         self.tiles = wanted.map(|urls| (urls.clone(), (self.build)(urls, ctx)));
     }
 }
@@ -619,16 +657,118 @@ fn in_corner(ui: &mut egui::Ui, rect: Rect, text: egui::RichText) -> egui::Respo
     let galley =
         ui.painter()
             .layout_no_wrap(text.text().to_string(), font, ui.visuals().text_color());
-    let room = egui::vec2((rect.width() - 8.0).max(0.0), f32::INFINITY);
     // a point more than the text, so rounding does not cut it
-    let size = (galley.size() + egui::vec2(11.0, 3.0)).min(room);
+    let size = egui::vec2(galley.size().x + 1.0, galley.size().y);
+    ui.put(
+        corner_box(ui, rect, size),
+        egui::Label::new(text).selectable(false).truncate(),
+    )
+}
+
+/// Draw the box for a text of `size` in the bottom right corner of the map
+/// in `rect`, no wider than the map. Returns the room for the text.
+fn corner_box(ui: &egui::Ui, rect: Rect, size: egui::Vec2) -> Rect {
+    let room = egui::vec2((rect.width() - 8.0).max(0.0), f32::INFINITY);
+    let size = (size + egui::vec2(10.0, 3.0)).min(room);
     let rect = Rect::from_min_size(rect.right_bottom() - size - egui::vec2(4.0, 4.0), size);
     ui.painter()
         .rect_filled(rect, 3.0, ui.visuals().window_fill.gamma_multiply(0.85));
-    ui.put(
-        rect.shrink2(egui::vec2(5.0, 0.0)),
-        egui::Label::new(text).selectable(false).truncate(),
-    )
+    rect.shrink2(egui::vec2(5.0, 0.0))
+}
+
+/// The offer at the end of the line that says no tiles came.
+const TRY_AGAIN: &str = "Try again";
+
+/// In the credit's place, that `server` has sent no tile to draw. The whole
+/// of it is a button that asks again; it offers to only once nothing is on
+/// its way, which a click would drop. On a narrow map the server's name is
+/// what is cut.
+fn no_tiles(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    line: Line,
+    server: &Server,
+    platform: Platform,
+) -> egui::Response {
+    let name = &server.name;
+    let (says, offer) = match line {
+        Line::Waiting => (format!("Waiting for tiles from {name}"), ""),
+        Line::NoTiles => (format!("No tiles from {name}."), TRY_AGAIN),
+    };
+    let font = egui::TextStyle::Small.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let blue = ui.visuals().hyperlink_color;
+    let label = match offer {
+        "" => says.clone(),
+        offer => format!("{says} {offer}"),
+    };
+    let beside = if offer.is_empty() { 0.0 } else { 4.0 };
+    let offer = ui
+        .painter()
+        .layout_no_wrap(offer.to_string(), font.clone(), blue);
+    let beside = beside + offer.size().x;
+    let whole = ui
+        .painter()
+        .layout_no_wrap(says.clone(), font.clone(), color)
+        .size();
+    let text = corner_box(ui, rect, whole + egui::vec2(beside + 1.0, 0.0));
+    let mut job = egui::text::LayoutJob::simple_singleline(says.clone(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((text.width() - beside).max(0.0));
+    let galley = ui.painter().layout_job(job);
+
+    let button = text.expand2(egui::vec2(5.0, 0.0));
+    let response = ui
+        .interact(button, ui.scope_id().with("no_tiles"), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+    let top = text.center().y - whole.y / 2.0;
+    let at = Pos2::new(text.left(), top);
+    let offer_at = Pos2::new(text.left() + galley.size().x + 4.0, top);
+    ui.painter().galley(at, galley, color);
+    ui.painter().galley(offer_at, offer, blue);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            button,
+            3.0,
+            ui.visuals().selection.stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    response.on_hover_text(no_tiles_hint(&says, line, server, platform))
+}
+
+/// The hover text of the line that says `says`: what to check, and what a
+/// click does. OpenStreetMap's address is right, and it lets pages read its
+/// tiles.
+fn no_tiles_hint(says: &str, line: Line, server: &Server, platform: Platform) -> String {
+    let typed = matches!(server.urls, Urls::Another { .. });
+    let check = if typed {
+        "Check the address, the connection, and whether the server has tiles for this area at \
+         this zoom."
+    } else {
+        "Check the connection."
+    };
+    let in_page = typed && platform == Platform::Browser;
+    let scheme = if in_page && server.urls.over_http() {
+        " The browser may block an address that starts with http."
+    } else {
+        ""
+    };
+    let page = if in_page {
+        " The server also has to allow this page to read its tiles."
+    } else {
+        ""
+    };
+    let click = match line {
+        // a browser opens only so many connections to a server, and those
+        // that a silent one holds end with the page
+        Line::Waiting if platform == Platform::Browser => {
+            "A click asks again. If nothing comes of it, load the page again."
+        }
+        Line::Waiting => "A click drops what is on its way and asks again.",
+        Line::NoTiles => "A click asks again.",
+    };
+    format!("{says}\n{check}{scheme}{page}\n{click}")
 }
 
 /// The middle of `bounds`.
@@ -931,22 +1071,44 @@ fn arrow(at: Pos2, heading: f64) -> [Pos2; 4] {
 pub(crate) mod stand_in {
     use std::cell::RefCell;
     use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use walkers::sources::{Attribution, TileUrls as _};
-    use walkers::{TileId, TilePiece};
+    use walkers::{Stats, Tile, TileId, TilePiece};
 
     use super::{Downloader, MapPanel, Tiles, Urls};
 
-    /// Draws nothing, and takes `drop_time` to drop.
+    /// What the stand-ins do, which a test may change as it goes.
+    #[derive(Debug, Default)]
+    pub(crate) struct Script {
+        /// How many downloads they say run.
+        pub running: usize,
+        /// How many levels up the tiles come from, or none to give.
+        pub up: Option<u8>,
+    }
+
+    /// Does as its script says, and takes `drop_time` to drop.
     struct StandIn {
         urls: Urls,
         drop_time: Duration,
+        script: Arc<Mutex<Script>>,
+        picture: egui::TextureHandle,
     }
 
     impl Tiles for StandIn {
         fn at(&mut self, _: TileId) -> Option<TilePiece> {
-            None
+            let up = self.script.lock().expect("no test panics with it").up?;
+            let part = egui::Vec2::splat(0.5_f32.powi(i32::from(up)));
+            let uv = egui::Rect::from_min_size(egui::Pos2::ZERO, part);
+            Some(TilePiece::new(Tile::Raster(self.picture.clone()), uv))
+        }
+
+        fn stats(&self) -> Stats {
+            let script = self.script.lock().expect("no test panics with it");
+            Stats {
+                in_progress: script.running,
+            }
         }
 
         fn attribution(&self) -> Attribution {
@@ -967,13 +1129,26 @@ pub(crate) mod stand_in {
     /// Have `map` build stand-ins from here on. Returns what each was built
     /// for, in order.
     pub(crate) fn on(map: &mut MapPanel, drop_time: Duration) -> Rc<RefCell<Vec<Urls>>> {
+        with_script(map, drop_time, &Arc::default())
+    }
+
+    /// As [`on`], with what they do in `script`.
+    pub(crate) fn with_script(
+        map: &mut MapPanel,
+        drop_time: Duration,
+        script: &Arc<Mutex<Script>>,
+    ) -> Rc<RefCell<Vec<Urls>>> {
+        let script = Arc::clone(script);
         let built = Rc::new(RefCell::new(Vec::new()));
         let log = Rc::clone(&built);
-        map.build_with(move |urls, _| -> Downloader {
+        map.build_with(move |urls, ctx| -> Downloader {
             log.borrow_mut().push(urls.clone());
+            let gray = egui::ColorImage::filled([1, 1], egui::Color32::GRAY);
             Box::new(StandIn {
                 urls: urls.clone(),
                 drop_time,
+                script: Arc::clone(&script),
+                picture: ctx.load_texture("stand-in", gray, egui::TextureOptions::default()),
             })
         });
         built
@@ -983,7 +1158,6 @@ pub(crate) mod stand_in {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::platform::Platform;
     use crate::pointer::finger;
     use crate::tileserver::{Chosen, Deepest, TileServer};
     use egui_kittest::kittest::Queryable as _;
@@ -1059,6 +1233,7 @@ mod tests {
         alone: bool,
         /// The server tiles come from, with the tiles on.
         server: Option<TileServer>,
+        platform: Platform,
         asked: Option<Asked>,
     }
 
@@ -1072,6 +1247,7 @@ mod tests {
                 follow: false,
                 alone: false,
                 server: None,
+                platform: Platform::Desktop,
                 asked: None,
             }
         }
@@ -1096,6 +1272,7 @@ mod tests {
             cursor,
             axis: TimeAxis::Boot,
             tiles: None,
+            platform: Platform::Desktop,
             alone: false,
         }
     }
@@ -1111,10 +1288,11 @@ mod tests {
                 |ui, bench: &mut Bench| {
                     let logs = on_map(&bench.logs);
                     let server = bench.server.as_ref();
-                    let server = server.map(|server| server.server(Platform::Desktop));
+                    let server = server.map(|server| server.server(bench.platform));
                     let view = OnView {
                         alone: bench.alone,
                         tiles: server.as_ref(),
+                        platform: bench.platform,
                         ..on_view(&logs, bench.compared, bench.cursor)
                     };
                     let asked = bench.map.show(ui, &view, &mut bench.follow);
@@ -1171,9 +1349,19 @@ mod tests {
 
     const ADDRESS: &str = "https://example.com/{z}/{x}/{y}.png";
 
+    type Built = std::rc::Rc<std::cell::RefCell<Vec<Urls>>>;
+    type Shared = Arc<std::sync::Mutex<stand_in::Script>>;
+
     /// The map of a log with tiles from `server`, or from the stand-ins it
     /// builds for it, and what each of those was built for.
-    fn with_server(server: TileServer) -> (OnBench, std::rc::Rc<std::cell::RefCell<Vec<Urls>>>) {
+    fn with_server(server: TileServer) -> (OnBench, Built) {
+        let (harness, built, _) = with_script(server, 0, Some(0));
+        (harness, built)
+    }
+
+    /// As [`with_server`], with stand-ins that say `running` downloads run
+    /// and give tiles from `up` levels up, and what they do.
+    fn with_script(server: TileServer, running: usize, up: Option<u8>) -> (OnBench, Built, Shared) {
         let log = LoadedLog::build(
             dflog::Log::from_bytes(&crate::model::testlog::bytes()),
             "test.bin".into(),
@@ -1182,8 +1370,226 @@ mod tests {
             server: Some(server),
             ..Bench::new(vec![(Arc::new(log), 0.0)])
         };
-        let built = stand_in::on(&mut bench.map, Duration::ZERO);
-        (harness(bench), built)
+        let script = Shared::default();
+        *script.lock().unwrap() = stand_in::Script { running, up };
+        let built = stand_in::with_script(&mut bench.map, Duration::ZERO, &script);
+        (harness(bench), built, script)
+    }
+
+    /// Let `seconds` pass on the map.
+    fn wait(harness: &mut OnBench, seconds: f64) {
+        for _ in 0..(seconds / 0.05).ceil() as usize {
+            harness.step();
+        }
+    }
+
+    const NO_TILES: &str = "No tiles from example.com. Try again";
+    const WAITING: &str = "Waiting for tiles from example.com";
+
+    /// How many tiles were painted in the last frame.
+    fn tiles_painted(harness: &OnBench) -> usize {
+        let shapes = harness.output().shapes.iter();
+        shapes
+            .filter(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) => mesh.texture_id != egui::TextureId::default(),
+                _ => false,
+            })
+            .count()
+    }
+
+    /// The texts painted in the last frame, as cut, and where.
+    fn texts_painted(harness: &OnBench) -> Vec<(String, Rect)> {
+        let shapes = harness.output().shapes.iter();
+        shapes
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => {
+                    let shown = text.galley.rows.iter().map(|row| row.text()).collect();
+                    Some((shown, text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_line_says_no_tiles_come_and_a_click_on_it_asks_again() {
+        let (mut harness, built, script) = with_script(another(ADDRESS), 0, None);
+        assert!(harness.query_by_label(NO_TILES).is_none(), "not at once");
+        harness.get_by_label("example.com");
+        // nothing else would draw the frame the line comes in
+        let due = |harness: &OnBench| {
+            let views = &harness.output().viewport_output;
+            views[&egui::ViewportId::ROOT].repaint_delay
+        };
+        assert!(due(&harness) <= Duration::from_secs(1));
+        wait(&mut harness, 3.2);
+        let line = harness.get_by_label(NO_TILES).rect();
+        let map = harness.ctx.content_rect();
+        assert!(map.contains_rect(line), "{line:?}");
+        let texts = texts_painted(&harness);
+        assert!(
+            texts
+                .iter()
+                .any(|(text, _)| text == "No tiles from example.com.")
+        );
+        assert!(harness.query_by_label("example.com").is_none(), "no credit");
+        assert!(due(&harness) > Duration::from_secs(60), "and it stays");
+
+        // nothing asks again by itself
+        wait(&mut harness, 20.0);
+        assert_eq!(built.borrow().len(), 1);
+
+        click_at(&mut harness, line.center());
+        assert_eq!(built.borrow().len(), 2);
+        assert_eq!(built.borrow()[0], built.borrow()[1]);
+        assert!(harness.state().asked.is_none(), "no click on the map");
+        // a new downloader's first second, with the line there throughout
+        harness.get_by_label(WAITING);
+        wait(&mut harness, 1.2);
+        harness.get_by_label(NO_TILES);
+        // the menu's item neither takes it away
+        harness.state_mut().map.reload_tiles();
+        harness.step();
+        harness.get_by_label(WAITING);
+        assert_eq!(built.borrow().len(), 3);
+
+        script.lock().unwrap().up = Some(0);
+        harness.run();
+        assert!(harness.query_by_label(WAITING).is_none());
+        harness.get_by_label("example.com");
+        assert!(tiles_painted(&harness) > 0);
+    }
+
+    #[test]
+    fn while_downloads_run_the_line_waits_and_offers_nothing() {
+        let (mut harness, built, script) = with_script(another(ADDRESS), 4, None);
+        wait(&mut harness, 3.2);
+        harness.get_by_label(WAITING);
+        wait(&mut harness, 20.0);
+        let line = harness.get_by_label(WAITING).rect();
+        // the way out with a server that never answers
+        click_at(&mut harness, line.center());
+        assert_eq!(built.borrow().len(), 2);
+        script.lock().unwrap().running = 0;
+        wait(&mut harness, 0.5);
+        harness.get_by_label(WAITING);
+        wait(&mut harness, 1.0);
+        harness.get_by_label(NO_TILES);
+    }
+
+    #[test]
+    fn a_new_server_and_tiles_turned_on_wait_afresh() {
+        let (mut harness, _, _) = with_script(another(ADDRESS), 0, None);
+        wait(&mut harness, 3.2);
+        harness.get_by_label(NO_TILES);
+
+        harness.state_mut().server = Some(TileServer::default());
+        wait(&mut harness, 2.5);
+        let osm = "No tiles from OpenStreetMap. Try again";
+        assert!(harness.query_by_label(osm).is_none());
+        harness.get_by_label("\u{a9} OpenStreetMap contributors");
+        wait(&mut harness, 0.7);
+        harness.get_by_label(osm);
+
+        harness.state_mut().server = None;
+        harness.run();
+        assert!(harness.query_by_label(osm).is_none());
+        harness.state_mut().server = Some(TileServer::default());
+        wait(&mut harness, 2.5);
+        assert!(harness.query_by_label(osm).is_none());
+        wait(&mut harness, 0.7);
+        harness.get_by_label(osm);
+    }
+
+    #[test]
+    fn a_tile_enlarged_more_than_16_times_stands_in_until_the_line_comes() {
+        let (harness, _, _) = with_script(another(ADDRESS), 0, Some(0));
+        let zoom = harness.state().map.memory.zoom().round() as u8;
+        drop(harness);
+        // past the deepest zoom the 16 count from that level
+        for (deepest, most) in [(22, 4), (zoom - 2, 6)] {
+            let server = TileServer {
+                deepest: Deepest::from(i64::from(deepest)),
+                ..another(ADDRESS)
+            };
+            let (mut harness, _, _) = with_script(server.clone(), 0, Some(most));
+            wait(&mut harness, 5.0);
+            assert!(harness.query_by_label(NO_TILES).is_none(), "{deepest}");
+            assert!(tiles_painted(&harness) > 0);
+
+            let (mut harness, _, script) = with_script(server, 0, Some(most + 1));
+            wait(&mut harness, 2.0);
+            assert!(tiles_painted(&harness) > 0, "{deepest}: it stands in");
+            assert!(harness.query_by_label(NO_TILES).is_none());
+            wait(&mut harness, 1.5);
+            harness.get_by_label(NO_TILES);
+            assert_eq!(tiles_painted(&harness), 0, "{deepest}");
+            script.lock().unwrap().up = Some(most);
+            harness.run();
+            assert!(harness.query_by_label(NO_TILES).is_none());
+            assert!(tiles_painted(&harness) > 0);
+        }
+    }
+
+    #[test]
+    fn the_line_is_cut_at_the_servers_name_on_a_narrow_map() {
+        let name = "a-long-name-of-a-server-for-tiles.example.com";
+        let (mut harness, _, _) = with_script(
+            another(&format!("https://{name}/{{z}}/{{x}}/{{y}}")),
+            0,
+            None,
+        );
+        harness.set_size(egui::vec2(200.0, 300.0));
+        wait(&mut harness, 3.2);
+        let label = format!("No tiles from {name}. Try again");
+        let line = harness.get_by_label(&label).rect();
+        assert!(harness.ctx.content_rect().contains_rect(line), "{line:?}");
+        let texts = texts_painted(&harness);
+        let (_, offer) = texts.iter().find(|(text, _)| text == TRY_AGAIN).unwrap();
+        assert!(line.contains_rect(*offer), "{offer:?} in {line:?}");
+        let (cut, says) = texts
+            .iter()
+            .find(|(text, _)| text.starts_with("No tiles from a-"))
+            .unwrap();
+        assert!(cut.ends_with('\u{2026}'), "{cut}");
+        assert!(says.right() <= offer.left(), "{says:?} beside {offer:?}");
+
+        harness.get_by_label(&label).hover();
+        harness.run_steps(20);
+        assert_eq!(harness.query_all_by_label_contains(name).count(), 2);
+    }
+
+    #[test]
+    fn the_lines_hover_says_what_to_check() {
+        let typed = another(ADDRESS);
+        let plain = another("HTTP://example.com/{z}/{x}/{y}.png");
+        let osm = TileServer::default();
+        for (server, platform, address, page, scheme) in [
+            (&typed, Platform::Desktop, true, false, false),
+            (&typed, Platform::Browser, true, true, false),
+            (&plain, Platform::Desktop, true, false, false),
+            (&plain, Platform::Browser, true, true, true),
+            (&osm, Platform::Desktop, false, false, false),
+            (&osm, Platform::Browser, false, false, false),
+        ] {
+            let server = server.server(platform).unwrap();
+            let hint = no_tiles_hint("", Line::NoTiles, &server, platform);
+            assert!(hint.contains("connection") && hint.contains("asks again"));
+            assert_eq!(hint.contains("the address"), address, "{hint}");
+            assert_eq!(hint.contains("this area at this zoom"), address, "{hint}");
+            assert_eq!(hint.contains("allow this page"), page, "{hint}");
+            assert_eq!(hint.contains("starts with http."), scheme, "{hint}");
+        }
+        let (mut harness, _, _) = with_script(typed, 1, None);
+        harness.state_mut().platform = Platform::Browser;
+        wait(&mut harness, 3.2);
+        harness.get_by_label(WAITING).hover();
+        harness.run_steps(20);
+        harness.get_by_label_contains("allow this page");
+        harness.get_by_label_contains("load the page again");
+        harness.state_mut().platform = Platform::Desktop;
+        harness.run_steps(3);
+        harness.get_by_label_contains("drops what is on its way");
     }
 
     #[test]

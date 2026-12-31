@@ -2323,6 +2323,7 @@ impl AftermissionApp {
             cursor: self.plot.cursor,
             axis: self.settings.time_axis,
             tiles: self.settings.online_tiles.then_some(&server),
+            platform: Platform::HERE,
             alone: room == Room::One,
         };
         match self.map.show(ui, &view, &mut self.settings.follow_map)? {

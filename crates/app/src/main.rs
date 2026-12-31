@@ -8,6 +8,7 @@
 
 mod align;
 mod app;
+mod arrivals;
 mod codes;
 mod csv;
 mod demo;

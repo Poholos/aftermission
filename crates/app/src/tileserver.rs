@@ -192,6 +192,22 @@ impl Part {
     }
 }
 
+impl Urls {
+    /// Whether the address starts with `http://`, which a page served over
+    /// `https` may not get to load from.
+    pub fn over_http(&self) -> bool {
+        match self {
+            Self::OpenStreetMap => false,
+            Self::Another { parts, .. } => match parts.first() {
+                Some(Part::Text(text)) => text
+                    .get(..5)
+                    .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http:")),
+                _ => false,
+            },
+        }
+    }
+}
+
 impl TileUrls for Urls {
     fn tile_url(&self, tile_id: TileId) -> String {
         let TileId { x, y, zoom } = tile_id;
