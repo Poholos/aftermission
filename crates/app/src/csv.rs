@@ -7,7 +7,7 @@ use std::ops::{Range, RangeInclusive};
 
 use dflog::time::TimeBase;
 
-use crate::model::{Scale, Series, power_of_ten};
+use crate::model::{LoadedLog, Scale, Series, power_of_ten};
 use crate::timefmt;
 use crate::worker;
 
@@ -187,10 +187,15 @@ pub fn header<'a>(utc: bool, titles: impl Iterator<Item = &'a str>) -> Vec<Strin
 }
 
 /// The name to offer for the file: the log's stem, with the range in
-/// whole seconds when one applies. `flight.csv`, or `flight_12-30s.csv`.
+/// whole seconds when one applies, as far as the log goes. `flight.csv`,
+/// or `flight_12-30s.csv`.
 #[must_use]
-pub fn file_name(log_name: &str, range: Option<&RangeInclusive<f64>>) -> String {
-    worker::export_name(log_name, range, "csv")
+pub fn file_name(log: &LoadedLog, range: Option<&RangeInclusive<f64>>) -> String {
+    let held = log.time_range();
+    let range = range
+        .zip(held)
+        .map(|(r, held)| worker::name_range(r, &held));
+    worker::export_name(&worker::file_stem(&log.name), range.as_ref(), "csv")
 }
 
 /// A column's samples in the range, in time order: the `n`th is at
@@ -486,11 +491,23 @@ mod tests {
 
     #[test]
     fn file_names_carry_the_range_in_whole_seconds() {
-        assert_eq!(file_name("flight.bin", None), "flight.csv");
-        assert_eq!(
-            file_name("flight.bin", Some(&(12.4..=29.6))),
-            "flight_12-30s.csv"
+        // the log runs from 0.5 to 40 s
+        let mut log = LoadedLog::build(
+            dflog::Log::from_bytes(&crate::model::testlog::track_bytes(&[(40.0, 47.0, 8.0)])),
+            "flight.bin".into(),
         );
-        assert_eq!(file_name("log", None), "log.csv");
+        assert_eq!(log.time_range(), Some(0.5..=40.0));
+        for (range, name) in [
+            (None, "flight.csv"),
+            (Some(12.4..=29.6), "flight_12-30s.csv"),
+            // a view wider than the log, or past its end
+            (Some(-5.0..=30.0), "flight_0-30s.csv"),
+            (Some(-0.3..=90.0), "flight_0-40s.csv"),
+            (Some(50.0..=90.0), "flight_40-40s.csv"),
+        ] {
+            assert_eq!(file_name(&log, range.as_ref()), name);
+        }
+        log.name = "log".into();
+        assert_eq!(file_name(&log, None), "log.csv");
     }
 }

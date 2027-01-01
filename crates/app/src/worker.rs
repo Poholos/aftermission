@@ -480,12 +480,11 @@ pub fn file_stem(name: &str) -> String {
         .map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned())
 }
 
-/// The name to offer for an export of the log `log_name`: its stem, with
-/// the range in whole seconds when one applies, and the `extension`:
+/// The name to offer for an export: `stem`, a log's as a rule, with the
+/// range in whole seconds when one applies, and the `extension`:
 /// `flight.csv`, or `flight_12-30s.csv`.
 #[must_use]
-pub fn export_name(log_name: &str, range: Option<&RangeInclusive<f64>>, extension: &str) -> String {
-    let stem = file_stem(log_name);
+pub fn export_name(stem: &str, range: Option<&RangeInclusive<f64>>, extension: &str) -> String {
     match range {
         Some(range) => format!(
             "{stem}_{:.0}-{:.0}s.{extension}",
@@ -494,6 +493,15 @@ pub fn export_name(log_name: &str, range: Option<&RangeInclusive<f64>>, extensio
         ),
         None => format!("{stem}.{extension}"),
     }
+}
+
+/// `range` as an export's name has it: no further out than `held`, the
+/// time its logs run over. The plot's view can start before them, and a
+/// name with seconds below zero, `flight_-5-30s.csv`, is hard to read.
+#[must_use]
+pub fn name_range(range: &RangeInclusive<f64>, held: &RangeInclusive<f64>) -> RangeInclusive<f64> {
+    let inside = |time: f64| time.max(*held.start()).min(*held.end());
+    inside(*range.start())..=inside(*range.end())
 }
 
 /// The last component of a path, or the whole path when it has none.

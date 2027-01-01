@@ -45,7 +45,7 @@ use crate::style;
 use crate::tileserver::{self, Answer, TileWindow};
 use crate::timefmt;
 use crate::timeline::Timeline;
-use crate::trackfile::{self, Format, Spacing, TrackFile};
+use crate::trackfile::{self, Contents, Format, Spacing, TrackFile};
 use crate::tree;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::worker::NotOpened;
@@ -240,13 +240,27 @@ struct ParamDialog {
 }
 
 /// The choices made before a track export.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct TrackDialog {
     format: Format,
+    /// The track of every open log that has one, as the map shows them,
+    /// rather than A's alone.
+    every_log: bool,
     /// Only the time range the plot shows.
     visible_only: bool,
     /// About one point a second rather than every one.
     thinned: bool,
+}
+
+impl Default for TrackDialog {
+    fn default() -> Self {
+        Self {
+            format: Format::default(),
+            every_log: true,
+            visible_only: false,
+            thinned: false,
+        }
+    }
 }
 
 /// The choices made before a Parquet export.
@@ -1872,12 +1886,23 @@ impl AftermissionApp {
         }
     }
 
-    /// The exports of A, none while a job runs: the export would be
-    /// refused after the save dialog, with the chosen path lost.
+    /// The exports, of A but for the track's, which takes every log open;
+    /// none while a job runs: the export would be refused after the save
+    /// dialog, with the chosen path lost.
     fn export_menu(&mut self, ui: &mut egui::Ui, idle: bool) {
         let plotted = self.log.is_some() && self.plot.showing().next().is_some();
         let unplotted = self.unplotted();
-        let has_track = self.log.as_ref().is_some_and(|l| !l.track.is_empty());
+        let others = self.others.iter().map(|other| &other.log);
+        let has_track = self
+            .log
+            .iter()
+            .chain(others)
+            .any(|log| !log.track.is_empty());
+        let trackless = if self.others.is_empty() {
+            "The log has no track"
+        } else {
+            "No open log has a track"
+        };
         let has_params = self.log.as_ref().is_some_and(|l| !l.params.is_empty());
         #[cfg(feature = "parquet")]
         let has_records = self.log.as_ref().is_some_and(|l| l.parquet_counts().1 > 0);
@@ -1900,7 +1925,7 @@ impl AftermissionApp {
                     has_track && idle,
                     egui::Button::new("Track as GPX or KML\u{2026}"),
                 )
-                .on_disabled_hover_text(why("The log has no track"))
+                .on_disabled_hover_text(why(trackless))
                 .clicked()
             {
                 ui.close();
@@ -2726,7 +2751,7 @@ impl AftermissionApp {
         }
         if save {
             let export = csv_export(log, &self.plot, range.clone());
-            let name = csv::file_name(&log.name, range.as_ref());
+            let name = csv::file_name(log, range.as_ref());
             self.csv_dialog = None;
             if let Some(path) = self.save_dialog("CSV", "csv", name) {
                 self.export_csv_to(export, path, ctx);
@@ -2740,8 +2765,11 @@ impl AftermissionApp {
         if self.running().is_some() {
             self.track_dialog = None;
         }
-        let b_open = !self.others.is_empty();
-        let (Some(dialog), Some(log)) = (&mut self.track_dialog, &self.log) else {
+        let (Some(_), Some(log)) = (&self.track_dialog, &self.log) else {
+            return;
+        };
+        let logs = self.every_log(log);
+        let Some(dialog) = &mut self.track_dialog else {
             return;
         };
         let zoomed = self.plot.zoomed_range(ctx);
@@ -2749,16 +2777,24 @@ impl AftermissionApp {
             // the view shows everything again: the choice no longer applies
             dialog.visible_only = false;
         }
+        let a_has_track = logs.first().is_some_and(|a| !a.log.track.is_empty());
+        let others_have = logs.iter().skip(1).any(|other| !other.log.track.is_empty());
+        let several_open = logs.len() > 1;
+        // ahead of the choices, as the first line goes by it: one made in
+        // this frame counts in the next, which the click brings
+        let file = track_export(logs, dialog, zoomed.clone());
+        let contents = file.contents();
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
-        let mut file = None;
         egui::Window::new("Export track")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                from_a(ui, b_open, log);
+                if let Some(only) = contents.only_log().filter(|_| several_open) {
+                    ui.label(format!("From {}: {}", only.letter, only.name));
+                }
                 for (format, text) in [
                     (
                         Format::Gpx,
@@ -2767,6 +2803,15 @@ impl AftermissionApp {
                     (Format::Kml, "KML, the path alone, for Google Earth"),
                 ] {
                     ui.radio_value(&mut dialog.format, format, text);
+                }
+                if others_have {
+                    // ticked to begin with, and so for as long as A has
+                    // none: another A closes the window
+                    ui.add_enabled(
+                        a_has_track,
+                        egui::Checkbox::new(&mut dialog.every_log, "Every open log with a track"),
+                    )
+                    .on_disabled_hover_text("A has no track");
                 }
                 ui.add_enabled(
                     zoomed.is_some(),
@@ -2777,32 +2822,25 @@ impl AftermissionApp {
                     &mut dialog.thinned,
                     "One point a second, for a smaller file",
                 );
-                // after the choices, so the count is of those on screen
-                let track = track_export(log, dialog, zoomed);
-                let points = track.points();
-                ui.label(track_size(&track, points));
-                if track.format == Format::Gpx && log.time_base.is_none() {
-                    ui.label(format!(
-                        "{} has no GPS clock: its points carry no times",
-                        log.name
-                    ));
+                ui.label(track_size(&contents));
+                if let Some(text) = timeless_text(&contents) {
+                    ui.label(text);
                 }
                 ui.horizontal(|ui| {
                     save = ui
-                        .add_enabled(points > 0, egui::Button::new(SAVE_LABEL))
-                        .on_disabled_hover_text("No point of the track is left to write")
+                        .add_enabled(contents.points() > 0, egui::Button::new(SAVE_LABEL))
+                        .on_disabled_hover_text("No point is left to write")
                         .clicked();
                     cancel = ui.button("Cancel").clicked();
                 });
-                file = Some(track);
             });
         if !open || cancel {
             self.track_dialog = None;
         }
-        if let Some(file) = file.filter(|_| save) {
+        if let Some(name) = contents.file_name().filter(|_| save) {
             self.track_dialog = None;
             let (kind, extension) = (file.format.name(), file.format.extension());
-            if let Some(path) = self.save_dialog(kind, extension, file.file_name()) {
+            if let Some(path) = self.save_dialog(kind, extension, name) {
                 self.export_track_to(file, path, ctx);
             }
         }
@@ -2997,12 +3035,13 @@ impl AftermissionApp {
         });
     }
 
-    /// Write `file` to `path` on a worker, which shares the log rather
-    /// than copying its track.
+    /// Write `file` to `path` on a worker, which shares the logs rather
+    /// than copying their tracks.
     pub(crate) fn export_track_to(&mut self, file: TrackFile, path: PathBuf, ctx: &Context) {
         self.write_file(path, ctx, move |mut out, name| {
-            let points = file.write(&mut out)?;
-            Ok(format!("{DONE_VERB} {name}: {}", points_text(points)))
+            let contents = file.contents();
+            contents.write(&mut out)?;
+            Ok(format!("{DONE_VERB} {name}: {}", tracks_text(&contents)))
         });
     }
 
@@ -3162,15 +3201,18 @@ fn csv_export(log: &LoadedLog, plot: &PlotPanel, range: Option<RangeInclusive<f6
     }
 }
 
-/// The track of `log` as the choices in `dialog` have it written, `zoomed`
-/// being the time range in view.
+/// The tracks of `logs`, those open, as the choices in `dialog` have them
+/// written, `zoomed` being the time range in view.
 fn track_export(
-    log: &Arc<LoadedLog>,
+    mut logs: Vec<OpenLog>,
     dialog: &TrackDialog,
     zoomed: Option<RangeInclusive<f64>>,
 ) -> TrackFile {
+    if !dialog.every_log {
+        logs.truncate(1);
+    }
     TrackFile {
-        log: Arc::clone(log),
+        logs,
         format: dialog.format,
         range: zoomed.filter(|_| dialog.visible_only),
         spacing: if dialog.thinned {
@@ -3181,21 +3223,43 @@ fn track_export(
     }
 }
 
-/// What the track export's window says of `file`, which will hold `points`
-/// points: `29364 points, about 3.2 MB`.
-fn track_size(file: &TrackFile, points: usize) -> String {
-    let count = points_text(points);
-    if points == 0 {
+/// What the track export's window says of the file:
+/// `29364 points, 6 tracks, about 3.2 MB`.
+fn track_size(contents: &Contents<'_>) -> String {
+    let count = tracks_text(contents);
+    if contents.points() == 0 {
         return count;
     }
-    let size = trackfile::size_text(file.about_bytes(points));
+    let size = trackfile::size_text(contents.about_bytes());
     format!("{count}, about {size}")
 }
 
-/// `29364 points`.
-fn points_text(points: usize) -> String {
+/// `29364 points, 6 tracks`, or `4832 points` of a track alone.
+fn tracks_text(contents: &Contents<'_>) -> String {
+    let points = contents.points();
     let s = if points == 1 { "" } else { "s" };
-    format!("{points} point{s}")
+    match contents.logs().len() {
+        0 | 1 => format!("{points} point{s}"),
+        tracks => format!("{points} point{s}, {tracks} tracks"),
+    }
+}
+
+/// What the track export's window says of the logs that have no time of
+/// day to write; None when each has one, and for a KML, which has no
+/// times.
+fn timeless_text(contents: &Contents<'_>) -> Option<String> {
+    let timeless: Vec<&OpenLog> = contents.timeless().collect();
+    match timeless.as_slice() {
+        [] => None,
+        [log] => Some(format!(
+            "{} has no GPS clock: its points carry no times",
+            contents.track_name(log)
+        )),
+        several => Some(format!(
+            "{} logs have no GPS clock: their points carry no times",
+            several.len()
+        )),
+    }
 }
 
 /// The logs open, for the row above the plot and the menu in it.
@@ -5061,6 +5125,17 @@ mod tests {
         });
     }
 
+    /// What File > Export calls the track's export.
+    const TRACK_ITEM: &str = "Track as GPX or KML\u{2026}";
+
+    /// Open File > Export.
+    fn open_exports(harness: &mut Harness<'_>) {
+        harness.get_by_label("File").click();
+        harness.run();
+        harness.get_by_label("Export").hover();
+        harness.run();
+    }
+
     #[test]
     fn the_track_window_counts_what_the_file_will_hold() {
         let dir = tempfile::tempdir().unwrap();
@@ -5082,11 +5157,8 @@ mod tests {
         });
 
         with_ui(&mut app, |harness| {
-            harness.get_by_label("File").click();
-            harness.run();
-            harness.get_by_label("Export").hover();
-            harness.run();
-            harness.get_by_label("Track as GPX or KML\u{2026}").click();
+            open_exports(harness);
+            harness.get_by_label(TRACK_ITEM).click();
             harness.run();
             let range = "Only the time range in view";
             let second = "One point a second, for a smaller file";
@@ -5166,6 +5238,8 @@ mod tests {
         compare(&mut app, &log_file(&dir, "b.bin"));
         app.track_dialog = Some(TrackDialog::default());
         with_ui(&mut app, |harness| {
+            harness.get_by_label("Every open log with a track").click();
+            harness.run();
             harness.get_by_label("From A: hop.bin");
             harness.get_by_label("Cancel").click();
             harness.run();
@@ -5188,11 +5262,8 @@ mod tests {
         app.settings.online_tiles = false;
         reopen(&mut app, &path);
         with_ui(&mut app, |harness| {
-            harness.get_by_label("File").click();
-            harness.run();
-            harness.get_by_label("Export").hover();
-            harness.run();
-            let item = harness.get_by_label("Track as GPX or KML\u{2026}");
+            open_exports(harness);
+            let item = harness.get_by_label(TRACK_ITEM);
             assert!(item.accesskit_node().is_disabled());
             item.hover();
             harness.run();
@@ -5210,10 +5281,13 @@ mod tests {
                 format,
                 ..TrackDialog::default()
             };
-            let file = track_export(app.log.as_ref().unwrap(), &dialog, None);
-            assert_eq!(file.file_name(), name);
+            let logs = app.every_log(app.log.as_ref().unwrap());
+            let file = track_export(logs, &dialog, None);
             let mut expected = Vec::new();
-            assert_eq!(file.write(&mut expected).unwrap(), 3);
+            let contents = file.contents();
+            assert_eq!(contents.file_name().unwrap(), name);
+            assert_eq!(contents.points(), 3);
+            contents.write(&mut expected).unwrap();
             let out = dir.path().join(name);
             app.export_track_to(file, out.clone(), &ctx);
             wait(&mut app, &ctx);
@@ -5232,21 +5306,210 @@ mod tests {
     #[test]
     fn a_track_is_written_as_its_window_was_set() {
         let dir = tempfile::tempdir().unwrap();
-        let app = opened(dir.path());
-        let log = app.log.as_ref().unwrap();
-        let of = |visible_only, thinned| {
+        let mut app = opened(dir.path());
+        compare(&mut app, &log_file(&dir, "b.bin"));
+        let logs = app.every_log(app.log.as_ref().unwrap());
+        let of = |every_log, visible_only, thinned| {
             let dialog = TrackDialog {
                 format: Format::Kml,
+                every_log,
                 visible_only,
                 thinned,
             };
-            let file = track_export(log, &dialog, Some(2.0..=2.2));
+            let file = track_export(logs.clone(), &dialog, Some(2.0..=2.2));
             assert_eq!(file.format, Format::Kml);
-            (file.range, file.spacing)
+            (file.logs.len(), file.range, file.spacing)
         };
-        assert_eq!(of(false, false), (None, Spacing::Every));
-        assert_eq!(of(true, false), (Some(2.0..=2.2), Spacing::Every));
-        assert_eq!(of(false, true), (None, Spacing::Second));
+        assert_eq!(of(true, false, false), (2, None, Spacing::Every));
+        assert_eq!(of(false, false, false), (1, None, Spacing::Every));
+        let view = Some(2.0..=2.2);
+        assert_eq!(of(true, true, false), (2, view, Spacing::Every));
+        assert_eq!(of(true, false, true), (2, None, Spacing::Second));
+    }
+
+    #[test]
+    fn the_track_window_takes_every_open_log_until_told_not_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = opened(dir.path());
+        compare(&mut app, &log_file(&dir, "b.bin"));
+        compare(&mut app, &log_file(&dir, "c.bin"));
+        let every = "Every open log with a track";
+        with_ui(&mut app, |harness| {
+            open_exports(harness);
+            harness.get_by_label(TRACK_ITEM).click();
+            harness.run();
+            harness.get_by_label("9 points, 3 tracks, about 1 KB");
+            harness.get_by_label("3 logs have no GPS clock: their points carry no times");
+            assert!(harness.query_by_label_contains("From ").is_none());
+
+            harness.get_by_label(every).click();
+            harness.run();
+            harness.get_by_label("From A: flight.bin");
+            harness.get_by_label("3 points, about 1 KB");
+            harness.get_by_label("flight.bin has no GPS clock: its points carry no times");
+            harness.get_by_label(every).click();
+            harness.run();
+            harness.get_by_label("9 points, 3 tracks, about 1 KB");
+        });
+
+        // what is done under the open window counts in it: a log closed,
+        // the plot zoomed, an offset set
+        let mut harness = in_browser(app);
+        harness.run();
+        harness.get_by_label("9 points, 3 tracks, about 1 KB");
+        harness.state_mut().close_compared(&ctx);
+        harness.run();
+        harness.get_by_label("6 points, 2 tracks, about 1 KB");
+        // each log's three points are from 2.05 to 2.25 s
+        PlotPanel::zoom_to(&harness.ctx, 2.0..=2.2);
+        harness.run();
+        harness.get_by_label("Only the time range in view").click();
+        harness.run();
+        harness.get_by_label("4 points, 2 tracks, about 1 KB");
+        for (offset, says) in [
+            (0.1, "3 points, 2 tracks, about 1 KB"),
+            (-0.1, "4 points, 2 tracks, about 1 KB"),
+            (50.0, "2 points, about 1 KB"),
+        ] {
+            harness.state_mut().apply(PairAction::ByHand(offset), &ctx);
+            harness.run();
+            harness.get_by_label(says);
+        }
+        harness.get_by_label("From A: flight.bin");
+
+        // with A alone open there is nothing to choose between
+        harness.state_mut().close_compared(&ctx);
+        harness.run();
+        harness.get_by_label("2 points, about 1 KB");
+        assert!(harness.query_by_label(every).is_none());
+        assert!(harness.query_by_label_contains("From ").is_none());
+    }
+
+    #[test]
+    fn a_trackless_log_leaves_the_export_to_those_that_have_one() {
+        use crate::model::testlog;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bare = dir.path().join("bare.bin");
+        std::fs::write(&bare, testlog::b_bytes()).unwrap();
+        let every = "Every open log with a track";
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+
+        // A has none, and B has
+        reopen(&mut app, &bare);
+        compare(&mut app, &log_file(&dir, "b.bin"));
+        with_ui(&mut app, |harness| {
+            open_exports(harness);
+            harness.get_by_label(TRACK_ITEM).click();
+            harness.run();
+            harness.get_by_label("From B: b.bin");
+            harness.get_by_label("3 points, about 1 KB");
+            let tick = harness.get_by_label(every);
+            assert!(tick.accesskit_node().is_disabled());
+            assert_eq!(
+                tick.accesskit_node().toggled(),
+                Some(egui::accesskit::Toggled::True)
+            );
+            tick.hover();
+            harness.run();
+            harness.get_by_label("A has no track");
+        });
+
+        // the other way round, B adds nothing to choose
+        let mut app = opened(dir.path());
+        compare(&mut app, &bare);
+        app.track_dialog = Some(TrackDialog::default());
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("From A: flight.bin");
+            assert!(harness.query_by_label(every).is_none());
+        });
+
+        // and with none in either the item says so
+        reopen(&mut app, &bare);
+        compare(&mut app, &bare);
+        with_ui(&mut app, |harness| {
+            open_exports(harness);
+            let item = harness.get_by_label(TRACK_ITEM);
+            assert!(item.accesskit_node().is_disabled());
+            item.hover();
+            harness.run();
+            harness.get_by_label("No open log has a track");
+        });
+    }
+
+    #[test]
+    fn the_log_without_a_clock_is_named_as_in_the_file() {
+        use crate::model::testlog;
+
+        let log = |name: &str| {
+            let log = dflog::Log::from_bytes(&testlog::bytes());
+            LoadedLog::build(log, name.into())
+        };
+        let timed = || {
+            let mut log = log("a.bin");
+            log.time_base = Some(dflog::time::TimeBase {
+                gps_start_unix_ms: 1_700_000_000_000,
+                ms_offset: 0,
+            });
+            log
+        };
+        let said = |logs: Vec<LoadedLog>, format| {
+            let logs = logs.into_iter().enumerate();
+            let logs = logs.map(|(place, log)| OpenLog::at(place, Arc::new(log), 0.0));
+            let dialog = TrackDialog {
+                format,
+                ..TrackDialog::default()
+            };
+            timeless_text(&track_export(logs.collect(), &dialog, None).contents())
+        };
+        let text = said(vec![timed(), log("c.bin")], Format::Gpx).unwrap();
+        assert_eq!(text, "B c.bin has no GPS clock: its points carry no times");
+        assert_eq!(said(vec![timed(), log("c.bin")], Format::Kml), None);
+        assert_eq!(said(vec![timed(), timed()], Format::Gpx), None);
+        let text = said(vec![log("b.bin"), timed(), log("c.bin")], Format::Gpx).unwrap();
+        assert_eq!(
+            text,
+            "2 logs have no GPS clock: their points carry no times"
+        );
+    }
+
+    #[test]
+    fn the_fleet_exports_as_a_track_a_vehicle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        app.open_demo(DemoSet::Fleet, &ctx);
+        wait(&mut app, &ctx);
+        let logs = app.every_log(app.log.as_ref().unwrap());
+        let called: Vec<String> = logs
+            .iter()
+            .map(|of| format!("<Placemark><name>{} {}</name>", of.letter, of.name))
+            .collect();
+        assert_eq!(called.len(), 6);
+        let dialog = TrackDialog {
+            format: Format::Kml,
+            ..TrackDialog::default()
+        };
+        let file = track_export(logs, &dialog, None);
+        let points = file.contents().points();
+        let name = file.contents().file_name().unwrap();
+        assert!(name.ends_with("_and_5_more.kml"), "{name}");
+        let out = dir.path().join(&name);
+        app.export_track_to(file, out.clone(), &ctx);
+        wait(&mut app, &ctx);
+        assert_eq!(
+            app.notice.as_ref().unwrap().text,
+            format!("Wrote {name}: {points} points, 6 tracks")
+        );
+        let written = std::fs::read_to_string(&out).unwrap();
+        let items: Vec<&str> = written
+            .lines()
+            .filter(|line| line.starts_with("<Placemark>"))
+            .collect();
+        assert_eq!(items, called);
     }
 
     #[test]
@@ -5733,7 +5996,7 @@ mod tests {
             harness.run_ok();
             let mut items = vec![
                 "Plotted series as CSV\u{2026}",
-                "Track as GPX or KML\u{2026}",
+                TRACK_ITEM,
                 "Parameters as .param\u{2026}",
             ];
             if cfg!(feature = "parquet") {
