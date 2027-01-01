@@ -2666,7 +2666,7 @@ impl AftermissionApp {
             .show(ctx, |ui| {
                 ui.label(version_line(COMMIT));
                 ui.label("Post-mission review of ArduPilot dataflash logs.");
-                ui.label("Copyright 2026 Poholos. Licensed under the AGPL-3.0-only; commercial licenses available.");
+                ui.label("Copyright Poholos. Licensed under the AGPL-3.0-only; commercial licenses available.");
                 ui.add(style::link(REPOSITORY, REPOSITORY));
             });
     }
