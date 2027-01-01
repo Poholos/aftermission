@@ -39,6 +39,7 @@ mod style;
 mod tileserver;
 mod timefmt;
 mod timeline;
+mod trackfile;
 mod tracks;
 mod tree;
 mod worker;

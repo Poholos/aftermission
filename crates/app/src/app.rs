@@ -45,6 +45,7 @@ use crate::style;
 use crate::tileserver::{self, Answer, TileWindow};
 use crate::timefmt;
 use crate::timeline::Timeline;
+use crate::trackfile::{self, Format, Spacing, TrackFile};
 use crate::tree;
 #[cfg(any(target_arch = "wasm32", test))]
 use crate::worker::NotOpened;
@@ -238,6 +239,16 @@ struct ParamDialog {
     boot: bool,
 }
 
+/// The choices made before a track export.
+#[derive(Debug, Default)]
+struct TrackDialog {
+    format: Format,
+    /// Only the time range the plot shows.
+    visible_only: bool,
+    /// About one point a second rather than every one.
+    thinned: bool,
+}
+
 /// The choices made before a Parquet export.
 #[cfg(feature = "parquet")]
 #[derive(Debug, Default)]
@@ -384,6 +395,8 @@ pub struct AftermissionApp {
     csv_dialog: Option<CsvDialog>,
     /// The `.param` export's confirmation window, while it is open.
     param_dialog: Option<ParamDialog>,
+    /// The track export's confirmation window, while it is open.
+    track_dialog: Option<TrackDialog>,
     /// The Parquet export's confirmation window, while it is open.
     #[cfg(feature = "parquet")]
     parquet_dialog: Option<ParquetDialog>,
@@ -1012,10 +1025,10 @@ impl AftermissionApp {
 
     /// Whether to hold a request to close the window. Ending the process
     /// while an export writes would leave its Parquet folder unfinished, or
-    /// a CSV or `.param` export's `.tmp` file beside its target and the
-    /// target not written, so the first request is held with a notice; a
-    /// second closes anyway, so an export that never ends cannot keep the
-    /// window open. Opening a log writes nothing and never holds it.
+    /// the `.tmp` file of any other export beside its target and the target
+    /// not written, so the first request is held with a notice; a second
+    /// closes anyway, so an export that never ends cannot keep the window
+    /// open. Opening a log writes nothing and never holds it.
     fn hold_close(&mut self) -> bool {
         let Some(job) = &self.job else {
             return false;
@@ -1212,6 +1225,7 @@ impl AftermissionApp {
         // an export set up on the log before would write the wrong one
         self.csv_dialog = None;
         self.param_dialog = None;
+        self.track_dialog = None;
         #[cfg(feature = "parquet")]
         self.parquet_dialog.take();
     }
@@ -1376,14 +1390,17 @@ impl AftermissionApp {
     }
 
     /// Whether an export's window is open. Playback holds still under
-    /// it, so the time range in view that the CSV export offers stays
-    /// the one the user saw.
+    /// it, so the time range in view that the CSV and track exports offer
+    /// stays the one the user saw.
     fn exporting(&self) -> bool {
         #[cfg(feature = "parquet")]
         let parquet = self.parquet_dialog.is_some();
         #[cfg(not(feature = "parquet"))]
         let parquet = false;
-        self.csv_dialog.is_some() || self.param_dialog.is_some() || parquet
+        self.csv_dialog.is_some()
+            || self.param_dialog.is_some()
+            || self.track_dialog.is_some()
+            || parquet
     }
 
     /// Play or pause. Play goes on from the playhead, or starts at A's
@@ -1712,6 +1729,7 @@ impl AftermissionApp {
         self.about_ui(&ctx);
         self.tile_window_ui(&ctx, platform);
         self.csv_dialog_ui(&ctx);
+        self.track_dialog_ui(&ctx);
         self.param_dialog_ui(&ctx);
         #[cfg(feature = "parquet")]
         self.parquet_dialog_ui(&ctx);
@@ -1859,6 +1877,7 @@ impl AftermissionApp {
     fn export_menu(&mut self, ui: &mut egui::Ui, idle: bool) {
         let plotted = self.log.is_some() && self.plot.showing().next().is_some();
         let unplotted = self.unplotted();
+        let has_track = self.log.as_ref().is_some_and(|l| !l.track.is_empty());
         let has_params = self.log.as_ref().is_some_and(|l| !l.params.is_empty());
         #[cfg(feature = "parquet")]
         let has_records = self.log.as_ref().is_some_and(|l| l.parquet_counts().1 > 0);
@@ -1875,6 +1894,17 @@ impl AftermissionApp {
             {
                 ui.close();
                 self.csv_dialog = Some(CsvDialog::default());
+            }
+            if ui
+                .add_enabled(
+                    has_track && idle,
+                    egui::Button::new("Track as GPX or KML\u{2026}"),
+                )
+                .on_disabled_hover_text(why("The log has no track"))
+                .clicked()
+            {
+                ui.close();
+                self.track_dialog = Some(TrackDialog::default());
             }
             if ui
                 .add_enabled(
@@ -2704,6 +2734,80 @@ impl AftermissionApp {
         }
     }
 
+    /// The choices before a track export, then the save dialog.
+    fn track_dialog_ui(&mut self, ctx: &Context) {
+        // a job started underneath, by a dropped file, would refuse the export
+        if self.running().is_some() {
+            self.track_dialog = None;
+        }
+        let b_open = !self.others.is_empty();
+        let (Some(dialog), Some(log)) = (&mut self.track_dialog, &self.log) else {
+            return;
+        };
+        let zoomed = self.plot.zoomed_range(ctx);
+        if zoomed.is_none() {
+            // the view shows everything again: the choice no longer applies
+            dialog.visible_only = false;
+        }
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+        let mut file = None;
+        egui::Window::new("Export track")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                from_a(ui, b_open, log);
+                for (format, text) in [
+                    (
+                        Format::Gpx,
+                        "GPX, with times, for QGIS and most map programs",
+                    ),
+                    (Format::Kml, "KML, the path alone, for Google Earth"),
+                ] {
+                    ui.radio_value(&mut dialog.format, format, text);
+                }
+                ui.add_enabled(
+                    zoomed.is_some(),
+                    egui::Checkbox::new(&mut dialog.visible_only, "Only the time range in view"),
+                )
+                .on_disabled_hover_text("Zoom the plot to narrow the range");
+                ui.checkbox(
+                    &mut dialog.thinned,
+                    "One point a second, for a smaller file",
+                );
+                // after the choices, so the count is of those on screen
+                let track = track_export(log, dialog, zoomed);
+                let points = track.points();
+                ui.label(track_size(&track, points));
+                if track.format == Format::Gpx && log.time_base.is_none() {
+                    ui.label(format!(
+                        "{} has no GPS clock: its points carry no times",
+                        log.name
+                    ));
+                }
+                ui.horizontal(|ui| {
+                    save = ui
+                        .add_enabled(points > 0, egui::Button::new(SAVE_LABEL))
+                        .on_disabled_hover_text("No point of the track is left to write")
+                        .clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+                file = Some(track);
+            });
+        if !open || cancel {
+            self.track_dialog = None;
+        }
+        if let Some(file) = file.filter(|_| save) {
+            self.track_dialog = None;
+            let (kind, extension) = (file.format.name(), file.format.extension());
+            if let Some(path) = self.save_dialog(kind, extension, file.file_name()) {
+                self.export_track_to(file, path, ctx);
+            }
+        }
+    }
+
     /// The choices before a `.param` export, then the save dialog.
     fn param_dialog_ui(&mut self, ctx: &Context) {
         // a job started underneath, by a dropped file, would refuse the export
@@ -2893,6 +2997,15 @@ impl AftermissionApp {
         });
     }
 
+    /// Write `file` to `path` on a worker, which shares the log rather
+    /// than copying its track.
+    pub(crate) fn export_track_to(&mut self, file: TrackFile, path: PathBuf, ctx: &Context) {
+        self.write_file(path, ctx, move |mut out, name| {
+            let points = file.write(&mut out)?;
+            Ok(format!("{DONE_VERB} {name}: {}", points_text(points)))
+        });
+    }
+
     /// Write `file` to `path` on a worker.
     pub(crate) fn export_params_to(&mut self, file: ParamFile, path: PathBuf, ctx: &Context) {
         self.write_file(path, ctx, move |mut out, name| {
@@ -3047,6 +3160,42 @@ fn csv_export(log: &LoadedLog, plot: &PlotPanel, range: Option<RangeInclusive<f6
         time_base: log.time_base,
         range,
     }
+}
+
+/// The track of `log` as the choices in `dialog` have it written, `zoomed`
+/// being the time range in view.
+fn track_export(
+    log: &Arc<LoadedLog>,
+    dialog: &TrackDialog,
+    zoomed: Option<RangeInclusive<f64>>,
+) -> TrackFile {
+    TrackFile {
+        log: Arc::clone(log),
+        format: dialog.format,
+        range: zoomed.filter(|_| dialog.visible_only),
+        spacing: if dialog.thinned {
+            Spacing::Second
+        } else {
+            Spacing::Every
+        },
+    }
+}
+
+/// What the track export's window says of `file`, which will hold `points`
+/// points: `29364 points, about 3.2 MB`.
+fn track_size(file: &TrackFile, points: usize) -> String {
+    let count = points_text(points);
+    if points == 0 {
+        return count;
+    }
+    let size = trackfile::size_text(file.about_bytes(points));
+    format!("{count}, about {size}")
+}
+
+/// `29364 points`.
+fn points_text(points: usize) -> String {
+    let s = if points == 1 { "" } else { "s" };
+    format!("{points} point{s}")
 }
 
 /// The logs open, for the row above the plot and the menu in it.
@@ -4913,6 +5062,194 @@ mod tests {
     }
 
     #[test]
+    fn the_track_window_counts_what_the_file_will_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        // a point a tenth of a second for 20 s, and no GPS clock
+        let points: Vec<(f64, f64, f64)> = (0..=200)
+            .map(|i| f64::from(i) / 10.0)
+            .map(|t| (1.0 + t, 47.0 + t * 1e-5, 8.0))
+            .collect();
+        let path = dir.path().join("hop.bin");
+        std::fs::write(&path, crate::model::testlog::track_bytes(&points)).unwrap();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        reopen(&mut app, &path);
+        let ctx = Context::default();
+        app.toggle_series(crate::model::SeriesKey {
+            type_name: "POS".into(),
+            field: "Alt".into(),
+            instance: None,
+        });
+
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("File").click();
+            harness.run();
+            harness.get_by_label("Export").hover();
+            harness.run();
+            harness.get_by_label("Track as GPX or KML\u{2026}").click();
+            harness.run();
+            let range = "Only the time range in view";
+            let second = "One point a second, for a smaller file";
+            let clock = "hop.bin has no GPS clock: its points carry no times";
+            let window =
+                harness.get_by_role_and_label(egui::accesskit::Role::Window, "Export track");
+            window.get_by_label("201 points, about 14 KB");
+            window.get_by_label(clock);
+            assert!(
+                window.query_by_label_contains("From A").is_none(),
+                "one log is open"
+            );
+            // the view shows the whole log, so there is no range to cut to
+            assert!(window.get_by_label(range).accesskit_node().is_disabled());
+
+            // a KML has no times to miss
+            harness.get_by_label_contains("KML, the path").click();
+            harness.run();
+            harness.get_by_label("201 points, about 6 KB");
+            assert!(harness.query_by_label(clock).is_none());
+            harness.get_by_label(second).click();
+            harness.run();
+            harness.get_by_label("21 points, about 1 KB");
+            harness.get_by_label(second).click();
+
+            // the count follows the plot under the open window
+            PlotPanel::zoom_to(&harness.ctx, 5.05..=7.05);
+            harness.run();
+            harness.get_by_label("201 points, about 6 KB");
+            harness.get_by_label(range).click();
+            harness.run();
+            harness.get_by_label("20 points, about 1 KB");
+            PlotPanel::zoom_to(&harness.ctx, 5.05..=6.05);
+            harness.run();
+            harness.get_by_label("10 points, about 1 KB");
+
+            // with none in view there is nothing to save
+            PlotPanel::zoom_to(&harness.ctx, 5.02..=5.08);
+            harness.run();
+            harness.get_by_label("0 points");
+            assert!(
+                harness
+                    .get_by_label("Save as\u{2026}")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+            // one point makes no line, but a GPX has it
+            PlotPanel::zoom_to(&harness.ctx, 5.05..=5.15);
+            harness.run();
+            harness.get_by_label("0 points");
+            harness.get_by_label_contains("GPX, with times").click();
+            harness.run();
+            harness.get_by_label("1 point, about 1 KB");
+            assert!(
+                !harness
+                    .get_by_label("Save as\u{2026}")
+                    .accesskit_node()
+                    .is_disabled()
+            );
+        });
+        // the plot shows everything again: the range no longer applies
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("201 points, about 14 KB");
+        });
+        assert!(!app.track_dialog.as_ref().unwrap().visible_only);
+
+        // a job underneath the window closes it
+        let release = hold_job(&mut app, &ctx, dir.path().join("held.csv"));
+        with_busy_ui(&mut app, |harness| {
+            assert!(harness.query_by_label("Export track").is_none());
+        });
+        assert!(app.track_dialog.is_none());
+        release.send(()).unwrap();
+        wait(&mut app, &ctx);
+
+        // with B open the window says whose track it is
+        compare(&mut app, &log_file(&dir, "b.bin"));
+        app.track_dialog = Some(TrackDialog::default());
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("From A: hop.bin");
+            harness.get_by_label("Cancel").click();
+            harness.run();
+        });
+        assert!(app.track_dialog.is_none());
+
+        // and it goes with the log it was set up on
+        app.track_dialog = Some(TrackDialog::default());
+        assert!(app.exporting());
+        app.swap(&ctx);
+        assert!(app.track_dialog.is_none());
+    }
+
+    #[test]
+    fn a_log_without_a_track_has_none_to_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bench.bin");
+        std::fs::write(&path, crate::model::testlog::b_bytes()).unwrap();
+        let mut app = AftermissionApp::default();
+        app.settings.online_tiles = false;
+        reopen(&mut app, &path);
+        with_ui(&mut app, |harness| {
+            harness.get_by_label("File").click();
+            harness.run();
+            harness.get_by_label("Export").hover();
+            harness.run();
+            let item = harness.get_by_label("Track as GPX or KML\u{2026}");
+            assert!(item.accesskit_node().is_disabled());
+            item.hover();
+            harness.run();
+            harness.get_by_label("The log has no track");
+        });
+    }
+
+    #[test]
+    fn the_track_exports_as_gpx_and_kml() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = opened(dir.path());
+        let ctx = Context::default();
+        for (format, name) in [(Format::Gpx, "flight.gpx"), (Format::Kml, "flight.kml")] {
+            let dialog = TrackDialog {
+                format,
+                ..TrackDialog::default()
+            };
+            let file = track_export(app.log.as_ref().unwrap(), &dialog, None);
+            assert_eq!(file.file_name(), name);
+            let mut expected = Vec::new();
+            assert_eq!(file.write(&mut expected).unwrap(), 3);
+            let out = dir.path().join(name);
+            app.export_track_to(file, out.clone(), &ctx);
+            wait(&mut app, &ctx);
+            assert_eq!(
+                app.notice,
+                Some(Notice {
+                    text: format!("Wrote {name}: 3 points"),
+                    error: false,
+                })
+            );
+            assert_eq!(std::fs::read(&out).unwrap(), expected);
+        }
+        assert_eq!(app.settings.export_dir.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn a_track_is_written_as_its_window_was_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = opened(dir.path());
+        let log = app.log.as_ref().unwrap();
+        let of = |visible_only, thinned| {
+            let dialog = TrackDialog {
+                format: Format::Kml,
+                visible_only,
+                thinned,
+            };
+            let file = track_export(log, &dialog, Some(2.0..=2.2));
+            assert_eq!(file.format, Format::Kml);
+            (file.range, file.spacing)
+        };
+        assert_eq!(of(false, false), (None, Spacing::Every));
+        assert_eq!(of(true, false), (Some(2.0..=2.2), Spacing::Every));
+        assert_eq!(of(false, true), (None, Spacing::Second));
+    }
+
+    #[test]
     fn the_parameters_export_as_a_param_file_with_last_or_boot_values() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = opened(dir.path());
@@ -5396,6 +5733,7 @@ mod tests {
             harness.run_ok();
             let mut items = vec![
                 "Plotted series as CSV\u{2026}",
+                "Track as GPX or KML\u{2026}",
                 "Parameters as .param\u{2026}",
             ];
             if cfg!(feature = "parquet") {
@@ -8163,6 +8501,10 @@ mod tests {
         press(&mut app);
         assert!(app.log().is_some() && app.exporting());
         app.param_dialog = None;
+        app.track_dialog = Some(TrackDialog::default());
+        press(&mut app);
+        assert!(app.log().is_some() && app.track_dialog.is_some());
+        app.track_dialog = None;
         app.about_open = true;
         press(&mut app);
         assert!(app.log().is_some() && app.about_open);

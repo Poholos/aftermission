@@ -10,6 +10,7 @@
 use std::fs::File;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, Read};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -477,6 +478,22 @@ pub fn file_stem(name: &str) -> String {
     Path::new(name)
         .file_stem()
         .map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned())
+}
+
+/// The name to offer for an export of the log `log_name`: its stem, with
+/// the range in whole seconds when one applies, and the `extension`:
+/// `flight.csv`, or `flight_12-30s.csv`.
+#[must_use]
+pub fn export_name(log_name: &str, range: Option<&RangeInclusive<f64>>, extension: &str) -> String {
+    let stem = file_stem(log_name);
+    match range {
+        Some(range) => format!(
+            "{stem}_{:.0}-{:.0}s.{extension}",
+            range.start(),
+            range.end()
+        ),
+        None => format!("{stem}.{extension}"),
+    }
 }
 
 /// The last component of a path, or the whole path when it has none.

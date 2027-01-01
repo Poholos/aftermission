@@ -10,7 +10,8 @@ of any message against time, over the flight modes, with the values under
 the cursor read out, the track on a map, the log's events in a list and
 its parameters in a table, the whole flight played back across them, a
 second flight compared beside it, several vehicles' logs on one map and
-one timeline, and the data out again as CSV, a `.param` file or Parquet.
+one timeline, and the data out again as CSV, a `.param` file or Parquet,
+and the track as GPX or KML.
 
 ![The whole window at the demo flight's GPS fault: roll against desired
 roll and altitude over the flight mode bands with the playhead at the
@@ -295,6 +296,19 @@ The tool is early. What works today:
   log stored, divided by that power when it has one. The
   whole log, or only the time range in view when the plot is zoomed.
   Series hidden through the legend stay out.
+- **Track export** (File > Export) as GPX or KML: A's track, whole or only
+  the time range in view, with every point or about one a second for a
+  smaller file. Where the log has no point for more than 5 seconds the
+  track is cut, and no line is drawn across.
+  - **GPX**, for QGIS and most map programs, has the position, the height
+    above sea level and the UTC time of every point, but no color. A log
+    without a GPS clock has no times to write.
+  - **KML**, for Google Earth, has the path in color at the height flown,
+    without times. Look at it in the satellite view, since the plain map
+    has no terrain. Google Earth's ground can be some meters off the
+    log's, so the line may float a little or be hidden under the ground
+    where the vehicle stood. A Rover's or Sub's track is laid on the
+    ground for that reason.
 - **Parameter file export** (File > Export) as a `.param` file of
   `NAME,VALUE` lines, which Mission Planner and MAVProxy load: each
   parameter's last value in the log, or its value at boot.
@@ -305,8 +319,9 @@ The tool is early. What works today:
   an earlier export; an export that fails leaves nothing behind. Built by
   default through the `parquet` feature; `--no-default-features` leaves
   it and the Arrow dependency tree out.
-- **A failed export leaves the file that was there** (desktop): a CSV or `.param`
-  file is written beside its target and moved over it only when complete.
+- **A failed export leaves the file that was there** (desktop): a CSV, GPX,
+  KML or `.param` file is written beside its target and moved over it
+  only when complete.
 - **Closing during an export asks twice** (desktop): the first close while one
   writes is held with a notice, and a second close quits anyway.
 - **Preferences** persist: theme, time axis, mode bands, which panels are
@@ -341,12 +356,13 @@ page. What differs there:
   by one, with the status line counting them. No more are read than there
   is room for, the first by name, and when one of those does not open, no
   other is read in its stead.
-- **Exports download.** CSV and `.param` files go to the browser's
-  downloads folder, or wherever it asks, and replace nothing: the browser
-  names a second one of the same name itself. The export runs to its end
-  before the page draws again, so a tab cannot be closed partway, and
-  there is no second close to ask for. The Parquet export is desktop
-  only: its dependency tree and its folder picker have no place in a page.
+- **Exports download.** CSV, GPX, KML and `.param` files go to the
+  browser's downloads folder, or wherever it asks, and replace nothing:
+  the browser names a second one of the same name itself. The export runs
+  to its end before the page draws again, so a tab cannot be closed
+  partway, and there is no second close to ask for. The Parquet export is
+  desktop only: its dependency tree and its folder picker have no place in
+  a page.
 - **Map tiles** come from OpenStreetMap through the browser, with the
   browser's own cache and user agent. The log is not uploaded, but the
   tiles asked for show their server the area flown; View > Map tiles

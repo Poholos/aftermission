@@ -4,17 +4,19 @@
 //! its downloads folder, or asks where, as its settings say.
 
 /// The media type a download is labeled with, by its name's extension:
-/// CSV as `text/csv`, so a spreadsheet offers to open it, and anything
-/// else, such as a `.param` file, as plain text.
+/// CSV as `text/csv`, so a spreadsheet offers to open it, GPX and KML as
+/// the map files they are, and anything else, such as a `.param` file, as
+/// plain text.
 #[must_use]
 pub fn media_type(name: &str) -> &'static str {
-    let csv = std::path::Path::new(name)
+    let extension = std::path::Path::new(name)
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("csv"));
-    if csv {
-        "text/csv;charset=utf-8"
-    } else {
-        "text/plain;charset=utf-8"
+        .map(std::ffi::OsStr::to_ascii_lowercase);
+    match extension.as_ref().and_then(|e| e.to_str()) {
+        Some("csv") => "text/csv;charset=utf-8",
+        Some("gpx") => "application/gpx+xml",
+        Some("kml") => "application/vnd.google-earth.kml+xml",
+        _ => "text/plain;charset=utf-8",
     }
 }
 
@@ -70,9 +72,14 @@ mod tests {
     use super::media_type;
 
     #[test]
-    fn a_csv_is_labeled_as_csv_and_anything_else_as_text() {
+    fn a_download_is_labeled_by_its_extension() {
         assert_eq!(media_type("flight.csv"), "text/csv;charset=utf-8");
         assert_eq!(media_type("FLIGHT.CSV"), "text/csv;charset=utf-8");
+        assert_eq!(media_type("flight.gpx"), "application/gpx+xml");
+        assert_eq!(
+            media_type("flight_12-30s.kml"),
+            "application/vnd.google-earth.kml+xml"
+        );
         assert_eq!(media_type("flight_boot.param"), "text/plain;charset=utf-8");
         assert_eq!(media_type("csv"), "text/plain;charset=utf-8");
     }

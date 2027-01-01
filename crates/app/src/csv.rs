@@ -190,11 +190,7 @@ pub fn header<'a>(utc: bool, titles: impl Iterator<Item = &'a str>) -> Vec<Strin
 /// whole seconds when one applies. `flight.csv`, or `flight_12-30s.csv`.
 #[must_use]
 pub fn file_name(log_name: &str, range: Option<&RangeInclusive<f64>>) -> String {
-    let stem = worker::file_stem(log_name);
-    match range {
-        Some(range) => format!("{stem}_{:.0}-{:.0}s.csv", range.start(), range.end()),
-        None => format!("{stem}.csv"),
-    }
+    worker::export_name(log_name, range, "csv")
 }
 
 /// A column's samples in the range, in time order: the `n`th is at
